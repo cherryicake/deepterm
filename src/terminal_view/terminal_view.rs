@@ -2081,6 +2081,10 @@ impl TerminalView {
 
             let mut retry_delay = REMOTE_ATTACH_RETRY_MIN;
             let mut layout_ready = layout_ready;
+            // attach 成功后从地址前缀拿到机器名，再异步轮询该机器的端口转发
+            // 状态。转发建立与终端 attach 是两条独立的路径：这里只负责把
+            // 结果告诉用户，绝不让 attach 等隧道。
+            let mut attached_machine: Option<String> = None;
             loop {
                 // 等首帧真实布局。活动标签通常在一个渲染帧内完成；隐藏标签
                 // 永远不会布局，100ms 后按保存尺寸继续连接，避免后台标签
@@ -2150,6 +2154,9 @@ impl TerminalView {
                                 // 超时、或另一个 viewer 改过尺寸），必须先对齐再喂
                                 // 数据，否则整屏快照会错位——"恢复后 TUI 布局乱掉，
                                 // 拖一下窗口才好"。
+                                let machine_prefix = address
+                                    .split_once('/')
+                                    .map(|(machine, _)| machine.to_string());
                                 let grid_changed = terminal.update(cx, |terminal, _cx| {
                                     terminal.set_attached_address(address);
                                     terminal.adopt_daemon_grid(session.cols, session.rows)
@@ -2171,6 +2178,7 @@ impl TerminalView {
                                         cx,
                                     );
                                 }
+                                attached_machine = machine_prefix;
                                 // `machine/tN` 是恢复身份，必须在 attach 成功后
                                 // 尽快落盘，不能等下一次布局变化。
                                 cx.emit(Event::WorkingDirectoryChanged);
@@ -2196,7 +2204,14 @@ impl TerminalView {
                     .unwrap_or(Attempt::Stale);
 
                 match attempt {
-                    Attempt::Attached => break,
+                    Attempt::Attached => {
+                        if let Some(machine) = attached_machine.take() {
+                            let _ = this.update(cx, |this, cx| {
+                                this.poll_port_forward_report(machine, cx);
+                            });
+                        }
+                        break;
+                    }
                     Attempt::Stale => {
                         // 视图在连接期间被关闭：新建出来的远端终端没人观看，
                         // 回收它；原本就存在的 `machine/tN` 不能动。
@@ -4041,6 +4056,73 @@ impl TerminalView {
             Ok(())
         })
         .map_err(|e| format!("{e:#}"))
+    }
+
+    /// attach 成功后轮询该机器的端口转发状态，把最终结果弹成 toast。
+    ///
+    /// 隧道建立与终端 attach 解耦，因此这里只能轮询：守护进程不会为了
+    /// 一条提示再开推送通道。最多等 10 秒；`pending` 之外的状态（含
+    /// `none`）就停。RPC 失败同样停止——机器刚被删除或守护进程重启时
+    /// 继续重试只会刷日志。
+    fn poll_port_forward_report(&mut self, machine: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..40 {
+                let name = machine.clone();
+                let report = cx
+                    .background_executor()
+                    .spawn(async move { crate::daemon::session::machine_port_forward(&name) })
+                    .await;
+                let Ok(report) = report else {
+                    return;
+                };
+                match report["state"].as_str().unwrap_or("none") {
+                    "pending" => {}
+                    "none" => return,
+                    _ => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.notify_port_forward_report(&report, cx);
+                        });
+                        return;
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// 把守护进程回报的转发状态翻成一条 toast。
+    ///
+    /// 纯复用 / 纯接手没有消息，不打扰用户；冲突（同主机两个条目把同一个
+    /// 远端端口映射到不同目标）作为警告附在消息后面。
+    fn notify_port_forward_report(&mut self, report: &serde_json::Value, cx: &mut Context<Self>) {
+        use crate::components::notification::NotificationKind;
+
+        let state = report["state"].as_str().unwrap_or("none");
+        let message = report["message"].as_str().unwrap_or_default();
+        let warnings: Vec<&str> = report["warnings"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+            .unwrap_or_default();
+        if message.is_empty() && warnings.is_empty() {
+            return;
+        }
+
+        let kind = match state {
+            "failed" | "partial" => NotificationKind::Error,
+            _ if !warnings.is_empty() => NotificationKind::Warning,
+            _ => NotificationKind::Success,
+        };
+        let text = if warnings.is_empty() {
+            message.to_string()
+        } else if message.is_empty() {
+            warnings.join("；")
+        } else {
+            format!("{message}；注意：{}", warnings.join("；"))
+        };
+        self.show_terminal_toast("端口转发".to_string(), text, kind, cx);
     }
 
     /// 端口转发结果到达：弹一条 toast。

@@ -552,6 +552,55 @@ fn dispatch_with(
         "machine.list" => {
             return json!({"ok": true, "machines": machines.list()});
         }
+        "machine.port_forward" => {
+            let Some(name) = request
+                .get("name")
+                .or_else(|| request.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return json!({"ok": false, "error": "缺少 name", "kind": "invalid_params"});
+            };
+            return match machines.find(name) {
+                Some(runtime) => json!({
+                    "ok": true,
+                    "port_forward": runtime.port_forward_report(),
+                }),
+                None => json!({"ok": false, "error": "没有这台机器", "kind": "machine_unknown"}),
+            };
+        }
+        "machine.sync" => {
+            let Some(name) = request
+                .get("name")
+                .or_else(|| request.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return json!({"ok": false, "error": "缺少 name", "kind": "invalid_params"});
+            };
+            let Some(config) = request.get("ssh").or_else(|| request.get("config")) else {
+                return json!({"ok": false, "error": "缺少 ssh 配置", "kind": "invalid_params"});
+            };
+            let mut ssh = match serde_json::from_value::<crate::ssh::SshConnectionConfig>(
+                config.clone(),
+            ) {
+                Ok(ssh) => ssh,
+                Err(e) => {
+                    return json!({"ok": false, "error": format!("SSH 配置无效: {e}"), "kind": "invalid_params"});
+                }
+            };
+            if let Some(use_proxy) = request.get("use_system_proxy").and_then(Value::as_bool) {
+                ssh.use_system_proxy = use_proxy;
+            }
+            return match machines.sync_config(name, ssh) {
+                Some(machine) => {
+                    let runtime = machines.runtime(&machine.id);
+                    json!({
+                        "ok": true,
+                        "machine": runtime.map(|r| r.view()).unwrap_or_else(|| machine.view()),
+                    })
+                }
+                None => json!({"ok": false, "error": "没有这台机器", "kind": "machine_unknown"}),
+            };
+        }
         "machine.remove" => {
             let Some(name) = request
                 .get("name")

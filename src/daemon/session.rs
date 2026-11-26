@@ -275,6 +275,36 @@ pub fn add_machine(
     Ok(reply["machine"].clone())
 }
 
+/// 把一台已有机器的配置同步成最新（不新建条目），返回机器视图。
+///
+/// 与 [`add_machine`] 的区别：`machine.add` 用 `ssh.id()`（含昵称）匹配，
+/// 用户在 Host 表单里改了昵称之后就会多出一条记录。恢复标签时手里有旧地址
+/// 的前缀，那才是稳定的机器身份。
+pub fn sync_machine_config(
+    name: &str,
+    config: &crate::ssh::SshConnectionConfig,
+) -> Result<serde_json::Value, String> {
+    let client = client().ok_or_else(|| "守护进程不可用".to_string())?;
+    let reply = client
+        .call(serde_json::json!({
+            "op": "machine.sync",
+            "name": name,
+            "ssh": config,
+            "use_system_proxy": config.use_system_proxy,
+        }))
+        .map_err(|e| format!("同步机器配置失败: {e}"))?;
+    if reply["ok"] != true {
+        let error = reply["error"]
+            .as_str()
+            .unwrap_or("守护进程拒绝同步机器配置");
+        return Err(match reply["kind"].as_str() {
+            Some(kind) => format!("{error}（kind: {kind}）"),
+            None => error.to_string(),
+        });
+    }
+    Ok(reply["machine"].clone())
+}
+
 /// 从机器表里删掉一台机器。
 ///
 /// 对端 core 换了身份（`kind: rebuilt`）时，唯一正确的恢复路径是
@@ -308,6 +338,24 @@ pub fn list_machines() -> Result<Vec<serde_json::Value>, String> {
             .to_string());
     }
     Ok(reply["machines"].as_array().cloned().unwrap_or_default())
+}
+
+/// 读取一台机器当前的端口转发状态（各字段见
+/// [`crate::ssh::tunnel::TunnelReport`]）。
+///
+/// 非阻塞：守护进程只读内存里的状态快照，不会在这里等隧道建立。
+pub fn machine_port_forward(name: &str) -> Result<serde_json::Value, String> {
+    let client = client().ok_or_else(|| "守护进程不可用".to_string())?;
+    let reply = client
+        .call(serde_json::json!({"op": "machine.port_forward", "name": name}))
+        .map_err(|e| format!("读取端口转发状态失败: {e}"))?;
+    if reply["ok"] != true {
+        return Err(reply["error"]
+            .as_str()
+            .unwrap_or("守护进程拒绝读取端口转发状态")
+            .to_string());
+    }
+    Ok(reply["port_forward"].clone())
 }
 
 /// 一条机器视图是否指向给定的 SSH 目标。
@@ -443,6 +491,40 @@ pub fn restore_machine_terminal(
     cols: u16,
     rows: u16,
 ) -> Result<Session, String> {
+    // **先把当前配置同步给本地 core，再谈接回。**
+    //
+    // 以前只有在地址挂不上 / 机器未知时才 `add_machine`。可是「地址还能
+    // attach」恰恰是最常见的情况：用户改了 `ssh.json` 里的端口转发规则后
+    // 重连一个已有标签，守护进程里的机器配置仍是旧的，新规则永远到不了
+    // 共享隧道。现在无论走哪条分支都先同步一次；`MachineBook` 对未变化的
+    // 配置不落盘，重复调用是廉价的。
+    //
+    // 有保存地址时按**地址前缀**同步：那才是这台机器的稳定身份。用
+    // `machine.add` 会按含昵称的 `ssh.id()` 匹配，用户改过昵称就会多出一条
+    // 机器记录，并让新条目去连同一台主机。
+    let mut machine = match address.and_then(|address| address.split_once('/')) {
+        Some((machine_name, _)) => match sync_machine_config(machine_name, config) {
+            Ok(machine) => machine,
+            // 旧本地 core 不认识 `machine.sync`，或者条目刚被清掉：退回
+            // `machine.add`。它按 `ssh.id()` 匹配，可能多出一条记录，但
+            // 「能连上」优先；core 升级后条目会自然收敛。
+            Err(error) => {
+                log::info!("同步机器 {machine_name} 的配置未成功，退回重新登记: {error}");
+                add_machine(config, name.clone(), None)?
+            }
+        },
+        None => add_machine(config, name.clone(), None)?,
+    };
+
+    // 新登记的条目名可能和旧地址前缀不同（昵称冲突时 `ensure` 会加后缀）。
+    // 地址里的终端号 `tN` 是终端身份，前缀只是机器身份：前缀对不上时换成
+    // 新条目名再挂，不能因为一次重登记就丢掉原 shell。
+    let resolved_address = address.map(|address| {
+        let machine_name = machine["name"].as_str().unwrap_or_default();
+        rebind_address_prefix(address, machine_name)
+    });
+    let address = resolved_address.as_deref();
+
     if let Some(address) = address {
         match attach_with_history(address, Some((cols, rows)), DEFAULT_ATTACH_HISTORY) {
             Ok(session) => {
@@ -453,11 +535,10 @@ pub fn restore_machine_terminal(
                 log::info!("远端终端 {address} 已不存在，将新建终端: {error}");
             }
             Err(error) if is_unknown_machine_error(&error) => {
-                // 本地 core 可能刚重启，机器表还没装进运行时。先按保存的
-                // SSH 配置重新登记，再挂**原地址**；地址本身仍是终端身份，
-                // 不能因为一次 core 重启就新建一个 shell。
+                // 本地 core 刚重启时机器表还没恢复。上面已经登记过配置，
+                // 直接挂**原地址**；地址本身仍是终端身份，不能因为一次
+                // core 重启就新建一个 shell。
                 log::info!("远端机器尚未恢复，重新登记后接回 {address}: {error}");
-                add_machine(config, name.clone(), None)?;
                 match attach_with_history(address, Some((cols, rows)), DEFAULT_ATTACH_HISTORY) {
                     Ok(session) => {
                         log::info!("已接回远端终端 {address}");
@@ -473,9 +554,11 @@ pub fn restore_machine_terminal(
             }
             Err(error) if is_rebuilt_machine_error(&error) => {
                 // 对端换了一个 core：旧地址属于**那个** core，接不回来了。
-                // 清掉旧条目后落到底部的“添加+新建”路径，不要拿旧地址再试。
+                // 清掉旧条目后重新登记，落到底部的“新建”路径，不要拿旧地址
+                // 再试。
                 log::warn!("{error}");
                 forget_rebuilt_machine(config);
+                machine = add_machine(config, name, None)?;
             }
             Err(error) => {
                 return Err(format!("接回远端终端 {address} 失败: {error}"));
@@ -483,7 +566,6 @@ pub fn restore_machine_terminal(
         }
     }
 
-    let machine = add_machine(config, name, None)?;
     let machine_name = machine["name"]
         .as_str()
         .ok_or_else(|| "守护进程没有返回机器名".to_string())?;
@@ -501,11 +583,26 @@ pub fn restore_machine_terminal(
     }
 }
 
-/// 守护进程对已消失终端给出的稳定错误文案。
+/// 机器条目重命名后，把保存的 `old/tN` 地址改到新条目名上。
 ///
-/// `attach_with_history` 为了兼容旧 core 目前只保留文本错误；这里做一次
-/// 窄匹配，**不能**把所有 attach 错误都当成“不存在”，否则一次临时超时
-/// 就会多开一个远端终端。
+/// 地址里的终端号是终端身份，前缀只是机器身份。`ensure` 在昵称冲突时会
+/// 给条目名加后缀（`host` → `host-2`），本地 core 重启后重新登记的条目名
+/// 可能和会话里存的前缀不同；此时按终端号挂到新前缀上，才接得回原 shell。
+///
+/// 抽成纯函数是为了能直接测：这里错了的后果是「重启后凭空多一个 shell」。
+fn rebind_address_prefix(address: &str, machine_name: &str) -> String {
+    if machine_name.is_empty() {
+        return address.to_string();
+    }
+    match address.split_once('/') {
+        Some((prefix, terminal)) if prefix != machine_name => {
+            log::info!("机器条目已重命名为 {machine_name}，按原终端号接回 {terminal}");
+            format!("{machine_name}/{terminal}")
+        }
+        _ => address.to_string(),
+    }
+}
+
 /// 守护进程对已消失终端给出的稳定错误标记。
 ///
 /// 与人类可读文案分开：`attach_with_history` 会把守护进程的 `kind` 原样拼
@@ -529,7 +626,10 @@ pub(crate) fn is_missing_terminal_error(error: &str) -> bool {
 }
 
 fn is_unknown_machine_error(error: &str) -> bool {
-    error.contains("未知机器") || error.contains("unknown machine")
+    error.contains("未知机器")
+        || error.contains("没有这台机器")
+        || error.contains("unknown machine")
+        || error.contains("machine_unknown")
 }
 
 /// 起终端请求的统一实现。
@@ -1028,5 +1128,20 @@ mod tests {
             crate::ssh::SshConnectionConfig::new("h", "u", crate::ssh::config::AuthMethod::Agent);
         let machine = serde_json::json!({"name": "h", "host": "h", "username": "u"});
         assert!(targets_same_host(&machine, &config));
+    }
+
+    /// 条目名变了（昵称冲突被加后缀）也要按原终端号接回。
+    ///
+    /// 回归价值：重新登记后 `machine/t3` 变成 `machine-2/t3`，若继续拿旧前缀
+    /// 去 attach 只会得到「未知机器」，然后走新建路径——用户重启 app 后
+    /// 凭空多一个 shell，原来的 `opencode` 永远接不回来。
+    #[test]
+    fn a_renamed_machine_keeps_the_original_terminal_number() {
+        assert_eq!(rebind_address_prefix("box/t3", "box-2"), "box-2/t3");
+        assert_eq!(rebind_address_prefix("box/t3", "box"), "box/t3");
+        // 没有前缀的裸地址原样返回（上层会按新条目名重新拼）。
+        assert_eq!(rebind_address_prefix("t3", "box"), "t3");
+        // 拿不到条目名时不要瞎改。
+        assert_eq!(rebind_address_prefix("box/t3", ""), "box/t3");
     }
 }

@@ -90,6 +90,8 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "machine.remove",
     "machine.install",
     "machine.update",
+    "machine.sync",
+    "machine.port_forward",
 ];
 
 /// 所有 core（含旧 holder）都必须具备的基础终端方法。
@@ -108,6 +110,8 @@ pub const MACHINE_METHODS: &[&str] = &[
     "machine.remove",
     "machine.install",
     "machine.update",
+    "machine.sync",
+    "machine.port_forward",
 ];
 
 /// 本进程声明的能力。

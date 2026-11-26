@@ -149,14 +149,19 @@
   holder 空闲退出后，运行时目录才会回到单 holder 状态。
 - 没有 systemd user manager 时只能回退 `setsid`；该路径能活过 core 重启，
   但无法仅靠程序保证活过用户登出，此时 linger 状态保持 `null`（未知）。
-- Windows 远端、远端文件/LSP/Git/端口转发的跨机路由仍不在本期范围。
+- Windows 远端，以及远端文件/LSP/Git 的跨机路由仍不在本期范围。
+- 端口转发已覆盖默认远端 core 路径：本地 core 按主机（`user@host:port`）
+  维护一条共享隧道，同一主机的多个机器条目把规则取并集后统一对齐，见
+  `crate::ssh::tunnel`。状态通过 `machine.add` / `machine.list` 视图里的
+  `port_forward` 字段暴露。旧 SSH 路径仍走它自己的 `-R`，两者在同一个远端
+  端口上的跨进程接管属于已知边界（目标相同即实际可用）。
 - GitHub Actions 的发布流水线已实现；只有推送 `v*` tag 后才会产生真实
   Release 资产，日常开发与测试可用 `DEEPTERM_RELEASES_URL` 指向夹具。
 
 ### 下一步
 
 阶段 5、musl 发布构建、多 holder 升级与 Meta 快照重放已完成。后续是机器
-列表 UI 的保活提示，以及远端文件/LSP/Git/端口转发等跨机能力。
+列表 UI 的保活提示，以及远端文件/LSP/Git 等跨机能力。
 
 ## 1. 需求与验收口径
 

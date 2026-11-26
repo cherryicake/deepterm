@@ -311,6 +311,20 @@ holder 每 500ms 用纯 syscall 探测一次前台进程，只在变化时广播
   并通过 `loginctl enable-linger` 与状态上报处理 SSH 登出后的保活；没有
   user manager 时回退 `setsid`，此时无法证实登出后仍存活，状态上报 `null`。
 
+端口转发（`ssh -R` 语义）在**两条路径上都必须生效**，但实现方式不同：
+
+- 默认远端 core 路径由本地 core 的共享隧道承担
+  （`crate::ssh::tunnel`）：按 `user@host:port` 每台主机一条专职 SSH 连接，
+  同一主机的多个机器条目把规则取**并集**后统一对齐；隧道建立/撤销完全异步，
+  不阻塞终端 attach。结果写进 `machine.add` / `machine.list` 视图的
+  `port_forward` 字段，GUI 在 attach 成功后轮询一次并弹提示。
+- 旧 SSH 路径仍由它自己的 `-R` / `russh_terminal` 转发承担。
+
+两条路径分别在 GUI 进程与本地 core 进程里各有一份隧道注册表：同一台主机
+同时开旧 SSH 标签与远端 core 标签时，后请求的一方可能只能「接手」另一个
+进程已经建好的监听。规则目标相同时实际可用；目标不同则接管方不会收到
+流量。这是已知边界，不要在两条路径上给同一个远端端口配不同目标。
+
 旧的“本地 holder 的 PTY 里跑 `ssh`”保留为**显式降级选项**。它仍然复用
 `SshPtyTerminal::build_ssh_command` 的同一份参数构造（StrictHostKeyChecking
 策略、超时、保活、代理、端口转发）；两边各写一份迟早会漂移。该路径的

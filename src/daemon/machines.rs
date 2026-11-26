@@ -60,6 +60,15 @@ const REMOTE_LIST_TIMEOUT: Duration = Duration::from_millis(1200);
 const STATUS_REFRESH: Duration = Duration::from_secs(3);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const MISSING_MARKER: &str = "deepcore is not installed here";
+/// 已连接期间端口转发的复查间隔：兼顾「隧道断开后自动重建」与「之前失败
+/// 的规则重试」，同时不会对远端造成可见负担。
+const PORT_FORWARD_REFRESH: Duration = Duration::from_secs(30);
+
+/// 端口转发 owner 的稳定 id。不能用机器名（可能被用户改、也可能重名），
+/// 也不能用 `SshConnectionConfig::id()`（昵称不同会被当成两台机器）。
+fn port_forward_owner(machine_id: &str) -> String {
+    format!("machine:{machine_id}")
+}
 
 /// 一台远端机器。配置里只存 Keychain 引用，不存明文密码或私钥。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -204,9 +213,16 @@ impl MachineBook {
             // `existing` 来自 `machines.json`。结果是从 GUI 传过来的选择每次
             // 都被抹掉。现在代理标记随请求显式送达（见 `add_machine`），
             // 语义就是"以本次连接的选择为准"，直接采用即可。
+            //
+            // 只在真正变化时落盘：`ensure` 每次 attach / 恢复都会调用，
+            // 无条件重写 `machines.json` 既慢又会制造无谓的磁盘写。
+            // 代理标记不落盘（`serde(skip)`），只更新内存。
+            let changed = existing.ssh != ssh;
             existing.ssh = ssh;
             let machine = existing.clone();
-            self.save_locked(&machines)?;
+            if changed {
+                self.save_locked(&machines)?;
+            }
             return Ok(machine);
         }
 
@@ -242,6 +258,25 @@ impl MachineBook {
             log::warn!("无法保存删除后的机器表: {e}");
         }
         Some(machine)
+    }
+
+    /// 按**已有条目名/id** 原地更新配置，不新建条目。
+    ///
+    /// [`Self::ensure`] 用 `ssh.id()`（含昵称）匹配：用户在 Host 表单里改了
+    /// 昵称后再恢复标签，就会凭空多出一条机器记录。恢复路径手里有旧地址的
+    /// 前缀（也就是条目名），那才是稳定的机器身份，用它定位才不会越同步越多。
+    pub fn update_ssh(&self, target: &str, ssh: SshConnectionConfig) -> Option<Machine> {
+        let mut machines = self.lock();
+        let machine = machines
+            .iter_mut()
+            .find(|m| m.name == target || m.id == target)?;
+        let changed = machine.ssh != ssh;
+        machine.ssh = ssh;
+        let updated = machine.clone();
+        if changed && let Err(e) = self.save_locked(&machines) {
+            log::warn!("无法保存更新后的机器配置: {e}");
+        }
+        Some(updated)
     }
 
     pub fn update_identity(&self, id: &str, hello: &Value) {
@@ -421,6 +456,12 @@ pub struct MachineRuntime {
     stop: AtomicBool,
     install_requested: AtomicBool,
     install_force: AtomicBool,
+    /// 端口转发对齐是否已有一个任务在跑：定时刷新和「line 刚连上」可能
+    /// 同时触发，叠加会并发建两条隧道（最后还是会被串行化，但白连一次）。
+    port_forward_inflight: AtomicBool,
+    /// 对齐进行中又收到了新需求：当前任务结束后必须再对齐一次，
+    /// 否则「刚改完规则」的那一次可能被丢掉，要等 30 秒复查才生效。
+    port_forward_pending: AtomicBool,
 }
 
 impl MachineRuntime {
@@ -441,6 +482,8 @@ impl MachineRuntime {
             stop: AtomicBool::new(false),
             install_requested: AtomicBool::new(false),
             install_force: AtomicBool::new(false),
+            port_forward_inflight: AtomicBool::new(false),
+            port_forward_pending: AtomicBool::new(false),
         });
         let supervisor = runtime.clone();
         std::thread::Builder::new()
@@ -494,7 +537,7 @@ impl MachineRuntime {
             state
                 .live
                 .as_ref()
-                .is_some_and(|line| line.config != *current)
+                .is_some_and(|line| !line.config.same_connection_target(current))
         };
         if !stale {
             return;
@@ -552,7 +595,104 @@ impl MachineRuntime {
                 .unwrap_or(Value::Null),
         );
         object.insert("generation".into(), json!(state.generation));
+        drop(state);
+        // 端口转发状态放在 view 里，`machine.add` / `machine.list` / 合并列表
+        // 都能直接带出去，不需要额外的推送通道。取报告必须在释放运行时状态
+        // 锁之后：tunnel 自己有一把锁，别嵌套两把无关的锁。
+        object.insert("port_forward".into(), self.port_forward_report());
         view
+    }
+
+    /// 该机器当前的端口转发状态（不等待隧道建立）。
+    pub fn port_forward_report(&self) -> Value {
+        let report = crate::ssh::tunnel::report_for_owner(&port_forward_owner(&self.id));
+        serde_json::to_value(report).unwrap_or(Value::Null)
+    }
+
+    /// 异步把该机器的端口转发对齐到「同一主机所有机器条目的并集」。
+    ///
+    /// 不阻塞监督线程：隧道要建 SSH 连接、逐条请求远端监听，放在 supervisor
+    /// 的循环里会把状态刷新和重拨都拖慢。失败只记日志（并体现在 `view()`
+    /// 的 `port_forward` 里），不影响终端连接。
+    fn refresh_port_forwards(self: &Arc<Self>) {
+        if self.is_stopped() {
+            return;
+        }
+        let Some(machine) = self.machine() else {
+            return;
+        };
+        let has_rules = machine
+            .ssh
+            .port_forwards
+            .iter()
+            .any(crate::ssh::port_forward::PortForwardRule::is_complete);
+        // 自己没规则也要看一眼：同一主机可能存了另一份配置（认证方式不同）
+        // 且它登记了规则，而那份配置的 line 一直连不上。这台机器连上了，
+        // 就应该按并集把整台主机的转发建起来。
+        if !has_rules
+            && !crate::ssh::tunnel::has_live_tunnel(&machine.ssh)
+            && !crate::ssh::tunnel::host_has_demand(&machine.ssh)
+        {
+            return;
+        }
+        if self.port_forward_inflight.swap(true, Ordering::SeqCst) {
+            // 已有任务在跑：把这次需求记下来，等它结束后再对齐一次。
+            // 直接丢掉会让「用户刚改的规则」要等 30 秒复查才生效。
+            self.port_forward_pending.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        let runtime = self.clone();
+        let owner = port_forward_owner(&self.id);
+        let label = machine.name.clone();
+        let config = machine.ssh.clone();
+        let timeout = Duration::from_secs(config.timeout.max(1));
+        crate::ssh::shared_runtime::shared_ssh_runtime().spawn(async move {
+            let outcome = crate::ssh::tunnel::acquire_owned(
+                &config,
+                &owner,
+                &label,
+                &config.port_forwards,
+                timeout,
+            )
+            .await;
+            runtime.port_forward_inflight.store(false, Ordering::SeqCst);
+
+            // 机器在 acquire 期间被删除：owner 可能被重新写回注册表，
+            // 这里再释放一次，避免留下幽灵需求。
+            if runtime.is_stopped() {
+                crate::ssh::tunnel::release_owner(&owner);
+                return;
+            }
+
+            for error in &outcome.errors {
+                log::warn!("机器 {label} 端口转发失败: {error}");
+            }
+            // 30 秒复查在「什么都没有变」时也会走到这里。每台机器每天约
+            // 2880 次，写 info 会让 deepcore.log 无意义地长大；没有变化时
+            // 降到 debug，只有真正建/撤了监听或出了新错误才记一条。
+            let changed = !outcome.established.is_empty()
+                || !outcome.adopted.is_empty()
+                || !outcome.errors.is_empty();
+            let summary = format!(
+                "机器 {label} 端口转发已对齐：新建 {}，复用 {}，接手 {}，失败 {}",
+                outcome.established.len(),
+                outcome.reused.len(),
+                outcome.adopted.len(),
+                outcome.errors.len() + outcome.suppressed_errors
+            );
+            if changed {
+                log::info!("{summary}");
+            } else {
+                log::debug!("{summary}");
+            }
+
+            // 对齐期间又来了新需求：再跑一轮。规则已经从最新配置登记进
+            // owner 表，这一轮会把并集拉到最新。
+            if runtime.port_forward_pending.swap(false, Ordering::SeqCst) {
+                runtime.refresh_port_forwards();
+            }
+        });
     }
 
     fn status(&self) -> LinkStatus {
@@ -1025,14 +1165,22 @@ impl MachineRuntime {
                 machine.name,
                 hello["hostname"].as_str().unwrap_or("unknown")
             );
+            // 每次 line 连上都对齐一次：隧道按主机共享，line 重连不代表
+            // 隧道断了，`plan` 会复用已装好的规则，不会重复请求监听。
+            self.refresh_port_forwards();
             backoff = RECONNECT_MIN;
             login_step = 0;
             let mut next_status = Instant::now() + STATUS_REFRESH;
+            let mut next_port_forward = Instant::now() + PORT_FORWARD_REFRESH;
 
             while !self.stop.load(Ordering::SeqCst)
                 && !client.is_closed()
                 && !self.install_requested.load(Ordering::SeqCst)
             {
+                if Instant::now() >= next_port_forward {
+                    next_port_forward = Instant::now() + PORT_FORWARD_REFRESH;
+                    self.refresh_port_forwards();
+                }
                 if client.silent_for(REMOTE_SILENCE_TIMEOUT) {
                     self.invalidate_line(
                         generation,
@@ -1193,7 +1341,19 @@ impl Machines {
             book: book.clone(),
             runtimes: Mutex::new(HashMap::new()),
         });
-        for machine in book.snapshot() {
+        let snapshot = book.snapshot();
+        // 先把所有机器条目的转发需求登记进共享隧道，再启动监督线程。
+        // 同一主机可能有多份配置：先登记完，第一个连上的 line 就能看到完整
+        // 并集；否则它只会按自己那份规则建隧道，另一份稍后再把规则改掉。
+        for machine in &snapshot {
+            crate::ssh::tunnel::register_owner(
+                &machine.ssh,
+                &port_forward_owner(&machine.id),
+                &machine.name,
+                &machine.ssh.port_forwards,
+            );
+        }
+        for machine in snapshot {
             machines.start_runtime(machine.id);
         }
         machines
@@ -1206,19 +1366,37 @@ impl Machines {
         session: Option<String>,
     ) -> Result<Machine, String> {
         let machine = self.book.ensure(ssh, name, session)?;
+        // 配置（含端口转发规则）可能在上次连接后被用户改过：先更新 owner，
+        // 即使 line 已经连着，隧道也会按新的并集增量对齐。
+        crate::ssh::tunnel::register_owner(
+            &machine.ssh,
+            &port_forward_owner(&machine.id),
+            &machine.name,
+            &machine.ssh.port_forwards,
+        );
         let mut runtimes = self
             .runtimes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match runtimes.get(&machine.id) {
             Some(runtime) => {
-                // **配置变了就必须作废现有 line。**
+                // **连接目标变了就必须作废现有 line。**
                 //
                 // `MachineBook::ensure` 只更新 `machines.json` 里的配置，而
                 // 活着的 line 用的是建连时的 host/port/认证。用户改了端口
                 // 或换了主机后，旧实现会继续对着**旧目标**说话，直到 45 秒
                 // 静默超时把它作废——这期间的所有操作都打到了错误的机器上。
+                //
+                // 只改端口转发规则不在此列：转发由独立的共享隧道承担，
+                // line 不需要为它重拨。
                 runtime.invalidate_if_config_changed(&machine.ssh);
+                // 只在**已有活着的 line** 时立刻对齐隧道：刚创建的 runtime
+                // 还没连上，这时候去建隧道会并发发起第二条 SSH 连接
+                // （密码 / Touch ID 会弹两次）。连上之后 supervisor 会自己
+                // 触发一次，30 秒复查也会兜住后续修改。
+                if runtime.current_line().is_some() {
+                    runtime.refresh_port_forwards();
+                }
             }
             None => {
                 let runtime = MachineRuntime::start(self.book.clone(), machine.id.clone());
@@ -1237,6 +1415,32 @@ impl Machines {
             .remove(&machine.id);
         if let Some(runtime) = runtime {
             runtime.stop();
+        }
+        // 撤销这台机器独有的规则；同一主机上其它条目的并集保留。
+        crate::ssh::tunnel::release_owner(&port_forward_owner(&machine.id));
+        Some(machine)
+    }
+
+    /// 把已有条目的配置同步成最新（不新建条目），并让隧道按新规则对齐。
+    ///
+    /// 用于「恢复一个已有标签」：用户可能在这期间改过 `ssh.json` 里的端口
+    /// 转发规则、认证或超时，但地址前缀没变。按地址前缀定位条目比按
+    /// [`Self::ensure`] 的 `ssh.id()`（含昵称）更可靠——后者会多建一条。
+    pub fn sync_config(&self, target: &str, ssh: SshConnectionConfig) -> Option<Machine> {
+        let machine = self.book.update_ssh(target, ssh)?;
+        crate::ssh::tunnel::register_owner(
+            &machine.ssh,
+            &port_forward_owner(&machine.id),
+            &machine.name,
+            &machine.ssh.port_forwards,
+        );
+        if let Some(runtime) = self.runtime(&machine.id) {
+            runtime.invalidate_if_config_changed(&machine.ssh);
+            // 与 `ensure` 同理：line 还没连上时不要在后台另外发起一条 SSH
+            // 连接；连上后 supervisor 会按并集对齐。
+            if runtime.current_line().is_some() {
+                runtime.refresh_port_forwards();
+            }
         }
         Some(machine)
     }
@@ -1990,6 +2194,60 @@ mod tests {
         assert!(machines.resolve("t1").is_none());
     }
 
+    /// 同步已有条目不能新建记录。
+    ///
+    /// 回归价值：恢复标签时用 `ensure` 会按含昵称的 `ssh.id()` 匹配，用户改过
+    /// 昵称就会多出一条指向同一台主机的机器记录。按条目名原地更新才是对的。
+    #[test]
+    fn updating_an_existing_machine_never_adds_a_record() {
+        let (book, path) = book();
+        let mut ssh = SshConnectionConfig::new("10.1.1.1", "root", AuthMethod::Agent);
+        let machine = book.ensure(ssh.clone(), Some("box".into()), None).unwrap();
+
+        ssh.nickname = Some("改过的新昵称".into());
+        let updated = book.update_ssh("box", ssh.clone()).expect("按名找到条目");
+        assert_eq!(updated.id, machine.id, "不能换 id");
+        assert_eq!(updated.name, machine.name);
+        assert_eq!(book.snapshot().len(), 1, "不能多出一条记录");
+        assert_eq!(book.snapshot()[0].ssh.nickname, ssh.nickname);
+
+        // 认不出的名字要报 None，让调用方走重新登记。
+        assert!(book.update_ssh("nope", ssh).is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 没有转发规则的机器在视图里也带 `port_forward`，且状态是 `none`。
+    #[test]
+    fn machine_view_carries_a_port_forward_report() {
+        let (book, path) = book();
+        let ssh = SshConnectionConfig::new("10.2.2.2", "root", AuthMethod::Agent);
+        let machine = book.ensure(ssh, Some("box".into()), None).unwrap();
+        let runtime = MachineRuntime {
+            book,
+            id: machine.id.clone(),
+            state: Mutex::new(RuntimeState {
+                status: LinkStatus {
+                    kind: LinkKind::Connecting,
+                    since_ms: now_ms(),
+                    why: None,
+                },
+                live: None,
+                generation: 0,
+            }),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+            install_requested: AtomicBool::new(false),
+            install_force: AtomicBool::new(false),
+            port_forward_inflight: AtomicBool::new(false),
+            port_forward_pending: AtomicBool::new(false),
+        };
+
+        let view = runtime.view();
+        assert_eq!(view["port_forward"]["state"], "none");
+        assert!(view["port_forward"]["message"].is_null());
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn remote_command_checks_install_before_anything_else() {
         let command = remote_connect_command(Some("ok"));
@@ -2038,6 +2296,8 @@ mod tests {
             stop: AtomicBool::new(false),
             install_requested: AtomicBool::new(false),
             install_force: AtomicBool::new(false),
+            port_forward_inflight: AtomicBool::new(false),
+            port_forward_pending: AtomicBool::new(false),
         };
 
         // 同样的配置（含代理标记这种"本次连接的选择"）：保持不动。
@@ -2088,6 +2348,8 @@ mod tests {
             stop: AtomicBool::new(false),
             install_requested: AtomicBool::new(false),
             install_force: AtomicBool::new(false),
+            port_forward_inflight: AtomicBool::new(false),
+            port_forward_pending: AtomicBool::new(false),
         };
 
         assert!(runtime.line_is_current(7));
@@ -2133,6 +2395,8 @@ mod tests {
             stop: AtomicBool::new(false),
             install_requested: AtomicBool::new(false),
             install_force: AtomicBool::new(false),
+            port_forward_inflight: AtomicBool::new(false),
+            port_forward_pending: AtomicBool::new(false),
         };
 
         std::thread::sleep(Duration::from_millis(30));

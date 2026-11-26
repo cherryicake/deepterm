@@ -176,6 +176,32 @@ impl PartialEq for SshConnectionConfig {
 impl Eq for SshConnectionConfig {}
 
 impl SshConnectionConfig {
+    /// 两条配置是否指向同一个 SSH 连接目标（用于判断现有 line 是否还能用）。
+    ///
+    /// 与 [`PartialEq`] 不同：端口转发规则、昵称、分组、排序、保存选项等
+    /// 不影响 SSH 连接的字段不参与。端口转发已由独立的共享隧道承担，改规则
+    /// 不需要作废正在承载终端的 line；host/port/用户/认证变了才必须重拨。
+    ///
+    /// 代理开关不参与：它是「本次连接的选择」，`ensure` 每次请求都可能带
+    /// 不同的值；若按它重拨，健康的 line 会被反复踢掉。隧道建立需要区分
+    /// 传输路径时用 [`Self::same_connection_route`]。
+    pub fn same_connection_target(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.auth_method == other.auth_method
+            && self.extra_args == other.extra_args
+            && self.timeout == other.timeout
+    }
+
+    /// 连接目标与传输路径（含代理开关）都相同。
+    ///
+    /// 隧道建立失败要回退到同主机的另一份配置时用这个：只差一个代理开关的
+    /// 两份配置仍算两条路径，值得各试一次。
+    pub fn same_connection_route(&self, other: &Self) -> bool {
+        self.same_connection_target(other) && self.use_system_proxy == other.use_system_proxy
+    }
+
     /// 获取连接唯一标识符（基于用户名、主机、端口和昵称生成）
     pub fn id(&self) -> String {
         generate_id(
@@ -847,6 +873,58 @@ mod tests {
 
         assert_eq!(direct, proxied, "代理标记不该让主机变得不相等");
         assert_eq!(direct.id(), proxied.id(), "主机 id 与代理选择无关");
+    }
+
+    #[test]
+    fn port_forward_changes_do_not_invalidate_a_healthy_line() {
+        // 转发由独立的共享隧道承担：用户在 Host 表单里加一条规则，不该
+        // 把正在承载终端的 SSH line 作废重连。
+        use crate::ssh::port_forward::PortForwardRule;
+
+        let base = SshConnectionConfig::new("example.com", "admin", AuthMethod::Agent);
+        let mut changed = base.clone();
+        changed.port_forwards.push(PortForwardRule {
+            bind_host: "127.0.0.1".into(),
+            bind_port: 7893,
+            target_host: "127.0.0.1".into(),
+            target_port: 7893,
+            description: String::new(),
+        });
+        changed.nickname = Some("别名".into());
+
+        assert_ne!(base, changed, "配置相等性仍应看出规则变化");
+        assert!(
+            base.same_connection_target(&changed),
+            "只改转发规则/昵称不该让 line 重连"
+        );
+    }
+
+    #[test]
+    fn connection_target_changes_invalidate_the_line() {
+        let base = SshConnectionConfig::new("example.com", "admin", AuthMethod::Agent);
+
+        let mut other_host = base.clone();
+        other_host.host = "example.org".into();
+        assert!(!base.same_connection_target(&other_host));
+
+        let mut other_port = base.clone();
+        other_port.port = 2222;
+        assert!(!base.same_connection_target(&other_port));
+
+        let mut other_auth = base.clone();
+        other_auth.auth_method = AuthMethod::Auto;
+        assert!(!base.same_connection_target(&other_auth));
+
+        let mut proxied = base.clone();
+        proxied.use_system_proxy = true;
+        assert!(
+            base.same_connection_target(&proxied),
+            "代理是本次连接的选择，不该让健康的 line 反复重拨"
+        );
+        assert!(
+            !base.same_connection_route(&proxied),
+            "但隧道回退要能区分代理路径与直连路径"
+        );
     }
 
     #[test]
