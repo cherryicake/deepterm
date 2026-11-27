@@ -2,14 +2,17 @@
 
 use super::*;
 
-/// 把 GitPanel 的状态快照推给文件树着色。
+/// 把 GitPanel 的状态快照推给文件树着色（含被 `.gitignore` 忽略的路径）。
 fn push_git_status(
     git_panel: &gpui::Entity<crate::sidebar_view::git_panel::GitPanel>,
     file_tree: &gpui::Entity<SidebarFileTree>,
     cx: &mut gpui::App,
 ) {
-    let snapshot = git_panel.read(cx).status_snapshot();
-    file_tree.update(cx, |tree, cx| tree.set_git_status(snapshot, cx));
+    let (snapshot, ignored) = {
+        let panel = git_panel.read(cx);
+        (panel.status_snapshot(), panel.ignored_paths())
+    };
+    file_tree.update(cx, |tree, cx| tree.set_git_status(snapshot, ignored, cx));
 }
 
 impl MacosSidebar {
@@ -532,9 +535,12 @@ impl MacosSidebar {
             }
         };
 
+        // 侧栏留白保持原样（内容不能贴到圆角边框上）。滚动条的贴边由
+        // `SidebarFileTree` 自己在最外层处理。
         div()
-            .w_full()
-            .h_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(header)
@@ -545,6 +551,80 @@ impl MacosSidebar {
                     .overflow_hidden()
                     .child(content_element),
             )
+    }
+
+    /// 文件树的纵向/横向滚动条（画在侧栏 `inner` 层）。
+    ///
+    /// 为什么不画在文件树内部：侧栏内容区有 `pr(12)` / `pb(16)` 留白，内部
+    /// 覆盖层就永远离面板边界差这一整段；而 GPUI 的 flex 布局不允许用负
+    /// margin 把元素撑出父内容区。挂在 `inner` 上时，绝对定位的 `right`/
+    /// `bottom` 是相对**边框盒内侧**量的（父级 padding 不参与，有测试固定），
+    /// 因此直接给 `SIDEBAR_SCROLLBAR_GAP` 就贴在面板边界内侧。
+    pub(super) fn render_file_tree_scrollbars(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        if self.file_tree_panel_tabs.current != FileTreePanel::Files {
+            return Vec::new();
+        }
+        let Some(tree) = self.file_tree_view.clone() else {
+            return Vec::new();
+        };
+        let theme = cx.theme().ui;
+        let bar = crate::editor::markdown_live::scrollbar::BAR_THICKNESS;
+        let tree = tree.read(cx);
+        // 绝对定位的 `right`/`bottom` 是相对**边框盒内侧**量的，父级的
+        // `padding`（`pr(12)` / `pb(16)`）对它完全不起作用（实测：300px 宽的
+        // 盒子里 `right: 0` 落在 x=294，padding 未参与）。因此这里直接用
+        // `gap`，不需要再补偿留白——早先按 `-(inset - gap)` 算，会把滚动条推到
+        // 盒子外面去，表现就是「完全看不见」。
+        let v = div()
+            .id("file-tree-vscroll-bar")
+            .debug_selector(|| "file-tree-vscroll-bar".to_string())
+            .absolute()
+            .top(px(0.))
+            .bottom(px(SIDEBAR_SCROLLBAR_GAP))
+            .right(px(SIDEBAR_SCROLLBAR_GAP))
+            .w(bar)
+            .child(
+                crate::editor::markdown_live::scrollbar::scroll_bar_with_viewport(
+                    gpui::Axis::Vertical,
+                    tree.vertical_scrollbar_state(),
+                    tree.vertical_scroll_handle(),
+                    theme.border.opacity(0.7),
+                    theme.border_strong,
+                    false,
+                    // 视口长度取 `uniform_list` 自己的高度：条带画在侧栏层，
+                    // canvas 高度是整个侧栏，与列表视口不同。
+                    Some(|handle: &gpui::ScrollHandle| handle.bounds().size.height),
+                ),
+            )
+            .into_any_element();
+        let h = div()
+            .id("file-tree-hscroll-bar")
+            .debug_selector(|| "file-tree-hscroll-bar".to_string())
+            .absolute()
+            .left(px(0.))
+            .right(px(SIDEBAR_SCROLLBAR_GAP))
+            // 贴的是**侧栏面板**（`inner`，就是那块圆角玻璃）的底边，不是窗口
+            // 底边。`inner` 是 `padded` 的子元素，而 `padded` 有 `pb(8)`，所以
+            // `inner` 的底边本来就在窗口底边上方 8px——这里只需留 `gap`，不能
+            // 再去抵那 8px，否则滚动条会被推到面板外面（贴在窗口边上）。
+            .bottom(px(SIDEBAR_SCROLLBAR_GAP))
+            .h(bar)
+            .child(
+                crate::editor::markdown_live::scrollbar::scroll_bar_with_viewport(
+                    gpui::Axis::Horizontal,
+                    tree.horizontal_scrollbar_state(),
+                    tree.horizontal_scroll_handle(),
+                    theme.border.opacity(0.7),
+                    theme.border_strong,
+                    true,
+                    Some(|handle: &gpui::ScrollHandle| handle.bounds().size.width),
+                ),
+            )
+            .into_any_element();
+        vec![v, h]
     }
 
     fn render_file_tree_panel_tabs(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -634,5 +714,76 @@ impl MacosSidebar {
         }
 
         container.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod absolute_inset_tests {
+    use super::SIDEBAR_SCROLLBAR_GAP;
+    use gpui::prelude::*;
+    use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
+
+    /// 绝对定位的 `right`/`bottom` 相对**边框盒内侧**，父级 `padding` 不参与。
+    ///
+    /// 这条是文件树滚动条「完全看不见」的根因：侧栏 `inner` 有 `pr(12)`，
+    /// 若按「绝对定位在内容区内」补偿（`right: -(12 - gap)`），滚动条会被推到
+    /// 盒子外面（实测 300px 宽的盒子里落到 x=304）。把这个事实固定成测试，
+    /// 以后就不会再按错误假设去减留白。
+    struct Probe;
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .w(px(300.))
+                .h(px(300.))
+                .pr(px(12.))
+                .pb(px(16.))
+                .child(
+                    div()
+                        .id("probe-right0")
+                        .debug_selector(|| "probe-right0".to_string())
+                        .absolute()
+                        .right(px(0.))
+                        .bottom(px(0.))
+                        .w(px(6.))
+                        .h(px(6.)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn absolute_inset_ignores_parent_padding(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let window = cx.open_window(gpui::size(px(300.), px(300.)), |_, _| Probe);
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        let bounds = cx.debug_bounds("probe-right0").expect("探针元素必须渲染");
+        // 右缘贴住 300（而不是 300 - 12），证明 `pr(12)` 不参与定位。
+        assert_eq!(
+            bounds.right(),
+            px(300.),
+            "绝对定位 right:0 应贴在边框盒内侧，不受父级 padding 影响（实际 right={:?}）",
+            bounds.right()
+        );
+        assert_eq!(
+            bounds.bottom(),
+            px(300.),
+            "bottom:0 同理，不受 pb(16) 影响（实际 bottom={:?}）",
+            bounds.bottom()
+        );
+
+        // 侧栏的真实层次：窗口 > padded(pb 8) > inner(玻璃面板, pb 16)。
+        // 滚动条挂在 `inner` 上，因此它贴的是**面板**底边——距窗口底边还多出
+        // 外层那 8px。搞错这一层会把滚动条推到面板外面（贴到窗口边上）。
+        let panel_bottom = px(300.) - px(8.); // padded 的 pb(8) 之后
+        assert_eq!(
+            panel_bottom - px(SIDEBAR_SCROLLBAR_GAP),
+            px(290.),
+            "横向条应落在面板底边上方 gap 处（面板底边 {panel_bottom:?}）"
+        );
     }
 }

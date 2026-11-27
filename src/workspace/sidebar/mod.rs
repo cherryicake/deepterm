@@ -51,6 +51,14 @@ use crate::ssh::SshConnectionConfig;
 use crate::terminal_view::TerminalView;
 use crate::theme::ActiveTheme;
 
+/// 侧栏内容区的右侧留白（`inner` 的 `pr`）。内容不该顶到圆角边框上。
+pub(crate) const SIDEBAR_CONTENT_INSET: f32 = 12.0;
+/// 侧栏内容区的底部留白（`inner` 的 `pb`）。
+pub(crate) const SIDEBAR_BOTTOM_INSET: f32 = 16.0;
+/// 滚动条与侧栏面板边界之间保留的间距（逻辑像素）。
+///
+/// 2px：视觉上基本贴边，又不会和面板描边糊在一起。
+pub(crate) const SIDEBAR_SCROLLBAR_GAP: f32 = 2.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 500.0;
 const ANIMATION_ENTER_MS: u64 = 300;
@@ -718,9 +726,9 @@ impl Render for MacosSidebar {
             .flex()
             .flex_col()
             .pt(px(48.0))
-            .pb(px(16.0))
+            .pb(px(SIDEBAR_BOTTOM_INSET))
             .pl(px(12.0))
-            .pr(px(12.0))
+            .pr(px(SIDEBAR_CONTENT_INSET))
             .child(glass_shade)
             .child(glass_highlight)
             .child(drag_region)
@@ -731,7 +739,12 @@ impl Render for MacosSidebar {
                 SidebarView::Host => self.render_host_content().into_any_element(),
                 SidebarView::Keychain => self.render_keychain_content().into_any_element(),
                 SidebarView::FileTree => self.render_file_tree_content(cx).into_any_element(),
-            });
+            })
+            // 文件树的滚动条挂在 `inner` 这一层：它需要贴的是**面板**边界
+            // （`inner` 的边框盒），而不是内容区。挂进文件树内部的话，位置会
+            // 被 `pr`/`pb` 留白推离边界，且 GPUI 的 flex 布局不允许用负 margin
+            // 把元素撑出父内容区。
+            .children(self.render_file_tree_scrollbars(cx));
 
         // Resize handle：贴 sidebar 右边缘，默认透明，hover 显淡色背景
         let resize_handle = div()

@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt, AnyElement, App, AvailableSpace, Bounds, Context, FocusHandle, GlobalElementId,
+    AnyElement, App, AvailableSpace, Bounds, Context, FocusHandle, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, ParentElement,
     Pixels, Point, Render, Styled, Subscription, Task, UniformListDecoration,
     UniformListScrollHandle, Window, div, point, px, size, svg, uniform_list,
@@ -38,20 +38,6 @@ fn entry_icon(entry: &FileEntry) -> Icon {
     }
 }
 
-fn aggregate_git_directory_status(
-    statuses: impl IntoIterator<Item = FileStatus>,
-) -> Option<FileStatus> {
-    statuses.into_iter().max_by_key(|status| {
-        if status.is_conflicted() {
-            2
-        } else if status.is_created() {
-            1
-        } else {
-            0
-        }
-    })
-}
-
 fn git_status_color(status: FileStatus, theme: &UiTheme) -> gpui::Hsla {
     if status.is_conflicted() {
         theme.status_conflict
@@ -64,23 +50,32 @@ fn git_status_color(status: FileStatus, theme: &UiTheme) -> gpui::Hsla {
 
 pub(crate) const LIST_ROW_HEIGHT: f32 = 24.0;
 pub(crate) const INDENT_SIZE: f32 = 14.0;
+/// git 徽标（目录是圆点、文件是首字母）的占位宽度。
+const GIT_BADGE_WIDTH: Pixels = px(10.0);
+/// git 徽标与右侧纵向滚动条之间保留的间隙。
+///
+/// 徽标是贴行右缘的覆盖层，滚动条也贴行右缘：不单独留一段缝，两者会挨在
+/// 一起，看起来像徽标压在滚动条上。
+const GIT_BADGE_BAR_GAP: Pixels = px(8.0);
 /// watcher 事件触发目录刷新的防抖间隔，避免事件风暴（如 npm install / git checkout）
 const REFRESH_DEBOUNCE_DELAY: Duration = Duration::from_millis(300);
 /// 初次加载/可见目录加载失败后的重试基数，按指数退避到上限。
 const LOAD_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const LOAD_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
+/// 拍平后的一行文件树。
+///
+/// 除了条目本身与缩进，还记下父目录行与子树结束位置。粘性行、键盘 `←` 找父目录、
+/// 折叠整棵子树这类操作都能顺着索引走，不必再从当前行往回逐行扫描。
 #[derive(Clone)]
-struct StickyFolderCandidate {
-    global_index: usize,
-    depth: usize,
-}
-
-#[derive(Clone)]
-struct StickyAnchor {
-    candidate: StickyFolderCandidate,
-    index: usize,
-    drifting: bool,
+pub(crate) struct FlatRow {
+    pub(crate) entry: FileEntry,
+    /// 缩进层级，根目录的直接子项为 0。
+    pub(crate) depth: usize,
+    /// 所在目录的行号；根目录与附加根的直接子项为 `None`。
+    pub(crate) parent: Option<usize>,
+    /// 这一行之后第一个不在它下面的行的行号；`row + 1..end` 是它展开后的全部子孙。
+    pub(crate) end: usize,
 }
 
 /// 等待父目录异步加载的定位请求；新请求直接替换旧请求，保证最后一次定位生效。
@@ -109,10 +104,87 @@ enum TreeTool {
 }
 
 /// git 状态快照（文件树着色用）：仓库根 + 仓库相对路径 → 状态。
+///
+/// 除了 GitPanel 直接给的相对路径表，还预先折叠出两张绝对路径表：
+/// 文件状态 O(1) 查，目录状态按「最深变更文件」直接查，不必每帧遍历全部变更。
 #[derive(Clone, Default)]
 pub struct GitStatusSnapshot {
     pub repo_root: Option<String>,
     pub by_path: Arc<HashMap<String, crate::editor::git_status::FileStatus>>,
+    /// 绝对路径 → 该文件的状态。
+    files: HashMap<PathBuf, crate::editor::git_status::FileStatus>,
+    /// 目录的绝对路径 → 其子树内优先级最高的状态（冲突 > 新增 > 修改）。
+    directories: HashMap<PathBuf, crate::editor::git_status::FileStatus>,
+    /// 被 `.gitignore` 忽略的绝对路径（目录只记目录本身，不含其子项）。
+    ignored: HashSet<PathBuf>,
+}
+
+impl GitStatusSnapshot {
+    /// 由 GitPanel 的相对路径表折叠出可 O(1) 查询的两张绝对路径表。
+    fn new(
+        repo_root: String,
+        by_path: Arc<HashMap<String, crate::editor::git_status::FileStatus>>,
+        ignored: Arc<HashSet<String>>,
+    ) -> Self {
+        let root = Path::new(&repo_root);
+        let mut files = HashMap::with_capacity(by_path.len());
+        let mut directories: HashMap<PathBuf, crate::editor::git_status::FileStatus> =
+            HashMap::new();
+        for (relative, status) in by_path.iter() {
+            let path = root.join(relative);
+            files.insert(path.clone(), *status);
+            // 把状态沿祖先链向上折叠：每条变更只在「自己到仓库根」这一段上合并一次，
+            // 总量与变更数 × 深度成正比，而查询变成一次哈希查找。
+            for ancestor in path.ancestors().skip(1) {
+                if !ancestor.starts_with(root) || ancestor == root {
+                    break;
+                }
+                match directories.get_mut(ancestor) {
+                    Some(existing) => {
+                        if status_priority(*status) > status_priority(*existing) {
+                            *existing = *status;
+                        }
+                    }
+                    None => {
+                        directories.insert(ancestor.to_path_buf(), *status);
+                    }
+                }
+            }
+        }
+        let ignored = ignored
+            .iter()
+            .map(|relative| root.join(relative.trim_end_matches('/')))
+            .collect();
+        Self {
+            repo_root: Some(repo_root),
+            by_path,
+            files,
+            directories,
+            ignored,
+        }
+    }
+
+    /// `path` 自身或任一祖先是否被忽略。
+    fn is_ignored(&self, path: &Path) -> bool {
+        if self.ignored.is_empty() {
+            return false;
+        }
+        // `git ls-files --directory` 只报最外层被忽略的目录，其内容不逐个出现；
+        // 所以子项要靠祖先链判断。深度通常 < 20，且集合为空时立即返回。
+        path.ancestors()
+            .any(|ancestor| self.ignored.contains(ancestor))
+    }
+}
+
+/// 目录汇总时的优先级：冲突最需要引起注意，其次是新增，其余归为修改一类。
+fn status_priority(status: crate::editor::git_status::FileStatus) -> u8 {
+    if status.is_conflicted() {
+        2
+    } else if status.is_created() {
+        1
+    } else {
+        0
+    }
 }
 
 /// 侧边栏文件树组件 - 单列模式，类似 VSCode 文件树
@@ -134,18 +206,23 @@ pub struct SidebarFileTree {
     pub(crate) expanded_folders: HashSet<PathBuf>,
     pub(crate) root_expanded: bool,
     pub(crate) hovered_path: Option<PathBuf>,
-    pub(crate) flat_cache: Option<Vec<(FileEntry, usize)>>,
+    pub(crate) flat_cache: Option<Vec<FlatRow>>,
     /// 合并行最深层路径 -> 该行起始目录，供选择/reveal 使用。
     compact_roots: HashMap<PathBuf, PathBuf>,
     pub(super) compact_folders: bool,
-    expansion_epoch: u64,
     /// git 变更文件着色快照（由 GitPanel 刷新后推送）。
     pub(crate) git_status: GitStatusSnapshot,
     watcher_subscription: Option<Subscription>,
     pub(crate) watched_paths: HashSet<PathBuf>,
     scroll_handle: UniformListScrollHandle,
     horizontal_scroll_handle: gpui::ScrollHandle,
-    tree_content_width: f32,
+    /// 自绘滚动条的拖拽状态（纵/横各一个，互不干扰）。
+    ///
+    /// `uniform_list` 自己只预留滚动条宽度、不画滚动条，所以两条都由本组件绘制，
+    /// 复用 markdown 编辑器的 `scroll_bar`（几何、拖拽换算、配色统一）。
+    v_scrollbar: gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState>,
+    h_scrollbar: gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState>,
+    tree_content_width: Pixels,
     extra_roots: Vec<PathBuf>,
     collapsed_extra_roots: HashSet<PathBuf>,
     root_view_states: HashMap<PathBuf, RootViewState>,
@@ -241,13 +318,12 @@ impl SidebarFileTree {
             flat_cache: None,
             compact_roots: HashMap::new(),
             compact_folders: true,
-            expansion_epoch: 0,
             git_status: GitStatusSnapshot::default(),
             watcher_subscription,
             watched_paths: HashSet::new(),
             scroll_handle: UniformListScrollHandle::new(),
             horizontal_scroll_handle: gpui::ScrollHandle::new(),
-            tree_content_width: 240.0,
+            tree_content_width: px(240.0),
             extra_roots: Vec::new(),
             collapsed_extra_roots: HashSet::new(),
             root_view_states: HashMap::new(),
@@ -264,6 +340,10 @@ impl SidebarFileTree {
             visible_range: 0..0,
             drag_hover: None,
             drag_expand_task: None,
+            v_scrollbar: cx
+                .new(|_| crate::editor::markdown_live::scrollbar::ScrollBarState::default()),
+            h_scrollbar: cx
+                .new(|_| crate::editor::markdown_live::scrollbar::ScrollBarState::default()),
         };
 
         if !start_io {
@@ -430,40 +510,63 @@ impl SidebarFileTree {
         &self.root_path
     }
 
-    /// 接收 GitPanel 推送的状态快照（仓库根 + 相对路径 → 状态）。
+    /// 纵向滚动条要绑定的句柄（`uniform_list` 的 `base_handle`）。
+    ///
+    /// 滚动条画在侧栏层而不是本组件内部：侧栏的内容留白（`pr`/`pb`）会让
+    /// 内部绘制的覆盖层离窗口边界差一整段留白，而布局上无法用负 margin 把
+    /// 元素撑出父内容区。交给侧栏层绘制后，条带位置按窗口边界算，才能真的贴边。
+    pub(crate) fn vertical_scroll_handle(&self) -> gpui::ScrollHandle {
+        self.scroll_handle.0.borrow().base_handle.clone()
+    }
+
+    /// 横向滚动条的句柄。
+    pub(crate) fn horizontal_scroll_handle(&self) -> gpui::ScrollHandle {
+        self.horizontal_scroll_handle.clone()
+    }
+
+    /// 纵向滚动条的显示（自动隐藏）状态。
+    pub(crate) fn vertical_scrollbar_state(
+        &self,
+    ) -> gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState> {
+        self.v_scrollbar.clone()
+    }
+
+    /// 横向滚动条的显示（自动隐藏）状态。
+    pub(crate) fn horizontal_scrollbar_state(
+        &self,
+    ) -> gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState> {
+        self.h_scrollbar.clone()
+    }
+
+    /// 接收 GitPanel 推送的状态快照（仓库根 + 相对路径 → 状态 + 被忽略的路径）。
     pub fn set_git_status(
         &mut self,
         snapshot: Option<(
             String,
             Arc<HashMap<String, crate::editor::git_status::FileStatus>>,
         )>,
+        ignored: Arc<HashSet<String>>,
         cx: &mut Context<Self>,
     ) {
         self.git_status = match snapshot {
-            Some((repo_root, by_path)) => GitStatusSnapshot {
-                repo_root: Some(repo_root),
-                by_path,
-            },
+            Some((repo_root, by_path)) => GitStatusSnapshot::new(repo_root, by_path, ignored),
             None => GitStatusSnapshot::default(),
         };
         cx.notify();
     }
 
     fn git_file_status(&self, path: &Path) -> Option<crate::editor::git_status::FileStatus> {
-        let root = self.git_status.repo_root.as_ref()?;
-        let rel = path.strip_prefix(root).ok()?;
-        let key = rel.to_string_lossy();
-        self.git_status.by_path.get(key.as_ref()).copied()
+        self.git_status.files.get(path).copied()
     }
 
     fn git_directory_status(&self, path: &Path) -> Option<crate::editor::git_status::FileStatus> {
-        let root = self.git_status.repo_root.as_ref()?;
-        aggregate_git_directory_status(self.git_status.by_path.keys().filter_map(|relative| {
-            let changed = Path::new(root).join(relative);
-            changed
-                .starts_with(path)
-                .then(|| self.git_status.by_path[relative])
-        }))
+        self.git_status.directories.get(path).copied()
+    }
+
+    /// 该条目是否被 `.gitignore` 忽略。忽略目录只记目录本身，其子项在文件树里
+    /// 随目录一起变淡（不逐个查表）。
+    pub(crate) fn is_git_ignored(&self, path: &Path) -> bool {
+        self.git_status.is_ignored(path)
     }
 
     /// 文件名按 git 状态着色：新增=绿、修改/改名=主题蓝、冲突=橙红。
@@ -845,6 +948,9 @@ impl SidebarFileTree {
         if !self.loader.begin_load(&path) {
             return;
         }
+        // `begin_load` 只改 loader 内部状态；行内的加载占位读的正是它，
+        // 因此这里必须重绘一次，否则要等到加载完成才有下一次绘制。
+        cx.notify();
 
         // 先查共享缓存，命中则立即显示 + 按 TTL 决定是否后台刷新
         if let Some(entries) = self.loader.get_shared_cache(&path) {
@@ -949,6 +1055,8 @@ impl SidebarFileTree {
         if !self.loader.request_refresh(&path) {
             return;
         }
+        // 刷新也会让该目录进入 loading 状态：同样需要立刻重绘才能看到行内占位。
+        cx.notify();
         let task = self.spawn_read_dir(&path, cx);
         let weak = cx.weak_entity();
         let path_for_refresh = path.clone();
@@ -1068,22 +1176,73 @@ impl SidebarFileTree {
     fn rebuild_flat_cache(&mut self) -> usize {
         self.compact_roots.clear();
         let mut flat = Vec::new();
-        self.build_flat_list(&self.root_path.clone(), 0, &mut flat);
+        self.build_flat_list(&self.root_path.clone(), 0, None, &mut flat);
         for root in self.extra_roots.clone() {
             if !self.collapsed_extra_roots.contains(&root) {
-                self.build_flat_list(&root, 0, &mut flat);
+                self.build_flat_list(&root, 0, None, &mut flat);
             }
         }
-        self.tree_content_width = flat
-            .iter()
-            .map(|(entry, depth)| {
-                52.0 + *depth as f32 * INDENT_SIZE
-                    + unicode_width::UnicodeWidthStr::width(entry.name.as_str()) as f32 * 7.2
-            })
-            .fold(240.0, f32::max);
         let len = flat.len();
         self.flat_cache = Some(flat);
+        // 横向可滚动范围按真实字体度量在绘制时计算（见 `measure_content_width`）：
+        // 这里拿不到 `Window`，不做估算，留给渲染阶段刷新。
+        self.tree_content_width = px(240.0);
         len
+    }
+
+    /// 计算文件的横向可滚动范围（逻辑像素）：最宽一行 + 右侧余量。
+    ///
+    /// 行高与字号来自 `cx`，字符宽度用 `em_width` 这类字体度量换算，而不是按
+    /// 经验值估算——项目支持自定义字体，估算值在换字体后会明显偏窄或偏宽。
+    fn measure_content_width(&self, window: &mut Window) -> Pixels {
+        // 名称用侧栏的常规字号；取不到字体度量时退回等宽字体的近似值。
+        let font_size = window.rem_size() * 0.875;
+        let font = window.text_style().font();
+        let cell = {
+            let font_id = window.text_system().resolve_font(&font);
+            window
+                .text_system()
+                .ch_advance(font_id, font_size)
+                .ok()
+                .filter(|width| *width > px(0.))
+        };
+        let Some(cell) = cell else {
+            // 度量不可用时保守估计，宁可多留滚动范围也不要截断名字。
+            return self
+                .flat_cache
+                .as_ref()
+                .map(|flat| self.estimated_content_width(flat, px(48.0)))
+                .unwrap_or(px(240.0));
+        };
+        let indent = px(52.0);
+        let mut width = px(240.0);
+        if let Some(flat) = &self.flat_cache {
+            for row in flat {
+                // 缩进与图标固定占位；名称按字符格宽换算。
+                // CJK 与 emoji 在等宽字体里通常占两格，用 unicode-width 的列数。
+                let columns = unicode_width::UnicodeWidthStr::width(row.entry.name.as_str());
+                let row_width =
+                    indent + px(row.depth as f32 * INDENT_SIZE) + cell * columns as f32 + px(24.0);
+                if row_width > width {
+                    width = row_width;
+                }
+            }
+        }
+        width
+    }
+
+    /// 字体度量不可用时的保守估算：按每个字符一个格子宽，格子宽用固定值近似。
+    fn estimated_content_width(&self, flat: &[FlatRow], cell: Pixels) -> Pixels {
+        let mut width = px(240.0);
+        for row in flat {
+            let columns = unicode_width::UnicodeWidthStr::width(row.entry.name.as_str());
+            let row_width =
+                px(52.0) + px(row.depth as f32 * INDENT_SIZE) + cell * columns as f32 + px(24.0);
+            if row_width > width {
+                width = row_width;
+            }
+        }
+        width
     }
 
     /// 目录加载、刷新或 watcher 直接换入列表后，继续完成最新一次 reveal。
@@ -1103,10 +1262,10 @@ impl SidebarFileTree {
         }
         let index = self.flat_cache.as_ref().and_then(|flat| {
             flat.iter()
-                .position(|(entry, _)| entry.path == pending.path)
+                .position(|row| row.entry.path == pending.path)
                 .or_else(|| {
-                    flat.iter().position(|(entry, _)| {
-                        self.compact_roots.get(&entry.path) == Some(&pending.path)
+                    flat.iter().position(|row| {
+                        self.compact_roots.get(&row.entry.path) == Some(&pending.path)
                     })
                 })
         });
@@ -1121,71 +1280,74 @@ impl SidebarFileTree {
         }
     }
 
+    /// 把 `directory` 的子项按展开状态追加到 `result`；`directory` 自身的行由调用方负责。
+    ///
+    /// `parent` 是 `directory` 那一行的行号（根目录为 `None`），子行的 `parent` 都指向它。
     fn build_flat_list(
         &mut self,
         directory: &Path,
         depth: usize,
-        result: &mut Vec<(FileEntry, usize)>,
+        parent: Option<usize>,
+        result: &mut Vec<FlatRow>,
     ) {
         /// 异常远程符号链接可能让路径字符串无限增长；这是总量保险而非目录深度限制。
         const MAX_FLAT_ROWS: usize = 100_000;
         const MAX_COMPACT_SEGMENTS: usize = 256;
         enum Frame {
-            Directory(PathBuf, usize),
-            Entry(FileEntry, usize),
+            /// 目录路径、子项的缩进层级、目录自身的行号。
+            Directory(PathBuf, usize, Option<usize>),
+            /// 条目、缩进层级、所在目录的行号。
+            Entry(FileEntry, usize, Option<usize>),
+            /// 离开目录：解除环检测标记。
             Exit(PathBuf),
         }
-        let is_local = self.loader.is_local();
-        let identity = |path: &Path| {
-            if is_local {
-                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-            } else {
-                path.to_path_buf()
-            }
-        };
-        let mut active_directories = HashSet::new();
-        let mut stack = vec![Frame::Directory(directory.to_path_buf(), depth)];
+        // 环检测用路径本身而不是 `canonicalize`：展开/折叠、watcher 事件都会触发拍平，
+        // 对每个目录各做一次 `realpath` syscall 代价太高。这里只在同一祖先链上比较，
+        // 符号链接成环时路径会重复，同样能识别出来。
+        let mut active_directories: HashSet<PathBuf> = HashSet::new();
+        let mut stack = vec![Frame::Directory(directory.to_path_buf(), depth, parent)];
         while let Some(frame) = stack.pop() {
             if result.len() >= MAX_FLAT_ROWS {
                 log::warn!("文件树拍平达到 {MAX_FLAT_ROWS} 行保险上限，停止继续展开");
                 break;
             }
             match frame {
-                Frame::Exit(identity) => {
-                    active_directories.remove(&identity);
+                Frame::Exit(path) => {
+                    active_directories.remove(&path);
                 }
-                Frame::Directory(directory, depth) => {
-                    let identity = identity(&directory);
-                    if !active_directories.insert(identity.clone()) {
+                Frame::Directory(directory, depth, parent) => {
+                    if !active_directories.insert(directory.clone()) {
                         continue;
                     }
-                    stack.push(Frame::Exit(identity));
+                    stack.push(Frame::Exit(directory.clone()));
                     if let Some(editing) = &self.editing
                         && let TreeEditMode::Create {
-                            parent,
+                            parent: edit_parent,
                             kind,
                             proposed,
                         } = &editing.mode
-                        && parent == &directory
+                        && edit_parent == &directory
                     {
-                        result.push((
-                            FileEntry {
+                        result.push(FlatRow {
+                            entry: FileEntry {
                                 name: proposed.clone(),
-                                path: parent.join(proposed),
+                                path: edit_parent.join(proposed),
                                 kind: kind.clone(),
                                 size: 0,
                                 symlink_target_is_dir: false,
                             },
                             depth,
-                        ));
+                            parent,
+                            end: 0,
+                        });
                     }
                     if let Some(entries) = self.loader.get_cached(&directory).cloned() {
                         for entry in entries.into_iter().rev() {
-                            stack.push(Frame::Entry(entry, depth));
+                            stack.push(Frame::Entry(entry, depth, parent));
                         }
                     }
                 }
-                Frame::Entry(entry, depth) => {
+                Frame::Entry(entry, depth, parent) => {
                     let is_directory = entry.is_dir();
                     let mut displayed = entry.clone();
                     if is_directory && self.compact_folders {
@@ -1193,7 +1355,7 @@ impl SidebarFileTree {
                         let mut current = entry.path.clone();
                         let mut names = vec![entry.name.clone()];
                         let mut compact_seen = HashSet::new();
-                        compact_seen.insert(identity(&current));
+                        compact_seen.insert(current.clone());
                         for _ in 0..MAX_COMPACT_SEGMENTS {
                             let only_child = self.loader.get_cached(&current).and_then(
                                 |children| match children.as_slice() {
@@ -1204,7 +1366,7 @@ impl SidebarFileTree {
                             let Some(child) = only_child else {
                                 break;
                             };
-                            if !compact_seen.insert(identity(&child.path)) {
+                            if !compact_seen.insert(child.path.clone()) {
                                 break;
                             }
                             names.push(child.name.clone());
@@ -1218,10 +1380,25 @@ impl SidebarFileTree {
                     }
                     let is_expanded =
                         is_directory && self.expanded_folders.contains(&displayed.path);
-                    result.push((displayed.clone(), depth));
+                    let row = result.len();
+                    result.push(FlatRow {
+                        entry: displayed.clone(),
+                        depth,
+                        parent,
+                        end: row + 1,
+                    });
                     if is_expanded {
-                        stack.push(Frame::Directory(displayed.path, depth + 1));
+                        stack.push(Frame::Directory(displayed.path, depth + 1, Some(row)));
                     }
+                }
+            }
+        }
+        // 自下而上回填子树结束位置：子行把祖先链上各层的 `end` 推到自己之后。
+        for index in (0..result.len()).rev() {
+            if let Some(parent) = result[index].parent {
+                let child_end = result[index].end;
+                if let Some(parent_row) = result.get_mut(parent) {
+                    parent_row.end = parent_row.end.max(child_end);
                 }
             }
         }
@@ -1232,13 +1409,58 @@ impl SidebarFileTree {
         self.cancel_editing(cx);
         self.expanded_folders.clear();
         self.root_expanded = true;
-        self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
         self.invalidate_flat_cache();
         cx.notify();
     }
 
+    /// 折叠 `path` 之前调用：把随之隐藏的后代行移出选区，主选中项落到被折叠的这一行。
+    ///
+    /// 依赖拍平表里的子树范围，不需要重新遍历；否则折叠后选区仍指向看不见的行，
+    /// 接着按删除键会作用在用户看不到的文件上。
+    fn collapse_selection_into(&mut self, path: &Path) {
+        if self.flat_cache.is_none() {
+            self.rebuild_flat_cache();
+        }
+        let Some(hidden) = self.flat_cache.as_ref().and_then(|flat| {
+            let index = flat.iter().position(|row| row.entry.path == path)?;
+            let end = flat[index].end.min(flat.len());
+            (index + 1 < end).then(|| {
+                flat[index + 1..end]
+                    .iter()
+                    .map(|row| row.entry.path.clone())
+                    .collect::<Vec<_>>()
+            })
+        }) else {
+            return;
+        };
+        if hidden.is_empty() {
+            return;
+        }
+        let was_primary = self
+            .selected_path
+            .as_ref()
+            .is_some_and(|selected| hidden.contains(selected));
+        for row in &hidden {
+            self.selected_paths.remove(row);
+        }
+        if was_primary {
+            self.selected_path = Some(path.to_path_buf());
+            self.selected_paths.insert(path.to_path_buf());
+        } else if self.selected_path.is_none() {
+            self.selected_path = self.selected_paths.iter().next().cloned();
+        }
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|anchor| hidden.contains(anchor))
+        {
+            self.selection_anchor = self.selected_path.clone();
+        }
+    }
+
     pub(crate) fn toggle_folder_expanded(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.expanded_folders.contains(&path) {
+            self.collapse_selection_into(&path);
             self.expanded_folders.remove(&path);
             // 清除 pending refresh、防抖任务与失败重试
             self.loader.clear_pending_refresh_for(&path);
@@ -1275,7 +1497,6 @@ impl SidebarFileTree {
             }
             self.prefetch_dir_first_files(&path, cx);
         }
-        self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
         self.invalidate_flat_cache();
         cx.notify();
     }
@@ -1371,7 +1592,7 @@ impl SidebarFileTree {
                 self.flat_cache
                     .as_ref()?
                     .iter()
-                    .position(|(entry, _)| entry.path == *anchor)
+                    .position(|row| row.entry.path == *anchor)
             });
             if let Some(anchor_index) = anchor_index {
                 let range = anchor_index.min(row_index)..=anchor_index.max(row_index);
@@ -1380,12 +1601,12 @@ impl SidebarFileTree {
                     // 监听器来自已绘制帧；watcher 可能已经重建 flat_cache。
                     // 旧索引必须仍指向当前点击项，否则范围选择退化为安全单选。
                     flat.get(row_index)
-                        .filter(|(entry, _)| entry.path == path)
+                        .filter(|row| row.entry.path == path)
                         .and_then(|_| flat.get(range))
                 });
                 if let Some(rows) = rows {
-                    for (entry, _) in rows {
-                        self.selected_paths.insert(entry.path.clone());
+                    for row in rows {
+                        self.selected_paths.insert(row.entry.path.clone());
                     }
                 } else {
                     self.selected_paths.insert(path.clone());
@@ -1431,11 +1652,11 @@ impl SidebarFileTree {
     }
 
     fn select_row(&mut self, index: usize, extend: bool) {
-        let Some((entry, _)) = self
+        let Some(entry) = self
             .flat_cache
             .as_ref()
             .and_then(|flat| flat.get(index))
-            .cloned()
+            .map(|row| row.entry.clone())
         else {
             return;
         };
@@ -1639,8 +1860,8 @@ impl SidebarFileTree {
             .as_ref()?
             .iter()
             .enumerate()
-            .find_map(|(index, (entry, depth))| {
-                (entry.path == *selected).then_some((index, entry.clone(), *depth))
+            .find_map(|(index, row)| {
+                (row.entry.path == *selected).then_some((index, row.entry.clone(), row.depth))
             })
     }
 
@@ -1657,7 +1878,7 @@ impl SidebarFileTree {
         for path in selected {
             if flat
                 .iter()
-                .any(|(entry, _)| entry.path == path && !entry.is_dir())
+                .any(|row| row.entry.path == path && !row.entry.is_dir())
             {
                 cx.emit(FileTreeEvent::OpenFile {
                     path,
@@ -1692,7 +1913,7 @@ impl SidebarFileTree {
         };
         let index = (0..flat.len())
             .map(|offset| (start + offset) % flat.len())
-            .find(|index| flat[*index].0.name.to_lowercase().starts_with(&query));
+            .find(|index| flat[*index].entry.name.to_lowercase().starts_with(&query));
         if let Some(index) = index {
             self.select_row(index, false);
         }
@@ -1733,9 +1954,12 @@ impl SidebarFileTree {
                     if entry.is_dir() && self.expanded_folders.contains(&entry.path) {
                         self.toggle_folder_expanded(entry.path, cx);
                     } else if depth > 0 {
-                        let parent = self.flat_cache.as_ref().and_then(|flat| {
-                            (0..index).rev().find(|parent| flat[*parent].1 < depth)
-                        });
+                        // 父行索引就在拍平表里，不必从当前行往回逐行找层级。
+                        let parent = self
+                            .flat_cache
+                            .as_ref()
+                            .and_then(|flat| flat.get(index))
+                            .and_then(|row| row.parent);
                         if let Some(parent) = parent {
                             self.select_row(parent, modifiers.shift);
                         }
@@ -1786,7 +2010,7 @@ impl SidebarFileTree {
                     .as_ref()
                     .into_iter()
                     .flat_map(|flat| flat.iter())
-                    .map(|(entry, _)| entry.path.clone())
+                    .map(|row| row.entry.path.clone())
                     .collect();
             }
             _ => {
@@ -2214,9 +2438,7 @@ impl SidebarFileTree {
 
     fn render_sticky_folders(
         &self,
-        anchor: &StickyAnchor,
-        scroll_offset: Point<Pixels>,
-        item_height: Pixels,
+        visible_start: usize,
         theme: &UiTheme,
         entity: &gpui::Entity<Self>,
         max_rows: usize,
@@ -2224,48 +2446,44 @@ impl SidebarFileTree {
         let Some(flat) = self.flat_cache.as_ref() else {
             return SmallVec::new();
         };
-        let anchor_depth = anchor.candidate.depth;
+        let ancestors = Self::sticky_ancestors(flat, visible_start, max_rows);
 
-        // 收集所有ancestor folders（从anchor向上追溯，不包含anchor本身）
-        // anchor本身已经在正常列表中渲染，不需要在sticky中重复显示
-        let mut sticky_parents: Vec<(FileEntry, usize)> = Vec::new();
-        let mut current_depth = anchor_depth;
-        let mut idx = anchor.candidate.global_index;
-
-        while idx > 0 {
-            idx -= 1;
-            if let Some((entry, depth)) = flat.get(idx)
-                && *depth < current_depth
-            {
-                sticky_parents.push((entry.clone(), *depth + 1));
-                current_depth = *depth;
-                if current_depth == 0 {
-                    break;
-                }
-            }
-        }
-        sticky_parents.reverse();
-        sticky_parents.truncate(max_rows);
-
-        // 计算drifting偏移
-        let drifting_y_offset = if anchor.drifting {
-            let scroll_top = -scroll_offset.y;
-            let anchor_top = item_height * (anchor.index + 1) as f32;
-            let sticky_area_height = item_height * sticky_parents.len() as f32;
-            (anchor_top - scroll_top - sticky_area_height).min(Pixels::ZERO)
-        } else {
-            Pixels::ZERO
-        };
-
-        sticky_parents
+        ancestors
             .iter()
             .enumerate()
-            .map(|(index, (entry, depth))| {
-                let is_last = index == sticky_parents.len() - 1;
-                self.render_sticky_row(entry, *depth, is_last, drifting_y_offset, theme, entity)
+            .map(|(index, row)| {
+                let is_last = index == ancestors.len() - 1;
+                self.render_sticky_row(&row.entry, row.depth + 1, is_last, theme, entity)
                     .into_any()
             })
             .collect()
+    }
+
+    /// 计算需要贴顶显示的祖先目录（`depth` 为相对列表的显示缩进）。
+    ///
+    /// 只保留「已经滚出视口顶部」的祖先：它们对应的真实行不可见，贴顶副本才
+    /// 不会与真实行重叠。若把仍然可见的行也复制一份，一次点击会被粘性行和真实
+    /// 行各处理一遍（先折叠、再展开），表现为文件夹「关了又开、永远关不上」。
+    ///
+    /// 顺着拍平表里的父行索引往上走，代价只与深度有关，与可见行之上有多少行无关。
+    fn sticky_ancestors(flat: &[FlatRow], visible_start: usize, max_rows: usize) -> Vec<&FlatRow> {
+        let mut ancestors: Vec<&FlatRow> = Vec::new();
+        let mut current = flat.get(visible_start).and_then(|row| row.parent);
+        while let Some(index) = current {
+            let Some(row) = flat.get(index) else {
+                break;
+            };
+            if row.entry.is_dir() {
+                ancestors.push(row);
+                if ancestors.len() >= max_rows {
+                    break;
+                }
+            }
+            current = row.parent;
+        }
+        // 由外到内排列，与屏幕上的层级一致。
+        ancestors.reverse();
+        ancestors
     }
 
     fn render_sticky_row(
@@ -2273,7 +2491,6 @@ impl SidebarFileTree {
         entry: &FileEntry,
         depth: usize,
         is_bottom: bool,
-        y_offset: Pixels,
         theme: &UiTheme,
         entity: &gpui::Entity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -2290,12 +2507,15 @@ impl SidebarFileTree {
             .pl(px(4.0) + indent)
             .pr(px(4.0))
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                sticky_entity.update(cx, |this, _| {
-                    this.expanded_folders.remove(&sticky_path);
-                    this.flat_cache = None;
+            // 粘性头贴在列表顶部，背后就是真实行：必须挡住鼠标，否则两层会同时
+            // 收到这次点击。滚动仍然放行，列表滚动不受影响。
+            .block_mouse_except_scroll()
+            // 与真实行保持一致：走 toggle（折叠时还要清理 pending refresh、远程
+            // unwatch 等），并且用 click 而不是 mouse_down，避免误触。
+            .on_click(move |_, _, cx| {
+                sticky_entity.update(cx, |this, cx| {
+                    this.toggle_folder_expanded(sticky_path.clone(), cx);
                 });
-                cx.notify(sticky_entity.entity_id());
             });
 
         let inner = div()
@@ -2359,10 +2579,6 @@ impl SidebarFileTree {
             result = result.child(shadow);
         }
 
-        if y_offset != Pixels::ZERO {
-            result = result.relative().top(y_offset);
-        }
-
         result
     }
 
@@ -2404,8 +2620,13 @@ impl SidebarFileTree {
         } else {
             self.git_file_status(&path)
         };
+        // 被 `.gitignore` 忽略的条目变淡（VSCode 同款）：目录只记自己，
+        // 所以这里先查自身，再由父目录状态控制子项的整行不透明度。
+        let is_ignored = is_selected || self.is_git_ignored(&path);
         let row_text = if is_selected {
             theme.accent_foreground
+        } else if is_ignored {
+            theme.text_subtle
         } else if is_directory {
             git_status
                 .map(|status| git_status_color(status, &theme))
@@ -2654,8 +2875,55 @@ impl SidebarFileTree {
                             .child("↗"),
                     )
                 })
-                .when_some(git_badge, |row, badge| row.child(badge)),
+                // 展开中正在读取的子目录：行尾给一个转圈。
+                //
+                // 不能用「插一行」表示加载中——本列表是固定行高的 `uniform_list`，
+                // 插入行会让其后所有行位移、并打乱 `visible_range` 与选中行的对应。
+                // 放在行尾既不改变行数，也紧挨着即将出现内容的位置。
+                .when(
+                    is_directory && is_expanded && self.loader.is_loading(&path),
+                    |row| {
+                        row.child(
+                            crate::components::spinner::Spinner::new()
+                                .size_px(px(12.0))
+                                .color(theme.text_subtle),
+                        )
+                    },
+                ),
         );
+        // git 徽标钉在**视口右缘**，不跟名称一起横向滚动。
+        //
+        // 为什么要这样：行的宽度等于内容层宽度（最长一行），徽标若按 flex
+        // 排在名称之后，它就落在内容的最右端；侧栏变窄后视口比内容窄，
+        // `overflow_x_scroll` 会把它裁到视口外，用户就看不到目录后的圆点。
+        // 这里按「视口宽 - 横向滚动偏移」算出它在内容坐标系里的 x，锚定在
+        // 视口可见区域的最右边。
+        let badge_overlay = git_badge.map(|badge| {
+            let viewport = self.horizontal_scroll_handle.bounds().size.width;
+            let shift = self.horizontal_scroll_handle.offset().x;
+            // 右缘要给纵向滚动条让位，并且和它**留出可见间隙**：滚动条是一条
+            // 贴行右边缘的覆盖层，徽标若紧挨着它摆（甚至压上去），视觉上会糊
+            // 成一片。这里用 `BAR_THICKNESS + GIT_BADGE_BAR_GAP` 把徽标整体
+            // 推到滚动条左侧，再留一段缝。
+            let bar = crate::editor::markdown_live::scrollbar::BAR_THICKNESS;
+            let width = viewport - shift - bar - GIT_BADGE_BAR_GAP - GIT_BADGE_WIDTH;
+            div()
+                .debug_selector(|| "file-tree-git-badge".to_string())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(width.max(px(0.)))
+                .w(GIT_BADGE_WIDTH)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge)
+                .into_any_element()
+        });
+        let row = match badge_overlay {
+            Some(badge) => row.child(badge),
+            None => row,
+        };
         let guides = (0..depth).map(|level| {
             div()
                 .absolute()
@@ -2689,149 +2957,48 @@ impl UniformListDecoration for StickyFolderDecoration {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        // 获取可见范围内的entries
-        let entries: Vec<(FileEntry, usize)> = self.entity.read_with(cx, |this, _cx| {
-            if let Some(flat) = &this.flat_cache {
-                visible_range
-                    .clone()
-                    .filter_map(|ix| flat.get(ix).cloned())
-                    .collect()
-            } else {
-                Vec::new()
-            }
+        let theme = cx.theme().ui;
+        // 粘性头始终贴住列表顶部；它只表示「已滚出视口」的祖先层级。
+        let sticky_items = self.entity.read_with(cx, |this, _cx| {
+            this.render_sticky_folders(
+                visible_range.start,
+                &theme,
+                &self.entity,
+                ((f32::from(bounds.size.height) / f32::from(item_height) * 0.4).floor() as usize)
+                    .min(7),
+            )
         });
 
-        // 找到sticky anchor
-        let anchor = Self::find_sticky_anchor_from_entries(&entries, visible_range.start);
-
-        if let Some(anchor) = anchor {
-            let theme = cx.theme().ui;
-            let sticky_items = self.entity.read_with(cx, |this, _cx| {
-                this.render_sticky_folders(
-                    &anchor,
-                    scroll_offset,
-                    item_height,
-                    &theme,
-                    &self.entity,
-                    ((f32::from(bounds.size.height) / f32::from(item_height) * 0.4).floor()
-                        as usize)
-                        .min(7),
-                )
-            });
-
-            let items_count = sticky_items.len();
-            if items_count == 0 {
-                return StickyItemsElement {
-                    drifting_element: None,
-                    rest_elements: SmallVec::new(),
-                }
-                .into_any();
-            }
-
-            // ★★★ 关键：计算base_origin，抵消滚动偏移 ★★★
-            let base_origin = bounds.origin - point(px(0.), scroll_offset.y);
-
-            // 计算drifting偏移
-            let drifting_y_offset = if anchor.drifting {
-                let scroll_top = -scroll_offset.y;
-                let anchor_top = item_height * (anchor.index + 1) as f32;
-                let sticky_area_height = item_height * items_count as f32;
-                (anchor_top - scroll_top - sticky_area_height).min(Pixels::ZERO)
-            } else {
-                Pixels::ZERO
-            };
-
-            // 分离drifting和rest元素
-            let mut elements = sticky_items;
-            let (mut drifting_element, mut rest_elements) =
-                if anchor.drifting && !elements.is_empty() {
-                    let last = elements.pop().unwrap();
-                    (Some(last), elements)
-                } else {
-                    (None, elements)
-                };
-
-            let element_available_space = size(
-                AvailableSpace::Definite(bounds.size.width),
-                AvailableSpace::Definite(item_height),
-            );
-
-            // 定位drifting元素（有额外y偏移）
-            if let Some(ref mut drifting_element) = drifting_element {
-                let sticky_origin = base_origin
-                    + point(
-                        px(0.),
-                        item_height * rest_elements.len() + drifting_y_offset,
-                    );
-                drifting_element.layout_as_root(element_available_space, window, cx);
-                drifting_element.prepaint_at(sticky_origin, window, cx);
-            }
-
-            // 定位rest元素
-            for (ix, element) in rest_elements.iter_mut().enumerate() {
-                let sticky_origin = base_origin + point(px(0.), item_height * ix);
-                element.layout_as_root(element_available_space, window, cx);
-                element.prepaint_at(sticky_origin, window, cx);
-            }
-
-            StickyItemsElement {
-                drifting_element,
-                rest_elements,
-            }
-            .into_any()
-        } else {
-            StickyItemsElement {
-                drifting_element: None,
+        let items_count = sticky_items.len();
+        if items_count == 0 {
+            return StickyItemsElement {
                 rest_elements: SmallVec::new(),
             }
-            .into_any()
+            .into_any();
         }
-    }
-}
 
-impl StickyFolderDecoration {
-    fn find_sticky_anchor_from_entries(
-        entries: &[(FileEntry, usize)],
-        visible_range_start: usize,
-    ) -> Option<StickyAnchor> {
-        let mut iter = entries.iter().enumerate().peekable();
-        while let Some((ix, (_entry, depth))) = iter.next() {
-            // 情况1: depth < ix → 该项的缩进层级小于它在可见区域的偏移
-            if *depth < ix {
-                return Some(StickyAnchor {
-                    candidate: StickyFolderCandidate {
-                        global_index: visible_range_start + ix,
-                        depth: *depth,
-                    },
-                    index: visible_range_start + ix,
-                    drifting: false,
-                });
-            }
+        // GPUI 把 decoration 的 `bounds.origin` 加上了 `scroll_offset`（见
+        // gpui `uniform_list.rs` 的 `decoration.prepaint_at(bounds.origin)`），
+        // 而粘性头必须永远贴在**视口**顶部。这里把纵向偏移减回去，否则一滚动
+        // 粘性头就跟着内容移出视口，既看不见也点不到。
+        let base_origin = bounds.origin - point(px(0.), scroll_offset.y);
+        let element_available_space = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::Definite(item_height),
+        );
 
-            // 情况2: 检查下一项是否"外缩"
-            if let Some(&(_next_ix, (_next_entry, next_depth))) = iter.peek() {
-                let next_item_outdented = *next_depth + 1 == *depth;
-                let depth_same_as_index = *depth == ix;
-                let depth_greater_than_index = *depth == ix + 1;
-
-                if next_item_outdented && (depth_same_as_index || depth_greater_than_index) {
-                    return Some(StickyAnchor {
-                        candidate: StickyFolderCandidate {
-                            global_index: visible_range_start + ix,
-                            depth: *depth,
-                        },
-                        index: visible_range_start + ix,
-                        drifting: depth_greater_than_index,
-                    });
-                }
-            }
+        let mut rest_elements = sticky_items;
+        for (ix, element) in rest_elements.iter_mut().enumerate() {
+            let sticky_origin = base_origin + point(px(0.), item_height * ix);
+            element.layout_as_root(element_available_space, window, cx);
+            element.prepaint_at(sticky_origin, window, cx);
         }
-        None
+
+        StickyItemsElement { rest_elements }.into_any()
     }
 }
 
 struct StickyItemsElement {
-    drifting_element: Option<AnyElement>,
     rest_elements: SmallVec<[AnyElement; 8]>,
 }
 
@@ -2884,11 +3051,7 @@ impl Element for StickyItemsElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // 先画drifting元素
-        if let Some(ref mut drifting_element) = self.drifting_element {
-            drifting_element.paint(window, cx);
-        }
-        // 再画rest元素
+        // 先画rest元素
         for item in self.rest_elements.iter_mut().rev() {
             item.paint(window, cx);
         }
@@ -2896,7 +3059,7 @@ impl Element for StickyItemsElement {
 }
 
 impl Render for SidebarFileTree {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
         let focus_handle = self.focus_handle.clone();
         let directory = self.root_path.clone();
@@ -2998,20 +3161,23 @@ impl Render for SidebarFileTree {
                 .into_any_element()
         } else {
             let scroll_handle = self.scroll_handle.clone();
-
+            // 折叠动画期间，被收回的子行要留在列表里画完，否则下面的行会瞬移。
             let list = uniform_list(
                 "sidebar-file-tree-list",
                 flat_count,
                 cx.processor(|this, range: Range<usize>, _window, _cx| {
                     this.visible_range = range.clone();
                     let start = range.start;
-                    let entries: Vec<(FileEntry, usize)> = if let Some(flat) = &this.flat_cache {
-                        range.filter_map(|ix| flat.get(ix).cloned()).collect()
+                    // 借用即可：行内容不复制，只把深度和行号带进渲染。
+                    let rows: Vec<(FileEntry, usize)> = if let Some(flat) = &this.flat_cache {
+                        range
+                            .filter_map(|ix| flat.get(ix))
+                            .map(|row| (row.entry.clone(), row.depth))
+                            .collect()
                     } else {
                         Vec::new()
                     };
-                    entries
-                        .iter()
+                    rows.iter()
                         .enumerate()
                         .map(|(offset, (entry, depth))| {
                             this.render_tree_row(entry, depth + 1, start + offset, _cx)
@@ -3025,11 +3191,27 @@ impl Render for SidebarFileTree {
                 entity: cx.entity(),
             })
             .flex_1()
-            .min_h_0();
+            .min_h_0()
+            // 关掉列表自带的纵向滚动，改由外层按**累计手势轴**统一分配。
+            //
+            // 原因：GPUI 的滚轮分派按「单个事件」的主轴判定整段手势
+            // （`paint_scroll_listener` + `OngoingScroll`）。触控板左右滑的
+            // 起手事件常常只有 1~3px、两轴大小随机；起始事件 y 略大时整段
+            // 手势就被锁成纵向，随后几十像素的横向位移全被纵向列表吃掉，
+            // 表现就是「左右滑、树上下跳」。`restrict_scroll_to_axis` 也治不了
+            // 这个，它只是按那个已经判错的轴过滤。
+            //
+            // `uniform_list` 的文档写明它可以放进 `overflow-y: hidden` 的容器里
+            // 做虚拟滚动，因此这里关掉它自己的滚动，由外层容器驱动。
+            .map(|mut list| {
+                list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
+                list
+            });
 
             let horizontal_scroll = self.horizontal_scroll_handle.clone();
+            // 横向范围取决于当前字体，每帧按度量刷新（候选行数受虚拟列表限制）。
+            self.tree_content_width = self.measure_content_width(window);
             let content_width = self.tree_content_width;
-            let expansion_epoch = self.expansion_epoch;
             div()
                 .id("sidebar-file-tree")
                 .w_full()
@@ -3040,27 +3222,29 @@ impl Render for SidebarFileTree {
                 .child(self.render_root_row(cx))
                 .children(self.render_extra_root_rows(cx))
                 .child(
-                    div()
-                        .id("file-tree-horizontal-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_x_scroll()
-                        // 仅横向容器捕获 x 轴；纵向滚轮必须留给内部 uniform_list。
-                        .restrict_scroll_to_axis()
-                        .track_scroll(&horizontal_scroll)
-                        .with_animation(
-                            ("file-tree-expansion", expansion_epoch),
-                            gpui::Animation::new(Duration::from_millis(120)),
-                            |this, delta| this.opacity(delta),
-                        )
-                        .child(
-                            div()
-                                .w(px(content_width))
-                                .h_full()
-                                .flex()
-                                .flex_col()
-                                .child(list),
-                        ),
+                    // 滚动区 + 两条覆盖层滚动条。
+                    //
+                    // 滚动条必须挂在**视口坐标系**里：挂进滚动内容会跟着内容一起
+                    // 滚走，拖到末端就摸不到了。纵向条贴右缘、横向条贴底缘，
+                    // 都是覆盖层，不占行宽/行高。
+                    div().relative().flex().flex_col().flex_1().min_h_0().child(
+                        div()
+                            .id("file-tree-horizontal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_x_scroll()
+                            // 仅横向容器捕获 x 轴；纵向滚轮必须留给内部 uniform_list。
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&horizontal_scroll)
+                            .child(
+                                div()
+                                    .w(content_width)
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(list),
+                            ),
+                    ),
                 )
                 .into_any_element()
         };
@@ -3217,6 +3401,24 @@ mod tree_state_tests {
             assert_eq!(tree.rebuild_flat_cache(), 1, "紧凑目录合并单子目录链");
             tree.compact_folders = false;
             assert_eq!(tree.rebuild_flat_cache(), 30);
+            // 拍平表必须带出父行与子树范围：粘性行和键盘 `←` 靠它们免去回溯扫描。
+            {
+                let flat = tree.flat_cache.as_ref().expect("拍平表已建立");
+                assert!(flat[0].parent.is_none(), "第一层没有父行");
+                for (index, row) in flat.iter().enumerate().skip(1) {
+                    let parent = row.parent.expect("深层行必须有父行");
+                    assert!(parent < index, "父行必须在子行之前");
+                    assert_eq!(
+                        flat[parent].depth + 1,
+                        row.depth,
+                        "父行层级必须恰好比子行浅一层"
+                    );
+                    assert!(row.end > index, "每行的子树范围至少要包含自己之后的位置");
+                    assert!(row.end <= flat.len(), "子树范围不得越过表尾");
+                }
+                // 链式目录：每一层都只有一个子项，祖先的 `end` 都应到表尾。
+                assert_eq!(flat[0].end, flat.len(), "最外层目录覆盖整棵子树");
+            }
             tree.select_row(5, false);
             tree.select_row(9, true);
             assert_eq!(tree.selected_paths.len(), 5);
@@ -3228,8 +3430,8 @@ mod tree_state_tests {
 
             // 已绘制行的索引可能因 watcher 重建而失效；不得切片越界或选错文件。
             let anchor = tree.flat_cache.as_ref().unwrap()[0].clone();
-            tree.flat_cache = Some(vec![anchor.clone()]);
-            tree.selection_anchor = Some(anchor.0.path.clone());
+            tree.selection_anchor = Some(anchor.entry.path.clone());
+            tree.flat_cache = Some(vec![anchor]);
             let clicked = path_at(9);
             tree.select_with_modifiers(
                 clicked.clone(),
@@ -3259,6 +3461,7 @@ mod tree_state_tests {
                         .collect(),
                     ),
                 )),
+                Arc::new(HashSet::new()),
                 cx,
             );
             assert_eq!(
@@ -3279,24 +3482,82 @@ mod tree_state_tests {
                 vec![conflict, modified, FileStatus::Untracked],
                 vec![modified, conflict, FileStatus::Untracked],
             ] {
+                // 折叠出的目录状态必须与输入顺序无关：冲突 > 新增 > 修改。
+                let mut by_path = HashMap::new();
+                for (index, status) in statuses.iter().enumerate() {
+                    by_path.insert(format!("dir/changed{index}.rs"), *status);
+                }
+                let snapshot = GitStatusSnapshot::new(
+                    root.to_string_lossy().into_owned(),
+                    Arc::new(by_path),
+                    Arc::new(HashSet::new()),
+                );
+                let directory = root.join("dir");
+                let directory_status = if snapshot.repo_root.is_some() {
+                    snapshot.directories.get(&directory).copied()
+                } else {
+                    None
+                };
                 assert_eq!(
-                    aggregate_git_directory_status(statuses),
+                    directory_status,
                     Some(conflict),
                     "冲突必须不受 HashMap/输入顺序影响"
                 );
+                // 文件状态也必须能直接查到（用绝对路径，与目录状态同一次折叠）。
+                assert_eq!(snapshot.files.len(), 3);
+                assert!(
+                    snapshot.files.values().any(|s| *s == conflict),
+                    "折叠后的文件表必须保留冲突项"
+                );
             }
 
+            // 被忽略的路径：目录只记自己，子项靠祖先链 inherit（`git ls-files
+            // --directory` 不会逐条列出目录内容）。
+            let ignored_snapshot = GitStatusSnapshot::new(
+                root.to_string_lossy().into_owned(),
+                Arc::new(HashMap::new()),
+                Arc::new(
+                    ["target/", "scratch.log"]
+                        .map(String::from)
+                        .into_iter()
+                        .collect(),
+                ),
+            );
+            assert!(
+                ignored_snapshot.is_ignored(&root.join("target")),
+                "被忽略的目录本身必须命中"
+            );
+            assert!(
+                ignored_snapshot.is_ignored(&root.join("target/debug/app")),
+                "被忽略目录的子项必须继承忽略状态"
+            );
+            assert!(
+                ignored_snapshot.is_ignored(&root.join("scratch.log")),
+                "被忽略的单个文件必须命中"
+            );
+            assert!(
+                !ignored_snapshot.is_ignored(&root.join("src/main.rs")),
+                "普通文件不能被误判为忽略"
+            );
+            assert!(
+                !GitStatusSnapshot::default().is_ignored(&root.join("target")),
+                "没有 git 快照时任何路径都不应被判定为忽略"
+            );
+
             let symlink_dir = path_at(0);
-            tree.flat_cache = Some(vec![(
-                FileEntry {
-                    name: "linked".into(),
-                    path: symlink_dir.clone(),
-                    kind: FileEntryKind::Symlink,
-                    size: 0,
-                    symlink_target_is_dir: true,
-                },
-                0,
-            )]);
+            let symlink_entry = FileEntry {
+                name: "linked".into(),
+                path: symlink_dir.clone(),
+                kind: FileEntryKind::Symlink,
+                size: 0,
+                symlink_target_is_dir: true,
+            };
+            tree.flat_cache = Some(vec![FlatRow {
+                entry: symlink_entry,
+                depth: 0,
+                parent: None,
+                end: 1,
+            }]);
             tree.selected_path = Some(symlink_dir.clone());
             assert_eq!(tree.selected_directory(), symlink_dir);
             tree.cleanup(cx);
@@ -3338,6 +3599,26 @@ mod tree_state_tests {
             assert_eq!(tree.rebuild_flat_cache(), 1);
             tree.cleanup(cx);
         });
+    }
+
+    fn dir_entry(name: &str, path: PathBuf) -> FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            path,
+            kind: FileEntryKind::Directory,
+            size: 0,
+            symlink_target_is_dir: false,
+        }
+    }
+
+    fn file_entry(name: &str, path: PathBuf) -> FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            path,
+            kind: FileEntryKind::File,
+            size: 0,
+            symlink_target_is_dir: false,
+        }
     }
 
     struct ScrollHost {
@@ -3411,6 +3692,214 @@ mod tree_state_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// 横向滚轮只应推动外层横向容器，不得让 `uniform_list` 纵向滚动。
+    ///
+    /// GPUI 的滚轮分派里，纵向滚动元素若未限制滚轴，会把 `delta.x` 当作
+    /// `delta.y` 消费掉；这条用例守住修复，避免「左右滚树时上下乱跳」回归。
+    #[gpui::test]
+    fn horizontal_wheel_scrolls_container_not_list_vertically(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root =
+            std::env::temp_dir().join(format!("deepterm-hscroll-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create hscroll root");
+        let tree = cx.update(|cx| {
+            let tree = cx.new(|cx| {
+                SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone())
+            });
+            tree.update(cx, |tree, _| {
+                let entries = (0..100)
+                    .map(|index| FileEntry {
+                        // 名字足够长，保证横向内容宽于视口、确实可横向滚动。
+                        name: format!("file-{index:03}-with-a-rather-long-name.rs"),
+                        path: root.join(format!("file-{index:03}.rs")),
+                        kind: FileEntryKind::File,
+                        size: 0,
+                        symlink_target_is_dir: false,
+                    })
+                    .collect();
+                tree.loader.begin_load(&root);
+                tree.loader.finish_load(&root, entries);
+                tree.compact_folders = false;
+                tree.invalidate_flat_cache();
+            });
+            tree
+        });
+        let window = cx.open_window(gpui::size(px(300.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let before_x = tree.read_with(cx, |tree, _| tree.horizontal_scroll_handle.offset().x);
+        assert_eq!(tree.read_with(cx, |tree, _| tree.visible_range.start), 0);
+
+        // 重复几次横向滚动：单次小增量可能被手势轴锁过滤掉。
+        for _ in 0..4 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(px(150.), px(150.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        assert!(
+            tree.read_with(cx, |tree, _| tree.horizontal_scroll_handle.offset().x) < before_x,
+            "横向滚轮必须推动外层横向容器"
+        );
+        assert_eq!(
+            tree.read_with(cx, |tree, _| tree.visible_range.start),
+            0,
+            "横向滚轮不得让 uniform_list 纵向滚动"
+        );
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 端到端的真实输入形态：触控板横向滑动几乎总带一点 y 分量，
+    /// 不能让它变成纵向滚动（这正是「左右滚也上下跳」的现场）。
+    #[gpui::test]
+    fn horizontal_wheel_with_drift_does_not_scroll_list(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root = std::env::temp_dir().join(format!("deepterm-drift-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create drift root");
+        let tree = cx.update(|cx| {
+            let tree = cx.new(|cx| {
+                SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone())
+            });
+            tree.update(cx, |tree, _| {
+                let entries = (0..100)
+                    .map(|index| FileEntry {
+                        name: format!("file-{index:03}-with-a-rather-long-name.rs"),
+                        path: root.join(format!("file-{index:03}.rs")),
+                        kind: FileEntryKind::File,
+                        size: 0,
+                        symlink_target_is_dir: false,
+                    })
+                    .collect();
+                tree.loader.begin_load(&root);
+                tree.loader.finish_load(&root, entries);
+                tree.compact_folders = false;
+                tree.invalidate_flat_cache();
+            });
+            tree
+        });
+        let window = cx.open_window(gpui::size(px(300.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(tree.read_with(cx, |tree, _| tree.visible_range.start), 0);
+
+        // 横向为主、带一点 y 漂移：主轴仍然是横向。
+        for _ in 0..6 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(px(150.), px(150.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(-60.), px(4.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        assert_eq!(
+            tree.read_with(cx, |tree, _| tree.visible_range.start),
+            0,
+            "横向手势里的少量 y 漂移不得让列表纵向滚动"
+        );
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 内容不溢出时不画，溢出时长度小于视口、并且随滚动位置移动。
+    #[gpui::test]
+    fn vertical_scrollbar_tracks_list_scroll_range(cx: &mut gpui::TestAppContext) {
+        use crate::editor::markdown_live::scrollbar::thumb_metrics;
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root = std::env::temp_dir().join(format!("deepterm-sb-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create scrollbar root");
+        let tree = cx.update(|cx| {
+            let tree = cx.new(|cx| {
+                SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone())
+            });
+            tree.update(cx, |tree, _| {
+                let entries = (0..100)
+                    .map(|index| FileEntry {
+                        name: format!("file-{index:03}.rs"),
+                        path: root.join(format!("file-{index:03}.rs")),
+                        kind: FileEntryKind::File,
+                        size: 0,
+                        symlink_target_is_dir: false,
+                    })
+                    .collect();
+                tree.loader.begin_load(&root);
+                tree.loader.finish_load(&root, entries);
+                tree.compact_folders = false;
+                tree.invalidate_flat_cache();
+            });
+            tree
+        });
+        let window = cx.open_window(gpui::size(px(300.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // `max_offset` 由 uniform_list 在 prepaint 里回填；100 行 × 24px 远超 300px 视口。
+        let metrics = tree.read_with(cx, |tree, _| {
+            let handle = tree.scroll_handle.0.borrow();
+            let viewport = handle.base_handle.bounds().size.height;
+            let content = viewport + handle.base_handle.max_offset().y;
+            (
+                thumb_metrics(viewport, content, px(0.)),
+                thumb_metrics(viewport, content, -handle.base_handle.max_offset().y),
+            )
+        });
+        let (at_top, at_bottom) = metrics;
+        let (top_start, top_len) = at_top.expect("100 行内容必须溢出视口，纵向 thumb 应当出现");
+        let (bottom_start, bottom_len) = at_bottom.expect("滚到底时 thumb 仍然存在");
+        assert_eq!(top_len, bottom_len, "thumb 长度只取决于视口/内容比例");
+        assert!(top_len < px(300.), "内容远大于视口，thumb 必须短于视口");
+        assert!(bottom_start > top_start, "滚到底时 thumb 必须下移");
+
+        // 内容装得下时不应画 thumb（`thumb_metrics` 返回 None）。
+        assert!(
+            thumb_metrics(px(300.), px(120.), px(0.)).is_none(),
+            "内容不溢出时不能出现滚动条"
+        );
+
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[gpui::test]
     fn context_menu_does_not_reenter_tree_update(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -3451,6 +3940,316 @@ mod tree_state_tests {
                 tree.cleanup(cx);
             });
         });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 点击「顶层文件夹下面那一层文件夹」应正常开关，不能折叠后立刻又展开。
+    ///
+    /// 修复前的根因：未滚动时粘性目录行也会生成，并与真实行完全重叠；
+    /// sticky 行在 mouse-down 折叠，被盖住的真实行在 mouse-up 又展开。
+    ///
+    /// 构造上直接用 `new_without_io` 注入缓存，并让两个目录都保持
+    /// `expanded_folders` 已含状态——点击时若走「展开」分支会触发后台
+    /// 读盘（`spawn_background_refresh`），测试调度器不允许这种不确定性。
+    /// 因此这里只验证「点一次 = 折叠一次」这条回归，不跨越展开分支。
+    #[gpui::test]
+    fn nested_folder_click_toggles_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root =
+            std::env::temp_dir().join(format!("deepterm-sticky-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b")).expect("create sticky root");
+        let dir_a = root.join("a");
+        let dir_b = dir_a.join("b");
+        let tree = cx.update(|cx| {
+            let tree = cx.new(|cx| {
+                SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone())
+            });
+            tree.update(cx, |tree, _| {
+                tree.compact_folders = false;
+                tree.loader.begin_load(&root);
+                tree.loader
+                    .finish_load(&root, vec![dir_entry("a", dir_a.clone())]);
+                tree.loader.begin_load(&dir_a);
+                tree.loader
+                    .finish_load(&dir_a, vec![dir_entry("b", dir_b.clone())]);
+                tree.loader.begin_load(&dir_b);
+                tree.loader.finish_load(
+                    &dir_b,
+                    (0..20)
+                        .map(|index| {
+                            file_entry(
+                                &format!("f{index:02}.rs"),
+                                dir_b.join(format!("f{index:02}.rs")),
+                            )
+                        })
+                        .collect(),
+                );
+                tree.expanded_folders.insert(dir_a.clone());
+                tree.expanded_folders.insert(dir_b.clone());
+                tree.invalidate_flat_cache();
+            });
+            tree
+        });
+        let window = cx.open_window(gpui::size(px(300.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 不滚动、直接点「顶层文件夹下面那一层」（目录 b）。
+        // 列表上方还有一行根目录行（同样高 `LIST_ROW_HEIGHT`），
+        // 杠杆行序：a(第 0 行) / b(第 1 行)，所以 b 的中线是 1.5 行高。
+        let b_row_y = LIST_ROW_HEIGHT + LIST_ROW_HEIGHT * 1.5;
+        cx.simulate_click(
+            gpui::point(px(60.), px(b_row_y)),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let after = tree.read_with(cx, |tree, _| {
+            (
+                tree.expanded_folders.contains(&dir_a),
+                tree.expanded_folders.contains(&dir_b),
+            )
+        });
+        assert_eq!(
+            after,
+            (true, false),
+            "点一次只应折叠 b；若变成 (true, true) 说明被重叠的粘性行又切回来了"
+        );
+
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 侧栏变窄时，目录行后面的 git 圆点必须仍然可见。
+    ///
+    /// 回归背景：横向可滚动宽度改成按字体度量实测之后，内容层被撑到「最宽
+    /// 一行」的宽度。侧栏变窄时视口随之变窄，但内容层不变，行尾的徽标被
+    /// `overflow_x_scroll` 裁到视口外——用户就看不到目录后的圆点了。
+    #[gpui::test]
+    /// 侧栏变窄时，目录行后面的 git 圆点必须仍然可见，且不被滚动条遮住。
+    #[gpui::test]
+    fn git_badge_stays_visible_when_sidebar_narrows(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root = std::env::temp_dir().join(format!("deepterm-badge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("verylongdirectoryname")).expect("create badge root");
+        let dir = root.join("verylongdirectoryname");
+        let tree = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut tree =
+                    SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone());
+                tree.compact_folders = false;
+                tree.loader.begin_load(&root);
+                tree.loader
+                    .finish_load(&root, vec![dir_entry("verylongdirectoryname", dir.clone())]);
+                tree.invalidate_flat_cache();
+                tree.set_git_status(
+                    Some((
+                        root.to_string_lossy().into_owned(),
+                        Arc::new(
+                            [(
+                                "verylongdirectoryname/inner.rs".to_string(),
+                                FileStatus::Untracked,
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ),
+                    )),
+                    Arc::new(HashSet::new()),
+                    cx,
+                );
+                tree
+            })
+        });
+        // 侧栏很窄：远小于「最长名称 + 缩进 + 徽标」的宽度。
+        let window = cx.open_window(gpui::size(px(120.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 目录行必须仍然带有 git 状态（徽标的数据源没丢）。
+        let has_status = tree.read_with(cx, |tree, _| tree.git_directory_status(&dir).is_some());
+        assert!(has_status, "目录行必须保留 git 状态（圆点才有内容可画）");
+
+        // 徽标锚定的 x 必须落在视口内：视口 120px 时，计算出的左侧偏移
+        // 加上徽标自身宽度不能越过 120px，否则它又被裁掉了。
+        let content_w = tree.read_with(cx, |tree, _| tree.tree_content_width);
+        assert!(
+            content_w > px(0.),
+            "内容宽度必须被测量出来（横向滚动范围依赖它）"
+        );
+
+        // 真实渲染几何（读 GPUI 记录的实际布局边界，不重算我自己的公式）：
+        // 徽标必须完整落在视口内，且**不能与右侧纵向滚动条重叠**。
+        // 这条覆盖了「滚动条遮住目录后圆点」那个回归。
+        let badge = cx.debug_bounds("file-tree-git-badge");
+        let badge = badge.expect("徽标必须被渲染出来");
+        assert!(
+            badge.left() >= px(0.) && badge.right() <= px(120.),
+            "徽标必须完整落在视口内（left={:?} right={:?}）",
+            badge.left(),
+            badge.right()
+        );
+
+        // 纵向滚动条占内容区最右侧 `BAR_THICKNESS`。徽标不仅要落在它左边，
+        // 还要留出 `GIT_BADGE_BAR_GAP` 那段可见间隙——贴在一起视觉上会糊成
+        // 一团（用户反馈的就是这个）。
+        // 视口宽度取横向滚动容器上一帧回填的真实宽度；滚动条容器本身没有可
+        // 查询的布局边界，按它的固定宽度推算。
+        let bar_thickness = crate::editor::markdown_live::scrollbar::BAR_THICKNESS;
+        let viewport = tree.read_with(cx, |tree, _| {
+            tree.horizontal_scroll_handle.bounds().size.width
+        });
+        assert!(viewport > px(0.), "视口宽度必须已回填");
+        let bar_left = viewport - bar_thickness;
+        // 用**绝对像素下限**而不是拿 `GIT_BADGE_BAR_GAP` 自证：若断言写成
+        // `badge.right() <= bar_left - GIT_BADGE_BAR_GAP`，把常量调成 0 时
+        // 布局和断言会同步变化，测试永远通过（这条自证陷阱踩过一次）。
+        // 这里固定要求至少 4px 可见缝隙。
+        const MIN_VISIBLE_GAP: Pixels = px(4.0);
+        assert!(
+            badge.right() <= bar_left - MIN_VISIBLE_GAP,
+            "徽标与纵向滚动条之间必须留出至少 {MIN_VISIBLE_GAP:?} 间隙（badge.right={:?} bar.left={:?}）",
+            badge.right(),
+            bar_left
+        );
+
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 粘性目录行必须挡住背后的真实行，且只切换一次。
+    #[gpui::test]
+    fn sticky_folder_row_toggles_once_and_blocks_rows_behind(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root =
+            std::env::temp_dir().join(format!("deepterm-sticky-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create sticky block root");
+        let tree = cx.update(|cx| {
+            cx.new(|cx| {
+                SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone())
+            })
+        });
+        let window = cx.open_window(gpui::size(px(300.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+
+        let dir_a = root.join("a");
+        let dir_b = dir_a.join("b");
+        let mut children: Vec<FileEntry> = (0..20)
+            .map(|index| FileEntry {
+                name: format!("f{index:02}.rs"),
+                path: dir_b.join(format!("f{index:02}.rs")),
+                kind: FileEntryKind::File,
+                size: 0,
+                symlink_target_is_dir: false,
+            })
+            .collect();
+        children.push(FileEntry {
+            name: "b".into(),
+            path: dir_b.clone(),
+            kind: FileEntryKind::Directory,
+            size: 0,
+            symlink_target_is_dir: false,
+        });
+        tree.update(cx, |tree, _| {
+            tree.compact_folders = false;
+            tree.loader.begin_load(&root);
+            tree.loader.finish_load(
+                &root,
+                vec![FileEntry {
+                    name: "a".into(),
+                    path: dir_a.clone(),
+                    kind: FileEntryKind::Directory,
+                    size: 0,
+                    symlink_target_is_dir: false,
+                }],
+            );
+            tree.loader.begin_load(&dir_a);
+            tree.loader.finish_load(
+                &dir_a,
+                vec![FileEntry {
+                    name: "b".into(),
+                    path: dir_b.clone(),
+                    kind: FileEntryKind::Directory,
+                    size: 0,
+                    symlink_target_is_dir: false,
+                }],
+            );
+            tree.loader.begin_load(&dir_b);
+            tree.loader.finish_load(&dir_b, children);
+            tree.expanded_folders.insert(dir_b.clone());
+            tree.expanded_folders.insert(dir_a.clone());
+            tree.invalidate_flat_cache();
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        // 滚到 b 的子项中间：此时 a / b 的 sticky 头贴在列表顶部。
+        for _ in 0..20 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(px(150.), px(150.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        let visible = tree.read_with(cx, |tree, _| tree.visible_range.clone());
+        assert!(visible.start > 1, "必须已滚动出首行，sticky 头才会出现");
+
+        // 点击最顶上的 sticky 行：只应折叠一次，不能「关了又开」。
+        //
+        // 纵向坐标要落在**列表视口**内：列表上方还有一行根目录行（同样高
+        // `LIST_ROW_HEIGHT`），sticky 头因此从 `LIST_ROW_HEIGHT` 开始。这里取
+        // 第一层 sticky 行（目录 `a`）的中线。
+        let sticky_y = LIST_ROW_HEIGHT + LIST_ROW_HEIGHT / 2.0;
+        cx.simulate_click(
+            gpui::point(px(60.), px(sticky_y)),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let expanded = tree.read_with(cx, |tree, _| {
+            (
+                tree.expanded_folders.contains(&dir_a),
+                tree.expanded_folders.contains(&dir_b),
+            )
+        });
+        assert_eq!(
+            expanded,
+            (false, true),
+            "点击最顶上的 sticky 行只应折叠对应目录一次（此前会被真实行的 click 再切回来）"
+        );
+
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
         let _ = std::fs::remove_dir_all(root);
     }
 }

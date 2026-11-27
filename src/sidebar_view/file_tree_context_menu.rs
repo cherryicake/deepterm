@@ -887,8 +887,8 @@ impl SidebarFileTree {
         let is_dir = self
             .flat_cache
             .as_ref()
-            .and_then(|flat| flat.iter().find(|(entry, _)| entry.path == *path))
-            .is_some_and(|(entry, _)| entry.is_dir());
+            .and_then(|flat| flat.iter().find(|row| row.entry.path == *path))
+            .is_some_and(|row| row.entry.is_dir());
         if is_dir {
             path.clone()
         } else {
@@ -914,12 +914,12 @@ impl SidebarFileTree {
     fn open_selected_entries(&self, cx: &mut Context<Self>) {
         let selected = self.selected_operation_paths();
         if let Some(flat) = &self.flat_cache {
-            for (entry, _) in flat
+            for row in flat
                 .iter()
-                .filter(|(entry, _)| selected.contains(&entry.path) && !entry.is_dir())
+                .filter(|row| selected.contains(&row.entry.path) && !row.entry.is_dir())
             {
                 cx.emit(FileTreeEvent::OpenFile {
-                    path: entry.path.clone(),
+                    path: row.entry.path.clone(),
                     ssh_config: self.event_ssh_config(),
                 });
             }
@@ -933,10 +933,10 @@ impl SidebarFileTree {
             .as_ref()
             .into_iter()
             .flat_map(|flat| flat.iter())
-            .filter(|(entry, _)| {
-                selected.contains(&entry.path) && entry.kind == FileEntryKind::File
+            .filter(|row| {
+                selected.contains(&row.entry.path) && row.entry.kind == FileEntryKind::File
             })
-            .map(|(entry, _)| entry.path.clone())
+            .map(|row| row.entry.path.clone())
             .collect();
         if let [left, right] = files.as_slice() {
             cx.emit(FileTreeEvent::CompareFiles {
@@ -1291,8 +1291,8 @@ impl SidebarFileTree {
                 .as_ref()
                 .into_iter()
                 .flat_map(|flat| flat.iter())
-                .filter(|(candidate, _)| self.selected_paths.contains(&candidate.path))
-                .filter(|(candidate, _)| candidate.kind == FileEntryKind::File)
+                .filter(|row| self.selected_paths.contains(&row.entry.path))
+                .filter(|row| row.entry.kind == FileEntryKind::File)
                 .count()
                 == 2;
         let can_paste = self.has_file_clipboard();

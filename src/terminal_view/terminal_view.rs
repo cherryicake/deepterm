@@ -6977,7 +6977,10 @@ impl Render for TerminalView {
                                 .right(px(2.0))
                                 .top_0()
                                 .bottom_0()
-                                .w(px(8.0))
+                                // 与全应用滚动条同宽（`markdown_live::scrollbar::
+                                // BAR_THICKNESS`）。终端这条独立绘制，不共用
+                                // 常量，改宽度时两处要一起改。
+                                .w(px(6.0))
                                 .child(TerminalScrollbar::new(
                                     terminal,
                                     Some(scrollbar_thumb_y),

@@ -13598,7 +13598,7 @@ mod incremental_plan_tests {
 mod hscroll_and_wide_tests {
     use super::*;
     use crate::editor::markdown_live::scrollbar::{
-        scroll_for_drag, table_natural_width, thumb_metrics,
+        TRACK_INSET, scroll_for_drag, table_natural_width, thumb_metrics,
     };
     use gpui::{point, size};
 
@@ -13638,9 +13638,9 @@ mod hscroll_and_wide_tests {
         assert!(thumb_metrics(px(1000.), px(1000.), px(0.)).is_none());
         // 内容 2000（可滚 1000）：条长 = 轨道一半。
         let (start, len) = thumb_metrics(px(1000.), px(2000.), px(0.)).expect("溢出应有条");
-        assert_eq!(start, px(2.)); // TRACK_INSET
+        assert_eq!(start, TRACK_INSET);
         assert!(
-            (f32::from(len) - (1000.0 - 4.0) / 2.0).abs() < 1.0,
+            (f32::from(len) - (1000.0 - f32::from(TRACK_INSET) * 2.0) / 2.0).abs() < 1.0,
             "条长应约为轨道一半，实际 {len:?}"
         );
         // 滚到底：条贴轨道右端。
@@ -13664,7 +13664,7 @@ mod hscroll_and_wide_tests {
         for viewport in [px(6.), px(20.), px(31.), px(34.)] {
             let (_, len) = thumb_metrics(viewport, px(2000.), px(0.))
                 .unwrap_or_else(|| panic!("视口 {viewport:?} 溢出时应有条"));
-            let track = viewport - px(4.);
+            let track = viewport - TRACK_INSET * 2.0;
             let min_thumb = px(28.).min(track);
             assert!(
                 len >= min_thumb - px(0.01) && len <= track,
@@ -13676,8 +13676,10 @@ mod hscroll_and_wide_tests {
     /// 拖动换算：thumb 位移按 `max_scroll / travel` 放大，并夹在 `[0, max]`。
     #[test]
     fn drag_maps_thumb_travel_to_scroll_range() {
-        // 视口 1000、内容 2000、条长 500 → travel 496、max_scroll 1000。
-        let half = scroll_for_drag(px(0.), px(248.), px(1000.), px(2000.), px(500.));
+        // 视口 1000、内容 2000、条长 500 → max_scroll 1000。
+        // travel = 1000 - 2*TRACK_INSET - 500，拖一半行程正好滚到中点。
+        let travel = 1000.0 - f32::from(TRACK_INSET) * 2.0 - 500.0;
+        let half = scroll_for_drag(px(0.), px(travel / 2.0), px(1000.), px(2000.), px(500.));
         assert!(
             (f32::from(half) - 500.0).abs() < 2.0,
             "拖到轨道中点应滚到一半，实际 {half:?}"

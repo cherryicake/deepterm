@@ -602,6 +602,29 @@ impl GitRepository {
         entries.first().map(|e| e.status)
     }
 
+    /// 列出被 `.gitignore` 忽略的路径（相对仓库根；目录带尾部 `/`）。
+    ///
+    /// 只返回「最外层」被忽略的条目：被忽略目录的内容不再逐个列出。
+    /// `--ignored=traditional` 会展开目录里的每个文件（大仓库能到十万级），
+    /// 而文件树只需要知道「这一行该变淡」，目录本身足够。
+    ///
+    /// 远端用同一条命令，避免为着色多跑一次全树遍历。
+    pub fn ignored_paths(&self) -> Result<Vec<String>, String> {
+        let stdout = self.run_git(&[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])?;
+        Ok(stdout
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| path.to_string())
+            .collect())
+    }
+
     /// Get the old (HEAD) and new (working tree) contents of a file for the
     /// structured diff view.
     ///

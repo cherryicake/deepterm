@@ -165,6 +165,12 @@ pub struct GitPanel {
     file_entries: Vec<GitFileEntry>,
     /// 每个文件相对 HEAD 的增删行数（`git diff --numstat`），行内 "+N -M" 展示。
     diff_stats: HashMap<String, DiffStat>,
+    /// 被 `.gitignore` 忽略的路径（相对仓库根，目录带尾部 `/`）。
+    ///
+    /// 文件树据此把对应行变淡。只在 `refresh` 时随 status 一起取回：status
+    /// 与忽略规则都受 `.gitignore` / `.git/info/exclude` 影响，同一节奏刷新
+    /// 才不会出现「文件已取消忽略、树里还是灰的」。
+    ignored_paths: Arc<HashSet<String>>,
     scroll_handle: UniformListScrollHandle,
     loading: bool,
     /// hover 行标识。此前存列表下标：entries 刷新（status 轮询/暂存操作）
@@ -217,6 +223,7 @@ impl GitPanel {
             entries: Vec::new(),
             file_entries: Vec::new(),
             diff_stats: HashMap::new(),
+            ignored_paths: Arc::new(HashSet::new()),
             scroll_handle: UniformListScrollHandle::new(),
             loading: false,
             hovered_path: None,
@@ -583,6 +590,7 @@ impl GitPanel {
             self.entries.clear();
             self.file_entries.clear();
             self.diff_stats.clear();
+            self.ignored_paths = Arc::new(HashSet::new());
             cx.emit(GitPanelEvent::StatusChanged);
             cx.notify();
             return;
@@ -593,13 +601,24 @@ impl GitPanel {
 
         let repo = repo.clone();
         let repo_for_stats = repo.clone();
+
         let weak = cx.entity().downgrade();
         let generation = self.workspace_generation;
 
         cx.spawn(async move |_, cx| {
-            let status_result = cx
+            // status 与 ignored 同属一次「仓库现状」查询，放一个后台任务里顺序执行：
+            // 两者互不依赖，但分两个任务只会多一次调度；它们在同一个线程上跑，
+            // 总耗时不变，而 `ignored` 走的是 `git ls-files`（几十毫秒级）。
+            let (status_result, ignored_paths) = cx
                 .background_executor()
-                .spawn(async move { repo.status() })
+                .spawn(async move {
+                    let status = repo.status();
+                    let ignored = repo
+                        .ignored_paths()
+                        .map(|paths| paths.into_iter().collect::<HashSet<_>>())
+                        .unwrap_or_default();
+                    (status, ignored)
+                })
                 .await;
             // 增删行数（numstat）与 status 共用同一个仓库缓存，顺带取回。
             let diff_stats: HashMap<String, DiffStat> = cx
@@ -623,6 +642,7 @@ impl GitPanel {
                 match status_result {
                     Ok(status_entries) => {
                         this.diff_stats = diff_stats;
+                        this.ignored_paths = Arc::new(ignored_paths);
                         let mut file_entries: Vec<GitFileEntry> = status_entries
                             .into_iter()
                             .map(|entry| GitFileEntry {
@@ -710,6 +730,11 @@ impl GitPanel {
             .map(|e| (e.path.clone(), e.status))
             .collect();
         Some((root, Arc::new(map)))
+    }
+
+    /// 被忽略的路径（相对仓库根）。非 git 仓库时为空。
+    pub fn ignored_paths(&self) -> Arc<HashSet<String>> {
+        self.ignored_paths.clone()
     }
 
     /// Schedule a refresh with a debounce to avoid refreshing too frequently
