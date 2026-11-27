@@ -331,6 +331,10 @@ pub(crate) fn scroll_bar_with_viewport(
             let Some(geom) = geom else {
                 return;
             };
+            // 必须在绘制阶段取 view id：下面的鼠标监听在事件派发时执行，
+            // 那时 `rendered_entity_stack` 已清空，`window.current_view()`
+            // 会 `unwrap()` 到 `None` 直接 panic（跨 FFI → abort）。
+            let view = window.current_view();
             let dragging = state.read(cx).is_dragging();
             let base_color = if dragging { active } else { color };
             let now = std::time::Instant::now();
@@ -357,7 +361,6 @@ pub(crate) fn scroll_bar_with_viewport(
                     .since
                     .is_some_and(|since| now.duration_since(since) < SCROLLBAR_HOLD);
             if animating {
-                let view = window.current_view();
                 window.on_next_frame(move |_, cx| cx.notify(view));
             }
 
@@ -383,7 +386,6 @@ pub(crate) fn scroll_bar_with_viewport(
                     true
                 });
                 if changed {
-                    let view = window.current_view();
                     window.refresh();
                     cx.notify(view);
                 }

@@ -14404,13 +14404,8 @@ mod hscroll_and_wide_tests {
         );
     }
 
-    /// 拖动横向滚动条 thumb：内容真的跟着滚，松手后停住。
-    ///
-    /// 这是「过宽内容能左右滚动查看」的核心交互 —— 只断言容器可滚是不够的，
-    /// 必须验证按下/拖动/松开整条链路真的改到了滚动偏移。
-    #[gpui::test]
-    fn dragging_hscroll_thumb_moves_table_content(cx: &mut gpui::TestAppContext) {
-        // 12 列 ≈ 1168px 下界，窗口 700px → 可滚。
+    /// 12 列 ≈ 1168px 下界：700px 窗口里必定横向溢出。
+    fn wide_table_doc() -> String {
         let mut doc = String::from("|");
         for c in 0..12 {
             doc.push_str(&format!(" 列{c} 标题 |"));
@@ -14427,6 +14422,47 @@ mod hscroll_and_wide_tests {
             }
             doc.push('\n');
         }
+        doc
+    }
+
+    /// 鼠标悬停滚动条触发区（不按键）不能 panic。
+    ///
+    /// 回归背景：悬停监听在**事件派发阶段**（绘制之外）执行，那里
+    /// `window.current_view()` 的实体栈已清空，`unwrap()` panic 后
+    /// 穿过 macOS 的 FFI 回调无法 unwind，直接 abort 整个进程。
+    ///
+    /// 与拖拽测试的区别：按下拖动时，注册在悬停监听之后的 move 监听会
+    /// `stop_propagation`，悬停监听只收到 capture 阶段就返回；必须用
+    /// 不按键的普通移动才能走到出事的冒泡分支。
+    #[gpui::test]
+    fn hovering_scrollbar_does_not_abort(cx: &mut gpui::TestAppContext) {
+        let doc = wide_table_doc();
+        let (_view, mut vc) = setup(cx, size(px(700.), px(600.)), &doc);
+        for _ in 0..3 {
+            vc.refresh().unwrap();
+            vc.run_until_parked();
+        }
+        let bar = vc.debug_bounds("live-hscroll-bar").expect("滚动条应画出来");
+
+        // 移入触发区：hovered false→true，触发重绘。
+        vc.simulate_mouse_move(bar.center(), None, gpui::Modifiers::none());
+        vc.run_until_parked();
+        // 移出：hovered true→false，同样走一次重绘。
+        vc.simulate_mouse_move(
+            point(bar.center().x, bar.top() - px(40.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        vc.run_until_parked();
+    }
+
+    /// 拖动横向滚动条 thumb：内容真的跟着滚，松手后停住。
+    ///
+    /// 这是「过宽内容能左右滚动查看」的核心交互 —— 只断言容器可滚是不够的，
+    /// 必须验证按下/拖动/松开整条链路真的改到了滚动偏移。
+    #[gpui::test]
+    fn dragging_hscroll_thumb_moves_table_content(cx: &mut gpui::TestAppContext) {
+        let doc = wide_table_doc();
         let (view, mut vc) = setup(cx, size(px(700.), px(600.)), &doc);
         for _ in 0..3 {
             vc.refresh().unwrap();
