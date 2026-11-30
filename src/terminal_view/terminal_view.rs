@@ -2378,8 +2378,8 @@ impl TerminalView {
                 // 重绘，把这一片攒下的所有内容一次性画出来。
                 let now = Instant::now();
                 let last_repaint = self.pending_output_repaint_at;
-                let due = last_repaint
-                    .is_none_or(|at| now.duration_since(at) >= OUTPUT_REPAINT_INTERVAL);
+                let due =
+                    last_repaint.is_none_or(|at| now.duration_since(at) >= OUTPUT_REPAINT_INTERVAL);
                 if due {
                     self.pending_output_repaint_at = Some(now);
                     cx.notify();
@@ -6930,10 +6930,8 @@ impl Render for TerminalView {
                 // **之前**取：它读的是当时的模式位（`scroll_wheel` 只写
                 // PTY，不改模式，所以前后取到的是同一份，但顺序上读在前
                 // 更能表达"决定要不要重绘"这个因果）。
-                let wheel_is_forwarded_only = this
-                    .terminal
-                    .read(cx)
-                    .wheel_is_forwarded_only(event.shift);
+                let wheel_is_forwarded_only =
+                    this.terminal.read(cx).wheel_is_forwarded_only(event.shift);
 
                 this.terminal.update(cx, |terminal, _cx| {
                     terminal.scroll_wheel(event, dynamic_multiplier);

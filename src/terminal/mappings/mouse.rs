@@ -491,8 +491,15 @@ mod tests {
 
         // 程序没接管滚轮时返回 None，调用方才会走本地滚动。
         assert!(
-            scroll_report(point, position, 3, &event, TermMode::empty(), PixelCoords::Disabled)
-                .is_none(),
+            scroll_report(
+                point,
+                position,
+                3,
+                &event,
+                TermMode::empty(),
+                PixelCoords::Disabled
+            )
+            .is_none(),
             "没有鼠标模式时不该转发滚轮报告"
         );
     }
