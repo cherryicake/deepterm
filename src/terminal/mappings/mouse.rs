@@ -85,6 +85,17 @@ impl AlacMouseButton {
     }
 }
 
+/// 一次滚轮事件要发给程序的全部字节。
+///
+/// 程序接管滚轮（开了鼠标上报）时，一次滚轮要发**同样的一份**报告
+/// `scroll_lines` 次。旧实现把这份报告重复 N 次交给调用方逐条 `write`，
+/// 而 `write` 的每一步都不便宜：`observe_input_state` 要抢一次网格锁，
+/// 之后每个 Vec 至少产生一个帧头 + 一次 `write_all`（守护进程侧还有一次
+/// 广播与唤醒）。快速滑动时 N 常是 3–5，输入方向的包量就被放大 N 倍，
+/// 而这正好落在"用户觉得卡"的时刻。
+///
+/// 与 [`alt_scroll`] 对齐：那里早就把 N 条方向键拼成一个 `Vec` 一次写出，
+/// 两条路径应当一致。返回 `None` 表示程序没接管滚轮，调用方走本地滚动。
 pub fn scroll_report(
     point: AlacPoint,
     pixel_pos: Point<Pixels>,
@@ -92,21 +103,28 @@ pub fn scroll_report(
     e: &ScrollWheelEvent,
     mode: TermMode,
     pixels: PixelCoords,
-) -> Option<impl Iterator<Item = Vec<u8>>> {
-    if mode.intersects(TermMode::MOUSE_MODE) {
-        mouse_report(
-            point,
-            pixel_pos,
-            AlacMouseButton::from_scroll(e),
-            true,
-            e.modifiers,
-            MouseFormat::from_mode(mode, pixels.is_enabled()),
-            pixels.scale(),
-        )
-        .map(|report| std::iter::repeat_n(report, scroll_lines.unsigned_abs() as usize))
-    } else {
-        None
+) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
     }
+    let report = mouse_report(
+        point,
+        pixel_pos,
+        AlacMouseButton::from_scroll(e),
+        true,
+        e.modifiers,
+        MouseFormat::from_mode(mode, pixels.is_enabled()),
+        pixels.scale(),
+    )?;
+    let count = scroll_lines.unsigned_abs() as usize;
+    if count == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(report.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(&report);
+    }
+    Some(out)
 }
 
 pub fn alt_scroll(scroll_lines: i32) -> Vec<u8> {
@@ -410,6 +428,73 @@ mod tests {
         let (point, side) = grid_point_and_side(relative(6.0, 10.0), bounds, 0);
         assert_eq!(point, AlacPoint::new(GridLine(0), GridCol(0)));
         assert_eq!(side, Side::Right);
+    }
+
+    /// 一次滚轮只产出**一条**字节串，重复的报告拼在里面。
+    ///
+    /// 回归价值：旧实现返回 `Iterator<Item = Vec<u8>>`，调用方逐条
+    /// `write`——每条都要抢一次网格锁、加一个帧头、唤醒一次守护进程读
+    /// 线程。N 行的滚轮就把输入方向的包量放大 N 倍，正好砸在"滚动最卡"
+    /// 的时刻。拼接后字节序列必须与逐条写出**逐字节相同**。
+    #[test]
+    fn one_wheel_gesture_produces_a_single_concatenated_report() {
+        let position = relative(15.0, 30.0);
+        let point = AlacPoint::new(GridLine(1), GridCol(1));
+        let event = ScrollWheelEvent {
+            position,
+            // 负 delta = 向下滚（`from_scroll` 只判符号）。
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0f32, -1.0f32)),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+
+        let merged = scroll_report(
+            point,
+            position,
+            3,
+            &event,
+            TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE,
+            PixelCoords::Disabled,
+        )
+        .expect("鼠标模式下应当产出报告");
+
+        // 同样的 3 行逐条生成（旧行为的参考实现）。
+        let single = mouse_report(
+            point,
+            position,
+            AlacMouseButton::ScrollDown,
+            true,
+            event.modifiers,
+            MouseFormat::Sgr,
+            1.0,
+        )
+        .expect("单条报告");
+        let mut expected = Vec::new();
+        for _ in 0..3 {
+            expected.extend_from_slice(&single);
+        }
+        assert_eq!(merged, expected, "拼接结果必须与逐条写出逐字节一致");
+
+        // 0 行不该产出空报告（`scroll_wheel` 里另有 !=0 判据，这里也守住）。
+        assert!(
+            scroll_report(
+                point,
+                position,
+                0,
+                &event,
+                TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE,
+                PixelCoords::Disabled,
+            )
+            .is_none(),
+            "0 行滚轮不该发任何字节"
+        );
+
+        // 程序没接管滚轮时返回 None，调用方才会走本地滚动。
+        assert!(
+            scroll_report(point, position, 3, &event, TermMode::empty(), PixelCoords::Disabled)
+                .is_none(),
+            "没有鼠标模式时不该转发滚轮报告"
+        );
     }
 
     #[test]

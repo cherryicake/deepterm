@@ -255,6 +255,15 @@ pub async fn connect_via(proxy: &SystemProxy, host: &str, port: u16) -> anyhow::
     let stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|err| anyhow!("连接系统代理 {} 失败: {}", proxy.display(), err))?;
+    // 这条流会被直接交给 russh（`connect_stream` 不碰套接字选项），所以
+    // `Config::nodelay` 对它不生效——必须在这里自己设。
+    //
+    // 与直连保持一致：终端是"小包、双向、对延迟敏感"的流量，Nagle 会把
+    // 连续按键/滚轮攒成 20–40ms 的节拍。设失败只影响延迟不影响正确性，
+    // 记一条 debug 即可，不该让整个连接失败。
+    if let Err(err) = stream.set_nodelay(true) {
+        log::debug!("经代理的 SSH 连接无法关闭 Nagle（不影响正确性）: {err}");
+    }
     match proxy.kind {
         ProxyKind::Socks5 => socks5_connect(stream, host, port).await,
         ProxyKind::HttpConnect => http_connect(stream, host, port).await,

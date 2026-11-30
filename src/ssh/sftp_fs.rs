@@ -1540,6 +1540,10 @@ async fn connect_sftp(
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        // 与终端连接同一策略：文件读写对延迟不敏感，但 SFTP 是大量
+        // 请求/回复交替的小包，开着 Nagle 会让"每个 chunk 等一个 ACK"，
+        // 大文件传输的 RTT 被放大成串行等待。手写配置时容易漏，这里显式钉住。
+        nodelay: true,
         ..Default::default()
     });
 

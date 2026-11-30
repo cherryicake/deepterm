@@ -27,7 +27,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 APP_NAME="DeepTerm"
 PKG_NAME="deepterm"
-VERSION="0.1.0"
+VERSION="0.1.1"
 ARCH="$(dpkg --print-architecture)"
 SECTION="utils"
 PRIORITY="optional"
@@ -320,7 +320,7 @@ if [ "$DO_INSTALL" = "1" ]; then
     # 用 apt 而非 dpkg -i：依赖不满足时 apt 才会去装，不会把包装到一半留成
     # unconfigured 状态。必须是绝对路径——apt 把相对路径当软件包名解析。
     #
-    # --reinstall 不能省：开发时版本号一直是 0.1.0，apt 见「已经是最新版」
-    # 就直接跳过，旧二进制还留在 /usr/bin 里，测新构建会白测一场。
+    # --reinstall 不能省：开发时经常不改版本号就重打包，apt 见「已经是最新
+    # 版」就直接跳过，旧二进制还留在 /usr/bin 里，测新构建会白测一场。
     sudo apt-get install -y --reinstall "${DEB_FILE}"
 fi

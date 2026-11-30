@@ -5958,9 +5958,10 @@ impl Terminal {
                         self.display_scale,
                     ),
                 ) {
-                    for scroll in scrolls {
-                        self.write(&scroll);
-                    }
+                    // 一次写出：N 条报告本来就是同一条字节串的重复，逐条
+                    // `write` 只会多出 N-1 次网格锁、帧头和唤醒（见
+                    // `scroll_report` 的文档）。
+                    self.write(&scrolls);
                 };
             } else if !e.shift && self.in_alternate_screen() {
                 // 备用屏上滚轮一律转成方向键交给程序。
@@ -6080,6 +6081,32 @@ impl Terminal {
         // 可以接受。
         let mode = *self.term.lock().mode();
         mode.intersects(TermMode::MOUSE_MODE) || mode.contains(TermMode::ALT_SCREEN)
+    }
+
+    /// [`Self::scroll_wheel`] 这一次会不会**改动本地画面**。
+    ///
+    /// 与 [`Self::program_owns_scroll`] 的区别：那个答的是"滚轮倍率是否
+    /// 归程序"，这个答的是"本次事件是否产生本地可见变化"。两者在 VI 模式
+    /// 下会分叉——`scroll_wheel` 用 [`Self::mouse_mode`]，VI 模式里返回
+    /// 假、于是走本地滚动（画面会变），而 `program_owns_scroll` 仍为真。
+    ///
+    /// 视图层用它决定要不要 `cx.notify()`：不改画面的滚轮再请求重绘，只会
+    /// 得到一帧"无 damage"的整窗重绘（prepaint + paint + present），而
+    /// 触摸板滚动事件是 60–120Hz。
+    ///
+    /// 判定必须与 [`Self::scroll_wheel`] 的分派逐条对应：
+    /// - `mouse_mode` 为真 → 转发 `scroll_report`，不改画面；
+    /// - 非鼠标模式只剩两种结局，**在备用屏上都改不了画面**：无 shift 时
+    ///   转成方向键发给程序；有 shift 时落进 `scroll_by`，而它对备用屏
+    ///   直接返回（备用屏没有回滚区，滚了就是把 TUI 平移出去）。
+    ///
+    /// 后一条依赖 `scroll_by` 的备用屏守卫；那边若放开，这里要一起改
+    /// （`wheel_forwarding_matches_the_dispatch_in_scroll_wheel` 钉着）。
+    pub fn wheel_is_forwarded_only(&self, shift: bool) -> bool {
+        if self.mouse_mode(shift) {
+            return true;
+        }
+        self.in_alternate_screen()
     }
 
     /// 当前是否在备用屏（全屏程序）上。
@@ -6674,6 +6701,78 @@ mod tests {
             t.handle_remote_data(b"\x1b[?1049l", cx);
             assert!(!t.in_alternate_screen(), "退出备用屏后应恢复普通滚动");
             assert!(!t.program_owns_scroll(), "退出备用屏后倍率应恢复本地策略");
+        });
+    }
+
+    /// 滚轮「只转发」的判定必须与 `scroll_wheel` 的真实分派逐条一致。
+    ///
+    /// 视图层用它决定要不要 `cx.notify()`：判错成"只转发"会漏掉本地滚动
+    /// 的重绘（画面卡住不动），判错成"有本地变化"则退化成纯空转的整窗
+    /// 重绘（滚动期间 60–120Hz 的空帧）。
+    ///
+    /// 这里逐条覆盖 `scroll_wheel` 的三个分支，并顺带断言真实行为与判定
+    /// 一致（用 display_offset 是否变化当证据）。
+    #[gpui::test]
+    fn wheel_forwarding_matches_the_dispatch_in_scroll_wheel(cx: &mut TestAppContext) {
+        let terminal = cx.update(|cx| Terminal::new_headless(cx, 1_000));
+        terminal.update(cx, |t, cx| {
+            for i in 0..80 {
+                t.handle_remote_data(format!("line {i}\r\n").as_bytes(), cx);
+            }
+
+            // ① 普通主屏、无鼠标模式：本地滚动，会改画面。
+            assert!(!t.program_owns_scroll());
+            assert!(
+                !t.wheel_is_forwarded_only(false),
+                "主屏非鼠标模式必须走本地滚动，否则 notify 会被误吞"
+            );
+
+            // ② 主屏 + 程序开了鼠标上报：只转发报告。
+            t.handle_remote_data(b"\x1b[?1000h\x1b[?1006h", cx);
+            assert!(t.mouse_mode(false));
+            assert!(
+                t.wheel_is_forwarded_only(false),
+                "鼠标模式只转发报告，不该请求重绘"
+            );
+
+            // 按住 shift 时 `mouse_mode` 让路给本地滚动——这一条最容易错，
+            // 视图层的 notify 必须跟着回来。
+            assert!(!t.mouse_mode(true));
+            assert!(
+                !t.wheel_is_forwarded_only(true),
+                "shift 覆盖鼠标模式后走本地滚动，必须保留重绘"
+            );
+
+            // ③ 备用屏：滚轮转方向键，只转发。
+            t.handle_remote_data(b"\x1b[?1049h", cx);
+            assert!(
+                t.wheel_is_forwarded_only(false),
+                "备用屏滚轮只转发方向键，不该请求重绘"
+            );
+            // 备用屏 + shift：`scroll_wheel` 会落进 `scroll_by`，而后者对
+            // 备用屏直接返回（没有回滚区可滚），所以画面同样不变。
+            assert!(
+                t.wheel_is_forwarded_only(true),
+                "备用屏 + shift 走 scroll_by，但它不改画面，仍不该请求重绘"
+            );
+            let before = t.term.lock().grid().display_offset();
+            t.scroll_wheel(
+                &gpui::ScrollWheelEvent {
+                    position: gpui::point(px(0.0), px(0.0)),
+                    delta: gpui::ScrollDelta::Lines(gpui::point(0.0f32, 1.0f32)),
+                    modifiers: gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    touch_phase: gpui::TouchPhase::Moved,
+                },
+                1.0,
+            );
+            assert_eq!(
+                t.term.lock().grid().display_offset(),
+                before,
+                "备用屏 + shift 的本地滚动是空操作——判定与真实行为必须一致"
+            );
         });
     }
 

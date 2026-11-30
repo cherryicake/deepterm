@@ -509,6 +509,36 @@ struct RusshTerminalInner {
     input_tx: UnboundedSender<InputMsg>,
 }
 
+/// 终端 / 隧道共用的 russh 客户端配置。
+///
+/// 抽成函数只为**能被单测钉住**：`nodelay` 这类选项漏掉时不会编译失败、
+/// 也不会报错，只会在长距离链路上表现为"滚动一顿一顿"，很难追回来。
+/// 隧道（`ssh/tunnel.rs`）与终端都经 [`connect_and_authenticate`] 使用它，
+/// 因此修一处就同时覆盖两条路径。
+fn client_config() -> client::Config {
+    client::Config {
+        // keepalive 30s × 3 次无响应 = 90s 判定断连。inactivity 若设为
+        // 60s 会先于 keepalive 兜底触发（keepalive_max 形同虚设），故置
+        // None，让断连判定完全由 keepalive 负责；对正常空闲会话（keepalive
+        // 有响应）无影响。
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        // **必须显式打开**：russh 的默认值是 `false`（Nagle 生效），而
+        // 终端是典型的"小包、双向、对延迟敏感"流量。
+        //
+        // 关掉 Nagle 之前，连续滚轮/连续按键会被量化成 20–40ms 的节拍：
+        // 每段小包都恰好落进"上一段还没被 ACK"的窗口，发送端于是攒包等
+        // ACK，观感是"滚一下停一下"。OpenSSH 客户端同样显式设这个选项。
+        //
+        // 注意它**只对直连生效**：`client::connect` 里按这个标志调
+        // `set_nodelay(true)`；代理路径走 `connect_stream`，russh 不碰
+        // 套接字选项，由 `system_proxy::connect_via` 自己设。
+        nodelay: true,
+        ..Default::default()
+    }
+}
+
 /// 建立 SSH 连接并完成认证（终端连接与共享转发隧道共用）。
 ///
 /// 抽出来的意义：两条连接的**握手与认证必须完全一致**（同样的超时、keepalive、
@@ -518,23 +548,18 @@ pub(crate) async fn connect_and_authenticate<H: client::Handler + Send + 'static
     config: &SshConnectionConfig,
     handler: H,
 ) -> anyhow::Result<client::Handle<H>> {
-    let russh_config = Arc::new(client::Config {
-        // keepalive 30s × 3 次无响应 = 90s 判定断连。inactivity 若设为
-        // 60s 会先于 keepalive 兜底触发（keepalive_max 形同虚设），故置
-        // None，让断连判定完全由 keepalive 负责；对正常空闲会话（keepalive
-        // 有响应）无影响。
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let russh_config = Arc::new(client_config());
 
     log::info!("russh: 连接到 {}:{}", config.host, config.port);
     // config.timeout 生效：TCP+SSH 握手整体限时。此前该配置从未被使用，
     // 不可达主机要等 OS 级 SYN 重试（约 75-130s）UI 才能报错。
     let mut handle = tokio::time::timeout(Duration::from_secs(config.timeout.max(1)), async {
         // 经系统代理时先完成代理握手，再把已连通的流交给 russh；直连
-        // 交给 `client::connect`（它顺带处理 nodelay 等套接字选项）。
+        // 交给 `client::connect`（它按 `Config::nodelay` 设置套接字选项）。
+        //
+        // **代理这条分支必须自己设 `nodelay`**：`connect_stream` 只做协议
+        // 握手，完全不碰套接字选项——漏了这一步，"用了系统代理"的连接会
+        // 悄悄退回 Nagle，表现为只有代理用户抱怨滚动卡。
         match crate::ssh::system_proxy::dial(config).await? {
             Some(stream) => client::connect_stream(russh_config, stream, handler)
                 .await
@@ -626,5 +651,36 @@ async fn authenticate<H: client::Handler>(
             log::info!("russh: SSH Agent 认证 (SSH_AUTH_SOCK)");
             try_agent_auth(handle, config).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **Nagle 必须关掉。**
+    ///
+    /// russh 的 `Config::nodelay` 默认是 `false`，漏设不会有任何编译错误或
+    /// 运行时报错，只会在长距离链路上把连续小包（按键、滚轮报告）攒成
+    /// 20–40ms 的节拍。这条用例钉住它，避免以后重写配置字面量时又丢掉。
+    #[test]
+    fn the_client_config_disables_nagle() {
+        assert!(
+            client_config().nodelay,
+            "SSH 客户端必须设 nodelay=true，否则滚动/连击会被 Nagle 量化成几十毫秒"
+        );
+    }
+
+    /// keepalive 与 inactivity 的搭配不能退化。
+    ///
+    /// `inactivity_timeout` 一旦被设成有限值，它会先于 keepalive 的兜底
+    /// 判定触发，`keepalive_max` 形同虚设；而空闲会话本不该被 inactivity
+    /// 判定断连。这条用例把两者的关系写死。
+    #[test]
+    fn the_client_config_keeps_keepalive_as_the_only_timeout() {
+        let config = client_config();
+        assert_eq!(config.inactivity_timeout, None);
+        assert_eq!(config.keepalive_interval, Some(Duration::from_secs(30)));
+        assert_eq!(config.keepalive_max, 3);
     }
 }

@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 APP_NAME="DeepTerm"
 APP_BUNDLE="${APP_NAME}.app"
-DMG_NAME="${APP_NAME}-0.1.0-macOS"
+DMG_NAME="${APP_NAME}-0.1.1-macOS"
 BUILD_DIR="${PROJECT_DIR}/target/release"
 BUNDLE_DIR="${BUILD_DIR}/bundle/osx"
 

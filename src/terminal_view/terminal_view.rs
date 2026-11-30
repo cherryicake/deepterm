@@ -174,6 +174,23 @@ const SCROLLBAR_ANIMATION_DURATION: f32 = 0.15;
 /// 线程被请求淹没（实测 nvim 滚动时 CPU 冲到 400%+，界面反而卡死）。
 const OUTPUT_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// 被合并掉的那一帧还要等多久才补画。
+///
+/// `pending_output_repaint_at` 记的是**上一次真正 notify 的时刻**，所以
+/// 下一个允许重绘的点是 `last + OUTPUT_REPAINT_INTERVAL`，不是 `now + 间隔`。
+///
+/// 用整段间隔会把这个节拍系统性推迟：每次合并都要多等「距上次重绘已经
+/// 过去的那一小段」，稳态输出下的帧间隔于是在 16ms 与 16+Δt 之间来回跳
+/// （Δt 常是 3–8ms）——画面不是慢，是**不匀**，观感就是滚动时一顿一顿。
+///
+/// 下限 1ms 只防 `busy-loop`：到点后 `pending_output_repaint_at` 会被刷新，
+/// 正常不会连续命中 0。
+fn output_repaint_wait(now: Instant, last: Instant) -> std::time::Duration {
+    const MIN: std::time::Duration = std::time::Duration::from_millis(1);
+    let elapsed = now.saturating_duration_since(last);
+    OUTPUT_REPAINT_INTERVAL.saturating_sub(elapsed).max(MIN)
+}
+
 /// BEL 视觉闪烁总时长（毫秒）：视区边缘呼吸式高亮，随后自然衰减。
 const BELL_FLASH_MS: u64 = 350;
 
@@ -2360,8 +2377,8 @@ impl TerminalView {
                 // 合并策略与 herdr 的输出时间片同源：一个时间片内只排一次
                 // 重绘，把这一片攒下的所有内容一次性画出来。
                 let now = Instant::now();
-                let due = self
-                    .pending_output_repaint_at
+                let last_repaint = self.pending_output_repaint_at;
+                let due = last_repaint
                     .is_none_or(|at| now.duration_since(at) >= OUTPUT_REPAINT_INTERVAL);
                 if due {
                     self.pending_output_repaint_at = Some(now);
@@ -2373,7 +2390,10 @@ impl TerminalView {
                     // 之前的状态——用户看到"最后几行没出来"。这里排一个
                     // 定时器，到点再请求一次；已在排队就不重复排。
                     if self.output_repaint_task.is_none() {
-                        let wait = OUTPUT_REPAINT_INTERVAL;
+                        // 等「距上次重绘满一个间隔」的**剩余**时间，而不是
+                        // 整段间隔：后者会把每一帧都推迟「已经过去的那一段」，
+                        // 帧间隔在 16ms 与 16+Δt 之间抖动。见 `output_repaint_wait`。
+                        let wait = output_repaint_wait(now, last_repaint.expect("due 为假必有值"));
                         self.output_repaint_task = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(wait).await;
                             let _ = this.update(cx, |this, cx| {
@@ -6906,6 +6926,15 @@ impl Render for TerminalView {
                 }
                 this.last_scroll_direction = current_direction;
 
+                // 本次滚轮会不会真的改动本地画面。必须在 `scroll_wheel`
+                // **之前**取：它读的是当时的模式位（`scroll_wheel` 只写
+                // PTY，不改模式，所以前后取到的是同一份，但顺序上读在前
+                // 更能表达"决定要不要重绘"这个因果）。
+                let wheel_is_forwarded_only = this
+                    .terminal
+                    .read(cx)
+                    .wheel_is_forwarded_only(event.shift);
+
                 this.terminal.update(cx, |terminal, _cx| {
                     terminal.scroll_wheel(event, dynamic_multiplier);
                 });
@@ -6930,7 +6959,19 @@ impl Render for TerminalView {
                     this.scrollbar_animating = false;
                 }
                 cx.stop_propagation();
-                cx.notify();
+                // 程序接管滚轮时，本地画面**一个像素都没变**：`scroll_wheel`
+                // 只是把 N 条鼠标报告写给程序，内容要等程序自己重绘后经
+                // `Wakeup` 回来。这里再 `notify` 就是一次纯空转的整窗重绘
+                // （prepaint + paint + present），而触摸板滚动事件是
+                // 60–120Hz——滚动期间等于往 UI 线程塞几十上百帧空帧，
+                // 与真正要画的输出帧抢同一个线程。
+                //
+                // 本地滚动（`wheel_is_forwarded_only == false`）必须保留这次
+                // notify：`scroll_display` 改的是 display_offset，没有输出
+                // 会来驱动重绘。
+                if !wheel_is_forwarded_only {
+                    cx.notify();
+                }
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 // Clear the hovered-link highlight when the pointer leaves the
@@ -7156,6 +7197,29 @@ mod tests {
             Some((174, 66)),
             "无效尺寸不该覆盖已有的有效提示"
         );
+    }
+
+    /// 被合并的输出帧要等「距上次重绘满一个间隔」，而不是从现在起整段。
+    ///
+    /// 回归价值：旧实现固定等 `OUTPUT_REPAINT_INTERVAL`，于是每次合并都把
+    /// 帧往后推「距上次重绘已经过去的那一段」。稳态输出下帧间隔在
+    /// 16ms 与 16+Δt 之间交替，画面不是慢而是不匀（滚动一顿一顿的直接
+    /// 来源之一）。
+    #[test]
+    fn a_coalesced_output_frame_waits_only_the_remaining_interval() {
+        let last = Instant::now();
+
+        // 刚 notify 完立刻来的输出：几乎要等满一个间隔。
+        let wait = output_repaint_wait(last + Duration::from_millis(1), last);
+        assert_eq!(wait, Duration::from_millis(15));
+
+        // 已经过去 12ms：只剩 4ms，不能又等 16ms。
+        let wait = output_repaint_wait(last + Duration::from_millis(12), last);
+        assert_eq!(wait, Duration::from_millis(4));
+
+        // 到点或已过点：走 `due` 分支，这里只兜住 0 不自旋。
+        let wait = output_repaint_wait(last + Duration::from_millis(40), last);
+        assert_eq!(wait, Duration::from_millis(1));
     }
 
     /// attach 必须使用首帧布局后的真实网格，而不是恢复文件里的旧网格。
