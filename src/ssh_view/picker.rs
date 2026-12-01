@@ -14,6 +14,11 @@ use crate::assets::Icon;
 use crate::components::input::{EditorInput, InputEvent, InputState};
 use crate::ssh::config::{SshConnectionConfig, SshGlobalConfig};
 use crate::ssh::platform::{RemoteOS, guess_os_from_text};
+use crate::ssh_view::os_icons::RemoteOsIcon;
+// `distro_icon` 只被 Windows 的 `scan_windows_terminals` 用到；无条件导入会在
+// macOS/Linux 上留下 unused 警告。
+#[cfg(windows)]
+use crate::ssh_view::os_icons::distro_icon;
 use crate::theme::ActiveTheme;
 use crate::workspace::workspace::Workspace;
 
@@ -126,7 +131,7 @@ fn scan_windows_terminals() -> Vec<LocalTerminalOption> {
 
     // WSL 发行版
     for distro in crate::utils::wsl::installed_distros() {
-        let icon = crate::utils::wsl::distro_icon(&distro);
+        let icon = distro_icon(&distro);
         // 参数顺序必须是 `-d <distro>`（见 `wsl_launch_args` 的文档）。
         options.push(LocalTerminalOption::new(
             format!("WSL: {distro}"),

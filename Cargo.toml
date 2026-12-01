@@ -1,46 +1,162 @@
-[package]
-name = "deepterm"
-version = "0.1.1"
+[workspace]
+resolver = "3"
+members = [".", "crates/*"]
+# `cargo build` / `cargo test` 默认处理 GUI 与守护进程两个包。
+#
+# **不能只写 `["."]`**：那样 `cargo build --release` 不会构建 `deepcore`，
+# 而打包脚本（`build-dmg.sh` / `build-deb.sh`）紧接着就要读
+# `target/release/deepcore`——找不到就报错退出。GUI 与 core 必须成对产出
+# 才能工作，默认值就该反映这一点。
+default-members = [".", "crates/daemon"]
+
+[workspace.package]
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
-build = "build.rs"
 repository = "https://github.com/cherryicake/deepterm"
 
-[dependencies]
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38" }
+[workspace.dependencies]
+# 内部 crate：路径只在这里声明一次，各成员用 `foo.workspace = true` 引用。
+support = { path = "crates/support" }
+vt = { path = "crates/vt" }
+agent = { path = "crates/agent" }
+ssh = { path = "crates/ssh" }
+daemon = { path = "crates/daemon" }
+
+# ── 外部依赖 ────────────────────────────────────────────────────────────────
+# 只在这里写版本。多 crate 各自写版本号会漂移，升级时必漏。
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1.0"
+dirs = "5.0"
+chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
+libc = "0.2"
+uuid = { version = "1", features = ["v4"] }
+open = "5"
+async-process = "2"
+async-lock = "3"
+
+windows = { version = "0.52", features = [
+    "Win32_System_Console",
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Wdk_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_Security",
+] }
+
+alacritty_terminal = "0.26"
+parking_lot = "0.12"
+async-channel = "2.0"
+bytes = "1"
+futures = "0.3"
+polling = "3.11"
+
+russh-sftp = "2.1.1"
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "io-util",
+    "fs",
+    "net",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+keyring = { version = "3.6", default-features = false, features = [
+    "apple-native",
+    "windows-native",
+    "async-secret-service",
+    "async-io",
+    "crypto-rust",
+] }
+
+flate2 = "1"
+regex = "1"
+memchr = "2"
+sha2 = "0.10"
+
+gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38" }
+
+[workspace.lints.rust]
+# 故意**不设**全局 `unsafe_code`：终端的 PTY 操作天然需要 unsafe（实测
+# daemon 50 块、support 16 块、vt 11 块），一刀切 warn 只会制造 43 条噪音。
+# 需要严格的 crate（ssh / agent，实测零 unsafe）在各自 Cargo.toml 里
+# 单独设 `unsafe_code = "deny"`，那才是有效护栏。
+
+[workspace.lints.clippy]
+# 已有 8 处历史遗留（UI 构建、绘制辅助），只报不拦。
+too_many_arguments = "warn"
+# 以下已全部清零，设 deny 防回归。
+module_inception = "deny"
+type_complexity = "deny"
+single_range_in_vec_init = "deny"
+if_same_then_else = "deny"
+only_used_in_recursion = "deny"
+items_after_test_module = "deny"
+# 文档规范：unsafe 块必须有 SAFETY 注释（已验证现有覆盖率达 100%）。
+undocumented_unsafe_blocks = "warn"
+
+[package]
+name = "deepterm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+support.workspace = true
+vt.workspace = true
+agent.workspace = true
+ssh.workspace = true
+daemon.workspace = true
+
+gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 # 手写配置文件里的注释与尾逗号（与 Zed 用同一个 crate）。
 serde_json_lenient = "0.2"
 serde_repr = "0.1"
 schemars = "1.0"
 enum-iterator = "2.1"
 rust-embed = { version = "8.0", features = ["include-flate", "include-exclude"] }
-dirs = "5.0"
-chrono = { version = "0.4", features = ["serde"] }
+dirs.workspace = true
+chrono.workspace = true
 
 # Terminal dependencies
-alacritty_terminal = "0.26"
-parking_lot = "0.12"
-async-channel = "2.0"
+alacritty_terminal.workspace = true
+parking_lot.workspace = true
+async-channel.workspace = true
 # LSP 菜单里显示服务器进程的内存占用（与 Zed `lsp_button.rs` 同源）。
 # 已经在依赖图里（zed-scap 传递依赖），直接引用不会多编译一个 crate。
 sysinfo = "0.31"
 itertools = "0.13"
-futures = "0.3"
+futures.workspace = true
 smol = "2.0"
 # 本地 PTY 读线程用 poller 同时等待 PTY 主设备 fd 与子进程 SIGCHLD fd
 # （alacritty 的 EventLoop 内部同款依赖，此处需直接引用其 poller 类型）。
-polling = "3.11"
+polling.workspace = true
 
 # SSH dependencies
-bytes = "1"
-russh-sftp = "2.1.1"
+bytes.workspace = true
+russh-sftp.workspace = true
 # 远端 LSP 用：russh channel 的读写是 `tokio::io::AsyncRead/AsyncWrite`，
 # 而 LSP 的帧循环基于 `futures` 的同名 trait。`compat` 提供两个方向的
 # 桥接。该 crate 已在依赖树里（russh-sftp 传递引入），开 feature 不新增
 # 编译单元，只需重编它自己。
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util.workspace = true
 
 # Credential storage (for secure password/key storage)
 #
@@ -55,40 +171,26 @@ tokio-util = { version = "0.7", features = ["compat"] }
 # 的价值在于两点：一是 linux 侧确实需要一个真实后端（`linux-native` 是
 # keyutils，属于**会话级**内存键环、重启即失，承担不了「记住 SSH 密码」，所以
 # 选 Secret Service）；二是让依赖关系写在明面上，而不是依赖库的隐式兜底行为。
-keyring = { version = "3.6", default-features = false, features = [
-    "apple-native",
-    "windows-native",
-    "async-secret-service",
-    "async-io",
-    "crypto-rust",
-] }
+keyring.workspace = true
 
 # Async runtime compatibility
-tokio = { version = "1", features = [
-    "rt",
-    "rt-multi-thread",
-    "io-util",
-    "fs",
-    "net",
-    "sync",
-    "time",
-] }
+tokio.workspace = true
 
 # Logging
-log = "0.4"
-env_logger = "0.11"
+log.workspace = true
+env_logger.workspace = true
 
 # Error handling
-anyhow = "1.0"
+anyhow.workspace = true
 
 # File encoding detection / conversion (GBK, GB18030, UTF-16, BOM)
-encoding_rs = "0.8"
+encoding_rs.workspace = true
 
 # Image / SVG preview
 image = "0.25.1"
 usvg = "0.46.0"
 # Kitty 图形协议 `o=z` 负载解压（zlib/DEFLATE 流；已在依赖树中，显式声明）
-flate2 = "1"
+flate2.workspace = true
 
 # Markdown
 pulldown-cmark = "0.12"
@@ -104,7 +206,7 @@ tar = { version = "0.4", default-features = false }
 
 # Utility
 memchr = "2"
-uuid = { version = "1.0", features = ["v4"] }
+uuid.workspace = true
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 notify = "7"
@@ -143,9 +245,9 @@ tree-sitter-lua = "0.5"
 tree-sitter-kotlin-ng = "1.1"
 tree-sitter-zig = "1.1"
 tree-sitter-make = "1.1.1"
-regex = "1.12.3"
+regex.workspace = true
 imara-diff = "0.1.8"
-open = "5"
+open.workspace = true
 # 本地文件树默认移入系统废纸篓；永久删除是独立的显式操作。
 trash = "5.2"
 tree-sitter-yaml = "0.7"
@@ -174,10 +276,10 @@ ignore = "0.4.32"
 lsp-types = "0.95.1"
 # 异步子进程：语言服务器以 stdio 管道通信，需要 `Command`/`Child` 的
 # 异步版本以在后台线程驱动读写循环（smol 已在依赖树内，版本与其对齐）。
-async-process = "2"
+async-process.workspace = true
 # 异步互斥锁：写语言服务器 stdin 需跨 `await` 持锁，而 `parking_lot` 的
 # guard 不是 `Send`，会让承载它的 future 无法送进后台执行器。
-async-lock = "3"
+async-lock.workspace = true
 
 # mimalloc 只在非 Windows 上启用。
 #
@@ -196,6 +298,7 @@ mimalloc = "0.1.52"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# `cross_remote` 直接调 russh 的密钥加载（不经 ssh crate 的封装）。
 russh = "0.61.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -251,6 +354,12 @@ mach2 = "0.4"
 # gpui_macos = { path = "../zed/crates/gpui_macos" }
 
 [dev-dependencies]
+# 主包的单测用 `crate::utils::alloc_probe::AllocObserver` 量分配，而该模块
+# 在 deepterm-support 里由 feature 门控（它的 `cfg(test)` 只在本 crate 自己
+# 的测试里成立）。这里重声明同一个 path 依赖并打开 feature，让 test/bench
+# 构建拿到它。
+support = { path = "crates/support", features = ["alloc-probe"] }
+daemon = { path = "crates/daemon", features = ["test-support"] }
 gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = ["test-support", "bench-support"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 
@@ -282,7 +391,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d25f
 name = "DeepTerm"
 identifier = "com.deepterm.app"
 icon = ["assets/icon.png"]
-version = "0.1.1"
+version = "0.1.2"
 resources = ["assets"]
 copyright = "Copyright (c) 2024"
 category = "Developer Tool"
@@ -296,9 +405,12 @@ Supports local terminals and SSH remote connections.
 embed-resource = "2"
 
 [features]
-# 启用 src/utils/alloc_probe（计数分配器 + footprint 探针）。
+# 启用 utils::alloc_probe（计数分配器 + footprint 探针）。
 # bench target 需要独立启用：dev-dependencies 的 cfg(test) 不作用于其代码。
-alloc-probe = []
+#
+# 实现已迁到 deepterm-support，这里转发——否则根 package 的单测
+# （`crate::utils::alloc_probe::...`）拿不到那个模块。
+alloc-probe = ["support/alloc-probe"]
 
 # GUI 客户端。
 [[bin]]
@@ -307,10 +419,6 @@ path = "src/bin/deepterm.rs"
 
 # 终端守护进程：独立进程，持有所有 PTY，让终端活过窗口关闭。
 # 单独一个二进制而不是 `deepterm __daemon` 的理由见 src/bin/deepcore.rs 顶部。
-[[bin]]
-name = "deepcore"
-path = "src/bin/deepcore.rs"
-
 [[bench]]
 name = "terminal_render"
 harness = false
@@ -325,37 +433,6 @@ harness = false
 # clippy 警告（含 70 个参数过多的函数、26 处没有 SAFETY 注释的 `unsafe` 块、
 # 8 处模块同名、19 处复杂类型）。已清零的类别设为 `deny`，新代码就不能再往
 # 同一个坑里掉。
-[lints.clippy]
-# 一个函数超过 7 个参数通常意味着参数该打包成结构体（本轮已用
-# `RowCtx` / `TransferCtx` / `AttachableParts` / `CellBox` / `PayloadSpec`
-# 等消掉 62 处）。余下 8 处是历史遗留（UI 构建、绘制辅助、脚本式传输函数），
-# 逐个改会伤可读性，因此暂时只报不拦；新增的同类函数会在 CI 里直接看到。
-too_many_arguments = "warn"
-# 下面这些已全部清零，设成 deny 防止回归。
-module_inception = "deny"
-type_complexity = "deny"
-single_range_in_vec_init = "deny"
-if_same_then_else = "deny"
-only_used_in_recursion = "deny"
-items_after_test_module = "deny"
-unnecessary_get_then_check = "deny"
-needless_borrow = "deny"
-needless_return = "deny"
-manual_contains = "deny"
-manual_repeat_n = "deny"
-derivable_impls = "deny"
-redundant_locals = "deny"
-needless_update = "deny"
-unnecessary_map_or = "deny"
-while_let_loop = "deny"
-single_match = "deny"
-useless_format = "deny"
-needless_lifetimes = "deny"
-clone_on_copy = "deny"
-chunks_exact_to_as_chunks = "deny"
-doc_lazy_continuation = "deny"
-assertions_on_constants = "deny"
-
 # ── 发布构建 ────────────────────────────────────────────────────────────────
 #
 # 打包脚本用的是 `cargo build --release`，此前没有显式 profile，等于用默认

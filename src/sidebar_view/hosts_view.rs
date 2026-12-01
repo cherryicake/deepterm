@@ -27,6 +27,7 @@ use crate::assets::Icon;
 use crate::ssh::config::{AuthMethod, HostGroup, SortMode, SshConnectionConfig, SshGlobalConfig};
 use crate::ssh::keychain::{KeychainKeyFlavor, KeychainStore};
 use crate::ssh::platform::{RemoteOS, guess_os_from_text};
+use crate::ssh_view::os_icons::RemoteOsIcon;
 use crate::theme::ActiveTheme;
 
 /// Host connection type

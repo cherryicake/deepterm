@@ -106,7 +106,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release --bin deepterm
+          cargo build --release -p deepterm --bin deepterm
 
           $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*\ISCC.exe" |
             Select-Object -First 1
@@ -175,7 +175,7 @@ jobs:
           export "CC_${target_env}=musl-gcc"
           export PKG_CONFIG_ALLOW_CROSS=1
           export RUST_FONTCONFIG_DLOPEN=1
-          cargo build --release --locked --bin deepcore --target "${{ matrix.target }}"
+          cargo build --release --locked -p daemon --bin deepcore --target "${{ matrix.target }}"
 
           binary="target/${{ matrix.target }}/release/deepcore"
           strip --strip-all "$binary"

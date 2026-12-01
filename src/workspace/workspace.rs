@@ -28,6 +28,7 @@ use crate::components::modal::Modal;
 use crate::file_manager::{FileEndpoint, TransferStatusReporter, TransferTaskState};
 use crate::ssh::SshConnectionConfig;
 use crate::ssh::platform::{RemoteOS, guess_os_from_text};
+use crate::ssh_view::os_icons::RemoteOsIcon;
 use crate::ssh_view::picker::SshPicker;
 use crate::terminal_view::{BroadcastMsg, TerminalView};
 use crate::theme::ActiveTheme;

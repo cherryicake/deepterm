@@ -1,0 +1,28 @@
+[package]
+name = "vt"
+description = "VT 引擎：转义序列切分、Kitty 图形协议、屏幕状态、鼠标与终端环境编码。无 IO、无线程、无 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+support.workspace = true
+
+alacritty_terminal.workspace = true
+bytes.workspace = true
+async-channel.workspace = true
+futures.workspace = true
+memchr.workspace = true
+regex.workspace = true
+flate2.workspace = true
+log.workspace = true
+serde.workspace = true
+parking_lot.workspace = true
+image = "0.25.1"
+libc.workspace = true
+
+[dev-dependencies]
+support = { path = "../support", features = ["alloc-probe"] }
+
+[lints]
+workspace = true

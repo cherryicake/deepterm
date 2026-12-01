@@ -1,0 +1,58 @@
+[package]
+name = "daemon"
+description = "终端守护进程：持有 PTY、持久化会话、管理远端机器、在 SSH 上转发帧。附带 `deepcore` 二进制。无 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "deepcore"
+path = "src/main.rs"
+
+[dependencies]
+support.workspace = true
+vt.workspace = true
+ssh.workspace = true
+agent.workspace = true
+
+alacritty_terminal.workspace = true
+flate2.workspace = true
+polling.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+async-channel.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+keyring.workspace = true
+tokio.workspace = true
+russh-sftp.workspace = true
+dirs.workspace = true
+chrono.workspace = true
+libc.workspace = true
+tar = "0.4"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+
+[target.'cfg(unix)'.dependencies]
+russh = "0.61.1"
+
+[target.'cfg(windows)'.dependencies]
+russh = { version = "0.61.1", default-features = false, features = ["flate2", "ring", "rsa"] }
+windows.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+
+[features]
+# 把测试辅助（`IsolatedTestEnv` / `RuntimeDirGuard` / `env_lock`）暴露给
+# 消费方的单测。主包的测试要隔离运行时目录与守护进程二进制，否则会真的
+# 拉起一个生产 `deepcore`。
+test-support = []
+
+[lints]
+workspace = true

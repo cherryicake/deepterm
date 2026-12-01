@@ -2,6 +2,7 @@
 // 改名会波及全仓 `use crate::workspace::workspace::...` 路径，收益不足，因此显式允许该 lint。
 #![allow(clippy::module_inception)]
 
+pub mod app_window;
 pub mod client_decorations;
 pub mod panel;
 pub mod persistence;

@@ -1,0 +1,33 @@
+[package]
+name = "support"
+description = "各 crate 共用的基础工具：日志、原子写、路径、编码、WSL 路径翻译。无业务逻辑、无 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde.workspace = true
+dirs.workspace = true
+libc.workspace = true
+uuid.workspace = true
+open = "5"
+async-process = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+# alloc_probe 的 phys_footprint 探针（mach_task_info）只在 macOS 有，且只被
+# [`alloc_probe`] 使用。声明为 optional 并由 `alloc-probe` feature 拉起：
+# 否则普通 `cargo check`（未开 feature）会把它算作未使用依赖。
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = { version = "0.4", optional = true }
+
+[features]
+# 启用内存观测工具（计数分配器 + footprint 探针）。
+alloc-probe = ["mach2"]
+
+[lints]
+workspace = true

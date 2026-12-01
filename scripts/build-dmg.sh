@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 APP_NAME="DeepTerm"
 APP_BUNDLE="${APP_NAME}.app"
-DMG_NAME="${APP_NAME}-0.1.1-macOS"
+DMG_NAME="${APP_NAME}-0.1.2-macOS"
 BUILD_DIR="${PROJECT_DIR}/target/release"
 BUNDLE_DIR="${BUILD_DIR}/bundle/osx"
 
@@ -36,7 +36,7 @@ cd "$PROJECT_DIR"
 # `cargo bundle --bin deepterm` builds only the GUI. Build both release
 # binaries explicitly so the nested core can never be an older artifact left
 # over from a previous build.
-cargo build --release --bins
+cargo build --release -p deepterm -p daemon
 # **必须显式指定 --bin deepterm**：cargo-bundle 在有多个二进制时会自己
 # 挑一个（这里挑成了 deepcore），导致 bundle 的 CFBundleExecutable 指向
 # 守护进程、GUI 二进制根本没进包——应用在 Dock 里点不开。
@@ -60,7 +60,7 @@ cp -R "${BUNDLE_DIR}/${APP_BUNDLE}" "${PROJECT_DIR}/${APP_BUNDLE}"
 CORE_BIN="${PROJECT_DIR}/target/release/deepcore"
 if [ ! -f "${CORE_BIN}" ]; then
     echo -e "${RED}Error: deepcore not found at ${CORE_BIN}${NC}"
-    echo "Run: cargo build --release --bins"
+    echo "Run: cargo build --release -p deepterm -p daemon"
     exit 1
 fi
 CORE_APP="${PROJECT_DIR}/${APP_BUNDLE}/Contents/Resources/DeepTerm Core.app"

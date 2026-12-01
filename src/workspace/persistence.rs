@@ -39,21 +39,11 @@ impl PersistenceManager {
     }
 
     /// 获取配置目录路径：优先使用系统标准 config_dir，失败回退到 home/.config
+    ///
+    /// 实现已下移到 [`support::path::deepterm_config_dir`]：守护进程也要用它
+    /// 定位 `machines.json`，而 `workspace` 是 GUI 模块。
     pub fn get_config_dir() -> PathBuf {
-        if let Some(dir) = dirs::config_dir() {
-            return dir.join("deepterm");
-        }
-        if let Some(home) = dirs::home_dir() {
-            log::warn!("dirs::config_dir() unavailable, falling back to ~/.config/deepterm");
-            return home.join(".config").join("deepterm");
-        }
-        // 极端情况：无 home，退化到临时目录，避免 panic
-        let fallback = std::env::temp_dir().join("deepterm");
-        log::error!(
-            "No config/home directory found, using temp fallback: {}",
-            fallback.display()
-        );
-        fallback
+        support::path::deepterm_config_dir()
     }
 
     /// 迁移旧配置目录（仅当新旧不同且旧存在、新不存在时）。

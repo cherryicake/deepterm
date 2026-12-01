@@ -16,6 +16,7 @@
 use crate::assets::Icon;
 use crate::ssh::SshConnectionConfig;
 use crate::ssh::platform::{RemoteOS, detect_local_os};
+use crate::ssh_view::os_icons::RemoteOsIcon;
 
 /// 一次 shell 风格 token 的解析结果。
 #[derive(Clone, Debug, PartialEq, Eq)]

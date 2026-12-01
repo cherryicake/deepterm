@@ -10,6 +10,7 @@ use crate::assets::Icon;
 use crate::components::menu::{ContextMenuExt, PopupMenu};
 use crate::file_manager::TransferRequest;
 use crate::ssh::platform::RemoteOS;
+use crate::ssh_view::os_icons::RemoteOsIcon;
 use crate::terminal_view::terminal_view::{Event as TerminalViewEvent, TerminalView};
 use crate::theme::ActiveTheme;
 use crate::workspace::session_state::{

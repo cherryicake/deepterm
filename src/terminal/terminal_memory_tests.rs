@@ -855,3 +855,35 @@ fn partial_frame_hashes_only_dirty_rows(cx: &mut TestAppContext) {
     let hashed = after - before;
     assert!(hashed <= 2, "单行写入应只重算 1~2 行指纹，实际 {hashed} 行");
 }
+
+/// **panic 时必须恢复 TLS 观察者**，否则下一段作用域会解引用已销毁栈帧的统计指针。
+///
+/// 放在这里（而不是 `support`）是因为断言依赖 `CountingAllocator` 真的作为
+/// `#[global_allocator]` 生效——那个装配只在主 crate 的 `lib.rs` 里（见
+/// `TEST_ALLOCATOR`）。在 `support` crate 自己的测试里 `stats.bytes` 恒为 0。
+#[test]
+fn panicking_scope_restores_the_tls_observer() {
+    let panicked = std::panic::catch_unwind(|| {
+        let _ = AllocObserver::scope(|| -> () { panic!("observer regression") });
+    });
+    assert!(panicked.is_err());
+
+    // 旧实现会在这里解引用上一段已销毁栈帧里的 stats 指针。
+    let (bytes, stats) = AllocObserver::scope(|| vec![1u8; 256]);
+    assert_eq!(bytes.len(), 256);
+    assert!(stats.bytes >= 256, "嵌套作用域应重新开始计数");
+}
+
+/// 嵌套的 `AllocObserver::scope` 在退出内层后要恢复外层的统计。
+#[test]
+fn nested_observers_restore_the_outer_scope() {
+    let ((), outer) = AllocObserver::scope(|| {
+        let (inner_bytes, inner) = AllocObserver::scope(|| vec![1u8; 128]);
+        assert_eq!(inner_bytes.len(), 128);
+        assert!(inner.bytes >= 128);
+
+        let outer_bytes = vec![2u8; 256];
+        assert_eq!(outer_bytes.len(), 256);
+    });
+    assert!(outer.bytes >= 256, "内层退出后外层应继续累计");
+}

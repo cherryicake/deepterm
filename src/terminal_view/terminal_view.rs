@@ -1688,7 +1688,7 @@ impl TerminalView {
             this.attached_session = Some(handle.clone());
         });
 
-        crate::daemon::session::pump_into(session, terminal, handle, cx);
+        crate::daemon_gui::pump_into(session, terminal, handle, cx);
         view
     }
 
@@ -2182,7 +2182,7 @@ impl TerminalView {
                                     cx.notify();
                                 }
                                 handle.bind(session.clone());
-                                crate::daemon::session::pump_into(
+                                crate::daemon_gui::pump_into(
                                     session,
                                     terminal.clone(),
                                     handle.clone(),

@@ -2,15 +2,23 @@
 // 改名会波及全仓 `use crate::terminal::terminal::...` 路径，收益不足，因此显式允许该 lint。
 #![allow(clippy::module_inception)]
 
-pub mod escape_scan;
-pub mod file_link_detector;
-pub mod foreground_argv;
 pub mod kitty;
-pub mod link_detector;
 pub mod local_pty;
 pub mod mappings;
-pub mod row_text;
 pub mod terminal;
+
+/// 以下六项的实现都在 `vt` crate 里，这里只把模块名挂到本命名空间，
+/// 让全仓既有的 `crate::terminal::escape_scan::xxx` 这类路径继续成立。
+///
+/// 写法是 `pub use <crate>::<mod> as <name>;` 而不是各自占一个 `src/terminal/<name>.rs`
+/// 再写 `pub use vt::<name>::*;`：后者一个文件只有一行，却是**真正被编译的模块**，
+/// 增删都要过一遍格式化与评审。
+///
+/// `row_text` / `vt_shared` 目前没有调用方，但它们是 `vt` 的公开 API 面的一部分，
+/// 且历史上从这里被引用过——保留名字比将来再补更安全（补的时候路径已经变了）。
+pub use vt::{
+    escape_scan, file_link_detector, foreground_argv, link_detector, row_text, vt_shared,
+};
 
 /// 内存占用测量测试（footprint / 分配抖动证据链，见 docs/PERF_*.md）。
 #[cfg(test)]

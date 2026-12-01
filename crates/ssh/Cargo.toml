@@ -1,0 +1,43 @@
+[package]
+name = "ssh"
+description = "SSH 传输：russh 连接与认证、SFTP、端口转发、远端部署、系统代理。无 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+support.workspace = true
+vt.workspace = true
+
+anyhow.workspace = true
+chrono.workspace = true
+futures.workspace = true
+keyring.workspace = true
+parking_lot.workspace = true
+russh-sftp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+zeroize = "1"
+dirs.workspace = true
+log.workspace = true
+alacritty_terminal.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+russh = "0.61.1"
+
+[target.'cfg(windows)'.dependencies]
+russh = { version = "0.61.1", default-features = false, features = [
+    "flate2",
+    "ring",
+    "rsa",
+] }
+
+# 本 crate 实测零 unsafe：锁死，避免以后有人为图方便引入裸指针。
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+module_inception = { level = "allow", priority = 0 }

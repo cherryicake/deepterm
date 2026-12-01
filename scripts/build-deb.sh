@@ -27,7 +27,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 APP_NAME="DeepTerm"
 PKG_NAME="deepterm"
-VERSION="0.1.1"
+VERSION="0.1.2"
 ARCH="$(dpkg --print-architecture)"
 SECTION="utils"
 PRIORITY="optional"
@@ -65,7 +65,7 @@ if [ "$DO_BUILD" = "1" ]; then
     cd "$PROJECT_DIR"
     # 两个二进制都要：`deepcore` 是终端守护进程，缺了它装出来的包
     # 虽然能开窗，但"关掉窗口终端继续跑"会静默失效。
-    cargo build --release --bins
+    cargo build --release -p deepterm -p daemon
 fi
 
 [ -f "$BIN_SRC" ] || {
@@ -78,7 +78,7 @@ fi
 # 会静默失效，用户只会觉得功能没做。宁可构建失败。
 [ -f "$CORE_SRC" ] || {
     echo -e "${RED}找不到守护进程: ${CORE_SRC}${NC}" >&2
-    echo "用 cargo build --release --bins 同时构建两个二进制" >&2
+    echo "用 cargo build --release -p deepterm -p daemon 同时构建两个二进制" >&2
     exit 1
 }
 

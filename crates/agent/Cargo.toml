@@ -1,0 +1,19 @@
+[package]
+name = "agent"
+description = "CLI agent 的识别与状态机：前台进程判定、回合状态、事件协议、hook 计划。无 IO、无线程、无 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+support.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+toml_edit = "0.22"
+
+# 本 crate 实测零 unsafe：锁死，避免以后有人为图方便引入裸指针。
+# 注意不能同时写 `[lints] workspace = true`——Cargo 不允许「继承 + 覆盖」。
+[lints.rust]
+unsafe_code = "deny"

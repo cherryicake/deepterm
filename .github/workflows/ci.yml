@@ -27,10 +27,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: cargo check
-        run: cargo check --all-targets
+        run: cargo check --workspace --all-targets
 
       - name: cargo test
-        run: cargo test
+        run: cargo test --workspace
 
   clippy:
     name: Clippy (blocking)
@@ -50,7 +50,7 @@ jobs:
       - name: cargo clippy (errors block, warnings tracked)
         # 严格质量：clippy 错误必须阻塞合并；警告暂不 `-D warnings`
         #（历史警告逐步收敛中），但新增 `empty_range` 类错误会直接失败。
-        run: cargo clippy --all-targets --message-format short
+        run: cargo clippy --workspace --all-targets --message-format short
 
   fmt:
     name: Format check
@@ -63,4 +63,4 @@ jobs:
         with:
           components: rustfmt
       - name: cargo fmt check
-        run: cargo fmt --check
+        run: cargo fmt --all --check
