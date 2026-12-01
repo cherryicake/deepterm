@@ -83,7 +83,13 @@ jobs:
 
       - name: Prepare Windows packaging tools
         if: runner.os == 'Windows'
-        run: choco install innosetup --no-progress -y
+        run: |
+          # choco 在 GitHub runner 上以管理员权限运行。若 runner 镜像已预装
+          # Inno Setup，这一步会返回「already installed」而不是失败。
+          choco install innosetup --no-progress -y
+          # 打印实际安装位置，方便下一条 step 的路径匹配失配时排查。
+          Get-ChildItem "C:\Program Files*\Inno Setup*" -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "Inno Setup: $($_.FullName)" }
 
       - name: Build macOS DMG
         if: runner.os == 'macOS'
@@ -106,18 +112,52 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
           # 必须同时构建 deepterm.exe 与 deepcore.exe：`windows/deepterm.iss`
           # 把两者都装进 {app}，且客户端按「与自身同目录」找 deepcore。
           # 只构建 deepterm 时 ISCC 会因缺文件而失败（v0.1.0/v0.1.1 均如此）。
           cargo build --release -p deepterm -p daemon
+          if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
 
-          $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*\ISCC.exe" |
-            Select-Object -First 1
-          if (-not $iscc) { throw "找不到 Inno Setup 的 ISCC.exe" }
+          # 产物必须在，否则 ISCC 报的是「找不到源文件」，看不出根因。
+          foreach ($f in @("target\release\deepterm.exe", "target\release\deepcore.exe")) {
+            if (-not (Test-Path $f)) { throw "缺少构建产物: $f" }
+            Write-Host "产物 $f = $((Get-Item $f).Length) 字节"
+          }
+
+          # 路径要覆盖多个安装位置：choco 装的是 `Inno Setup 6`，
+          # runner 预装的可能是 `Inno Setup 7`，也有的直接落在无版本号的
+          # 目录里。逐个 glob 再兜底到 PATH。
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup*\ISCC.exe",
+            "C:\Program Files\Inno Setup*\ISCC.exe"
+          )
+          $iscc = $null
+          foreach ($pattern in $candidates) {
+            $found = Get-ChildItem $pattern -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($found) { $iscc = $found; break }
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd }
+          }
+          if (-not $iscc) {
+            Write-Host "已安装程序列表（排查路径）："
+            Get-ChildItem "C:\Program Files*\Inno Setup*" -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "  $($_.FullName)" }
+            throw "找不到 Inno Setup 的 ISCC.exe"
+          }
+          Write-Host "使用 ISCC: $($iscc.FullName)"
+
           & $iscc.FullName windows\deepterm.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 编译安装包失败 (exit $LASTEXITCODE)" }
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\bundle\DeepTerm-*-setup.exe dist\
+          $setup = Get-ChildItem "target\release\bundle\DeepTerm-*-setup.exe" -ErrorAction SilentlyContinue
+          if (-not $setup) { throw "ISCC 未产出 setup.exe" }
+          Copy-Item $setup.FullName dist\
+          Write-Host "安装包: $($setup.Name) = $($setup.Length) 字节"
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
@@ -206,7 +246,16 @@ jobs:
 
   release:
     name: Publish Release
-    needs: [build, core]
+    # 只依赖 `core`，不依赖 `build`。
+    #
+    # `needs: [build, core]` 时，任一安装包平台失败（Windows 上的 Inno Setup
+    # 是最常见的）就会把整个发布跳过——**即使 macOS/Linux 的产物已经构建
+    # 成功**。而 core 才能让远端终端活过窗口关闭、并自动更新；它比安装包
+    # 的优先级高得多。安装包缺一个平台不该阻塞 core 的发布。
+    #
+    # 代价是 `files: dist/*` 只发布实际存在的产物（`fail_on_unmatched_files`
+    # 已关闭），用户看到的就是当前能构建出来的那些。
+    needs: [core]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -217,6 +266,20 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: List downloaded artifacts
+        shell: bash
+        run: |
+          echo "实际拿到的产物："
+          ls -lh dist/ || true
+          # core 的两个归档是 manifest 的输入，缺任何一个都无法发布——
+          # 在这里点名报错，好过让 sha256sum 抛一个看不懂的 "No such file"。
+          for a in deepcore-linux-x86_64.tar.gz deepcore-linux-aarch64.tar.gz; do
+            if [ ! -f "dist/$a" ]; then
+              echo "::error::缺少 core 归档 $a，无法生成 manifest"
+              exit 1
+            fi
+          done
 
       - name: Generate core manifest
         shell: bash
@@ -272,6 +335,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          # `dist/*` 是 glob：只要 `dist/` 非空（core 的两个归档一定在）
+          # 就不会触发 unmatched。某个安装包平台构建失败时，这里发布的就是
+          # 实际产出的那些文件，不再整批失败。
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
