@@ -106,7 +106,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release -p deepterm --bin deepterm
+          # 必须同时构建 deepterm.exe 与 deepcore.exe：`windows/deepterm.iss`
+          # 把两者都装进 {app}，且客户端按「与自身同目录」找 deepcore。
+          # 只构建 deepterm 时 ISCC 会因缺文件而失败（v0.1.0/v0.1.1 均如此）。
+          cargo build --release -p deepterm -p daemon
 
           $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*\ISCC.exe" |
             Select-Object -First 1
