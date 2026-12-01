@@ -218,16 +218,35 @@ jobs:
           export "CC_${target_env}=musl-gcc"
           export PKG_CONFIG_ALLOW_CROSS=1
           export RUST_FONTCONFIG_DLOPEN=1
+
+          # `+crt-static` 必须显式开：rustc 对 `x86_64-unknown-linux-musl`
+          # 默认产出 **static-pie**，它带 INTERP 段、要在运行时找
+          # /lib/ld-musl-*.so.1。目标机器是「干净」的远端服务器时那个
+          # loader 不存在或版本不符，进程直接 SIGSEGV（exit 139）——
+          # 而 `grep NEEDED` 检查**看不到 INTERP**，所以此前一路绿灯。
+          export RUSTFLAGS="-C target-feature=+crt-static"
+
           cargo build --release --locked -p daemon --bin deepcore --target "${{ matrix.target }}"
 
           binary="target/${{ matrix.target }}/release/deepcore"
           strip --strip-all "$binary"
           file "$binary"
+
+          # 两条都要查：NEEDED 查动态库依赖，INTERP 查解释器/loader。
+          # 只查前者会放过 static-pie——它没有 NEEDED，却在运行时要 loader。
+          fail=0
           if readelf -d "$binary" 2>&1 | grep -q 'NEEDED'; then
-            echo "::error::${{ matrix.target }} 的 deepcore 仍是动态链接，不能作为远端发布包"
+            echo "::error::${{ matrix.target }} 的 deepcore 仍有动态库依赖"
             readelf -d "$binary" | grep NEEDED
-            exit 1
+            fail=1
           fi
+          if readelf -l "$binary" 2>&1 | grep -q 'INTERP'; then
+            echo "::error::${{ matrix.target }} 的 deepcore 仍有 INTERP 段（需要一个 loader），不是纯静态"
+            readelf -l "$binary" | grep -A1 INTERP
+            fail=1
+          fi
+          [ "$fail" = "0" ] || exit 1
+
           size=$(stat -c%s "$binary")
           if [ "$size" -gt $((128 * 1024 * 1024)) ]; then
             echo "::error::${{ matrix.target }} 的 deepcore 为 $size 字节，超过 128 MiB 安装上限"
