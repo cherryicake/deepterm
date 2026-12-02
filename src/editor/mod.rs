@@ -31,4 +31,6 @@ pub use editor::*;
 #[cfg(test)]
 mod hover_sticky_tests;
 #[cfg(test)]
+mod hover_tests;
+#[cfg(test)]
 mod lsp_jump_tests;

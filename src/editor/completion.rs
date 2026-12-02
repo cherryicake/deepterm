@@ -41,7 +41,12 @@ use crate::lsp::features;
 use crate::theme::ActiveTheme as _;
 
 /// 自动触发的防抖窗口。
-const AUTO_DELAY: Duration = Duration::from_millis(120);
+///
+/// 对照 VSCode 的 `editor.quickSuggestionsDelay`（默认 10ms）与 Zed 的
+/// 「输入即请求」：这里只做很短的合并，避免快速输入时每键一个请求。
+/// **触发字符（`.` / `:` / `@` …）不防抖**，按下即请求——用户对成员补全的
+/// 期望是「点完立刻出现」，120ms 的旧值正是「弹窗慢半拍」的来源。
+const AUTO_DELAY: Duration = Duration::from_millis(30);
 
 /// 菜单最大可见条目数，超出滚动。
 const MAX_VISIBLE: usize = 12;
@@ -150,7 +155,7 @@ impl Candidate {
 
         if cursor > old_cursor {
             let delta = cursor - old_cursor;
-            if end == old_cursor {
+            if end >= old_cursor {
                 end += delta;
             }
             // 响应给的是空区间（插入点）：新输入的字符必须一起被替换。
@@ -159,19 +164,20 @@ impl Candidate {
             }
         } else {
             let delta = old_cursor - cursor;
-            if end >= old_cursor {
-                end = cursor;
-            } else {
+            // 删除发生在光标处：
+            // - 区间终点正好在光标上（常见：替换用户已输入的前缀）→ 收到新光标；
+            // - 区间终点在光标之后（服务器要求替换到光标后）→ 整体左移；
+            // - 区间终点在光标之前 → 不受本次删除影响。
+            if end > old_cursor {
                 end = end.saturating_sub(delta);
+            } else if end == old_cursor {
+                end = cursor;
             }
-            if start <= old_cursor {
-                start = start.saturating_sub(delta);
-            }
-            // 连续退格可能把区间起点推到当前词首之前（例如
-            // `foo.bar|` 退到 `foo.|`：旧区间 4..7、delta=3，左移后
-            // 变成 1..4，会误删 `oo.`）。服务器原本就从词首开始替换时，
-            // 起点不能越过现在的词首。
-            if start < word.start && old.start >= word.start {
+            // 只有删除**覆盖到区间起点**时才需要重算。普通退格发生在区间
+            // 末尾，起点必须保持不动；此前 `start <= old_cursor` 一律左移，
+            // 会把 `foo.bar` 里只替换 `bar` 的区间推成 `oo.ba`，确认时误删
+            // 前面的字符。
+            if start > cursor {
                 start = word.start;
             }
         }
@@ -226,6 +232,18 @@ pub struct CompletionState {
     text_version: u64,
     /// 当前查询（光标前的标识符前缀），仅用于日志/诊断。
     query: String,
+    /// 候选所属上下文的词起点（见 [`Self::install`]）。
+    ///
+    /// 用户敲下 `.` 后，光标前的词起点会跳到点之后；与这个值不同就说明
+    /// 当前列表属于上一个上下文（例如 `foo` 的全局候选），不能再拿它
+    /// 按新前缀过滤，也不能确认插入。
+    context_word_start: usize,
+    /// 当前列表是否属于上一个上下文（`context_word_start` 对不上）。
+    stale: bool,
+    /// 服务器是否声明 `isIncomplete`（结果不完整，继续输入必须重新请求）。
+    incomplete: bool,
+    /// 最近一次安装的请求代号；防止乱序到达的旧响应覆盖新结果。
+    installed_generation: u64,
     /// 是否可见。
     visible: bool,
     /// 防抖/请求任务。
@@ -258,6 +276,10 @@ impl CompletionState {
             anchor: 0,
             text_version: 0,
             query: String::new(),
+            context_word_start: 0,
+            stale: false,
+            incomplete: false,
+            installed_generation: 0,
             visible: false,
             task: None,
             request_generation: 0,
@@ -280,6 +302,16 @@ impl CompletionState {
         self.text_version
     }
 
+    /// 服务器是否声明结果不完整（继续输入需要重新请求）。
+    pub fn incomplete(&self) -> bool {
+        self.incomplete
+    }
+
+    /// 当前列表是否属于上一个补全上下文（例如刚敲了 `.`）。
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
     /// 选中项。
     pub fn selected(&self) -> Option<&Candidate> {
         self.candidates.get(self.selected)
@@ -299,15 +331,28 @@ impl CompletionState {
     /// 同时抬升请求代号：GPUI 的 `Task` drop 只是 detach，不抬代号的话
     /// 在飞响应回来还会把菜单重新弹出来（按 Esc / 确认后「弹窗又出现」）。
     pub fn hide(&mut self) {
-        self.visible = false;
+        self.hide_visual();
         self.all.clear();
-        self.candidates.clear();
-        self.selected = 0;
-        self.query.clear();
+        self.context_word_start = 0;
+        self.stale = false;
+        self.incomplete = false;
+        self.installed_generation = 0;
         self.task.take();
         self.owner = None;
         self.uri = None;
         self.request_generation = self.request_generation.wrapping_add(1);
+    }
+
+    /// 只收起可见列表，不结束会话。
+    ///
+    /// 用于「本地过滤后没有候选」：这是一次正常的上下文变化（用户多打了
+    /// 一个字符），不应该把仍在飞的请求一起作废——那个响应可能带着匹配
+    /// 新前缀的候选。显式收起（Esc/确认/离开词）才走 [`Self::hide_in`]。
+    fn hide_visual(&mut self) {
+        self.visible = false;
+        self.candidates.clear();
+        self.selected = 0;
+        self.query.clear();
     }
 
     /// 隐藏并清掉 `InputState` 上的快照（绘制读的是那边）。
@@ -318,6 +363,9 @@ impl CompletionState {
         self.hide();
         let generation = self.request_generation;
         editor.update(cx, |state, _cx| {
+            // 会话代号是响应侧的唯一闸门：Esc/确认/切 tab 之后，在飞任务
+            // 即使已经发出也必须被丢弃，不能把菜单重新弹出来。
+            state.bump_completion_session();
             state.set_completion_request_generation(generation);
             state.clear_completion_menu();
             state.clear_pending_completions();
@@ -360,7 +408,11 @@ impl CompletionState {
         self.fetch(editor, client, uri, None, None, cx);
     }
 
-    /// 输入后触发（带防抖）。
+    /// 输入后触发。
+    ///
+    /// 普通词字符做一次很短的去抖（合并快速输入）；服务器声明的触发字符
+    /// （`.` / `:` / `@` …）**不防抖**——成员补全必须「点完立刻出现」，
+    /// 这正是旧实现 120ms 延迟最明显的体感问题。
     pub fn trigger_auto(
         &mut self,
         editor: &Entity<InputState>,
@@ -369,12 +421,17 @@ impl CompletionState {
         trigger_character: Option<String>,
         cx: &mut App,
     ) {
+        let delay = if trigger_character.is_some() {
+            None
+        } else {
+            Some(AUTO_DELAY)
+        };
         log::info!(
             "lsp: completion 自动触发 trigger={:?} delay={:?}",
             trigger_character,
-            AUTO_DELAY
+            delay
         );
-        self.fetch(editor, client, uri, trigger_character, Some(AUTO_DELAY), cx);
+        self.fetch(editor, client, uri, trigger_character, delay, cx);
     }
 
     fn fetch(
@@ -413,11 +470,13 @@ impl CompletionState {
         // 再写。写在任务里会留下一个真空期：防抖期间 `InputState` 上仍是**上一
         // 次**的代号，此时若有更早的任务醒来，它会拿旧代号通过校验并把过期
         // 候选写进 pending 槽 —— 用户看到的就是「候选内容和光标处不匹配」。
-        editor.update(cx, |state, _| {
+        //
+        // 注意这里**不清 pending**：上一轮响应可能已经落地、只是还没被
+        // `drain_lsp_results` 取走；它属于同一个会话/同一个词，仍可使用。
+        // 真正需要丢弃由 `take_pending_completions` 的词起点判定负责。
+        let session = editor.update(cx, |state, _| {
             state.set_completion_request_generation(generation);
-            // 上一轮请求可能已经落地但还没被 `drain_lsp_results` 取走；
-            // 新一轮请求开始后它就是过期的，不能抢在新结果前面显示。
-            state.clear_pending_completions();
+            state.completion_session()
         });
 
         let editor = editor.downgrade();
@@ -437,12 +496,13 @@ impl CompletionState {
                 return;
             }
             // 防抖后重读光标/版本：期间用户可能继续打字或移开了光标。
-            let Some((position, cursor_at_request, version_at_request)) = editor
+            let Some((position, cursor_at_request, version_at_request, word_start)) = editor
                 .update(cx, |state, _| {
                     (
                         features::offset_to_position(state.text(), state.cursor()),
                         state.cursor(),
                         state.text_version(),
+                        state.completion_word_start(),
                     )
                 })
                 .ok()
@@ -462,12 +522,15 @@ impl CompletionState {
             );
             match client.completion(&uri, position, trigger_character).await {
                 Ok((items, incomplete)) => {
-                    // **await 之后必须再验代号**：等待期间用户可能又敲了几个
-                    // 字符，那几轮的任务也会发请求。旧响应回来就写 pending 槽，
-                    // 会把新位置的结果覆盖掉（或反过来让菜单迟迟不出现）。
+                    // **await 之后必须再验上下文**：等待期间用户可能又敲了
+                    // 几个字符。只要还在同一个词里（词起点没变）且这次补全
+                    // 没有被 Esc/确认/切 tab 结束，响应就仍然有效——区间由
+                    // `install` 平移到当前光标即可。用请求代号会把「打字途中
+                    // 到达的响应」全部作废，那正是弹窗迟迟不出现的根因。
                     let still_current = editor
                         .update(cx, |state, _| {
-                            state.completion_request_generation() == generation
+                            state.completion_session() == session
+                                && state.completion_word_start() == word_start
                         })
                         .unwrap_or(false);
                     if !still_current {
@@ -486,6 +549,9 @@ impl CompletionState {
                                 position,
                                 cursor_at_request,
                                 version_at_request,
+                                word_start,
+                                session,
+                                generation,
                                 uri.clone(),
                                 incomplete,
                             );
@@ -509,20 +575,28 @@ impl CompletionState {
 
     /// 用服务器最新结果替换候选。
     ///
+    /// `request_cursor` / `request_version` 是发请求时的值，`current_cursor` /
+    /// `current_version` 是安装时的值。两者不同时（响应在用户继续输入后
+    /// 才到），候选的替换区间要跟着光标平移，过滤也按**当前**前缀做。
+    ///
     /// 返回 `true` 表示菜单可见；`false` 表示没有可用候选（已收起）。
+    #[allow(clippy::too_many_arguments)]
     fn install(
         &mut self,
         state: &mut InputState,
         items: Vec<CompletionItem>,
-        cursor: usize,
-        version: u64,
+        request_cursor: usize,
+        request_version: u64,
         incomplete: bool,
+        generation: u64,
+        current_cursor: usize,
+        current_version: u64,
     ) -> bool {
         // 刷新候选时保留用户已经移动到的那一项（Zed 同语义）；只有首次
         // 打开或该项被过滤掉时才退回 `preselect` / 第一项。
         let previous = self.selected().map(Candidate::identity);
 
-        // 1) 协议项 → 可视化候选（替换区间按**响应时**的文本算）。
+        // 1) 协议项 → 可视化候选（替换区间按**请求时**的文本算）。
         //
         // 不做按 label/detail 的去重：同一类型可能从多个 trait/impl 返回同名
         // 但语义不同的方法，去重会让其中一部分「凭空消失」。Zed 的 LSP
@@ -531,31 +605,43 @@ impl CompletionState {
             let text = state.text();
             items
                 .into_iter()
-                .filter_map(|item| Candidate::from_item(text, cursor, item))
+                .filter_map(|item| Candidate::from_item(text, request_cursor, item))
+                .map(|mut candidate| {
+                    // 响应在用户多敲了几个字符后才到：服务器给的区间以
+                    // 请求时光标结尾，必须把新输入的字符一起纳入替换。
+                    if current_cursor != request_cursor {
+                        candidate.adjust_range_for_edit(text, request_cursor, current_cursor);
+                    }
+                    candidate
+                })
                 .take(MAX_CANDIDATES)
                 .collect()
         };
 
         self.all = all;
-        self.text_version = version;
-        self.anchor = cursor;
+        self.text_version = current_version;
+        self.anchor = current_cursor;
+        self.context_word_start = features::word_range_before(state.text(), current_cursor).start;
+        self.stale = false;
+        self.incomplete = incomplete;
+        self.installed_generation = generation;
 
-        // 2) 过滤 + 排序。
+        // 2) 过滤 + 排序（按当前光标处的前缀，而不是请求时的前缀）。
         let visible = {
             let text = state.text();
-            let query = query_before(text, cursor);
+            let query = query_before(text, current_cursor);
             self.query = query.clone();
             filter_candidates(&self.all, &query)
         };
         if visible.is_empty() {
             log::info!(
-                "lsp: completion 无可显示候选（收到 {} 条，query={:?}）",
+                "lsp: completion 无可显示候选（收到 {} 条，query={:?}，request={request_cursor}/v{request_version} current={current_cursor}/v{current_version}）",
                 self.all.len(),
                 self.query
             );
-            self.visible = false;
-            self.candidates.clear();
-            self.selected = 0;
+            // 只收起列表，不结束会话：若还有更新一轮请求在飞，它的响应
+            // 仍应能把菜单重新打开。
+            self.hide_visual();
             state.clear_completion_menu();
             return false;
         }
@@ -578,13 +664,13 @@ impl CompletionState {
         self.visible = true;
 
         log::info!(
-            "lsp: completion 菜单已显示，{} 条可见 / {} 条返回，query={:?} anchor={cursor} incomplete={incomplete}",
+            "lsp: completion 菜单已显示，{} 条可见 / {} 条返回，query={:?} anchor={current_cursor} request={request_cursor}/v{request_version} incomplete={incomplete}",
             self.candidates.len(),
             self.all.len(),
             self.query
         );
 
-        state.set_completion_anchor(cursor);
+        state.set_completion_anchor(current_cursor);
         state.set_completion_menu(self.candidates.clone(), self.selected);
         true
     }
@@ -602,17 +688,40 @@ impl CompletionState {
             log::info!("lsp: completion 结果来自已切走的会话，丢弃");
             return;
         }
-        let cursor = pending.cursor_offset;
-        let version = pending.text_version;
-        let incomplete = pending.incomplete;
-        let items = pending.items;
-
-        let installed = editor.update(cx, |state, _cx| {
-            self.install(state, items, cursor, version, incomplete)
-        });
-        if !installed {
-            self.hide_in(editor, cx);
+        // 响应可能乱序到达：较新的结果已经装进菜单时，旧响应不能把它
+        // 覆盖回较短的候选集。
+        if pending.generation < self.installed_generation {
+            log::info!(
+                "lsp: completion 乱序旧响应 generation={} < installed={}，丢弃 {} 个候选",
+                pending.generation,
+                self.installed_generation,
+                pending.items.len()
+            );
+            return;
         }
+        let items = pending.items;
+        let request_cursor = pending.cursor_offset;
+        let request_version = pending.text_version;
+        let incomplete = pending.incomplete;
+        let generation = pending.generation;
+
+        // 当前光标/版本在同一个 update 里读，避免两次读取之间又发生编辑。
+        let _installed = editor.update(cx, |state, _cx| {
+            let current_cursor = state.cursor();
+            let current_version = state.text_version();
+            self.install(
+                state,
+                items,
+                request_cursor,
+                request_version,
+                incomplete,
+                generation,
+                current_cursor,
+                current_version,
+            )
+        });
+        // `install` 返回 false 时已经只收起了列表（`hide_visual`），不抬
+        // 会话代号：同一轮里更晚的响应仍应能重新打开菜单。
     }
 
     /// 每次文本变化时先按当前前缀过滤已有候选。
@@ -639,30 +748,34 @@ impl CompletionState {
             }
             self.anchor = cursor;
 
+            // 候选属于哪个上下文？用户敲下 `.` 后词起点会跳到点之后，
+            // 此时旧列表（例如 `foo` 的全局候选）与新上下文无关：
+            // - 不能按新前缀过滤，否则会把旧候选筛成看似匹配成员名的
+            //   错误项；
+            // - 也不能确认插入（`confirm` 会检查 `stale`）。
+            // 保持列表原样直到触发字符的响应到达，菜单就不会闪一下再出现。
+            let word_start = features::word_range_before(state.text(), cursor).start;
+            self.stale = word_start != self.context_word_start;
+            if self.stale {
+                self.query = query_before(state.text(), cursor);
+                state.set_completion_anchor(cursor);
+                cx.notify();
+                return;
+            }
+
             let previous = self.selected().map(Candidate::identity);
             let visible = {
                 let text = state.text();
                 let query = query_before(text, cursor);
                 self.query = query.clone();
-                // 查询为空（刚敲了触发字符 `.` / `:` / 空格）时，旧候选
-                // 与新上下文无关。Zed 在 `query.is_none()` 时同样直接收起
-                // 菜单，等服务器针对触发字符返回新结果；继续展示旧列表正是
-                // 「候选内容错误」的另一个来源。
-                if query.is_empty() {
-                    Vec::new()
-                } else {
-                    filter_candidates(&self.all, &query)
-                }
+                filter_candidates(&self.all, &query)
             };
             if visible.is_empty() {
                 log::info!("lsp: 本地过滤后无候选，收起菜单（query={:?}）", self.query);
-                self.visible = false;
-                self.candidates.clear();
-                self.selected = 0;
+                // 只收起列表，不结束会话、不作废在飞请求：那个响应可能
+                // 带着匹配新前缀的候选。
+                self.hide_visual();
                 state.clear_completion_menu();
-                state.clear_pending_completions();
-                self.request_generation = self.request_generation.wrapping_add(1);
-                state.set_completion_request_generation(self.request_generation);
                 cx.notify();
                 return;
             }
@@ -744,6 +857,18 @@ impl CompletionState {
             self.hide_in(editor, cx);
             return None;
         };
+
+        // 列表还属于上一个上下文（例如刚敲了 `.`、触发字符的响应未到）：
+        // 候选的区间是按旧词算的，确认会插入错误内容。收起并等新响应。
+        if self.stale {
+            log::info!(
+                "lsp: completion 候选属于上一个上下文（context_word_start={} query={:?}），确认时放弃",
+                self.context_word_start,
+                self.query
+            );
+            self.hide_in(editor, cx);
+            return None;
+        }
 
         // 文本在响应之后变过（用户继续输入/删字符/按了换行）时，响应里的
         // 区间**整体作废**。
@@ -835,7 +960,8 @@ impl CompletionState {
         self.owner = Some(owner);
         self.uri = Some(uri);
         let version = state.text_version();
-        self.install(state, items, cursor, version, false)
+        let current = state.cursor();
+        self.install(state, items, cursor, version, false, 0, current, version)
     }
 }
 
@@ -848,6 +974,12 @@ pub struct PendingCompletions {
     pub cursor_offset: usize,
     /// 发请求时的文本版本；取出时比对，防止「文本变了但光标恰好没变」。
     pub text_version: u64,
+    /// 发请求时光标前标识符的起点；见 `InputState::completion_word_start`。
+    pub word_start: usize,
+    /// 发请求时所在的补全会话（见 `InputState::completion_session`）。
+    pub session: u64,
+    /// 本次请求的代号（用于丢弃乱序到达的旧响应）。
+    pub generation: u64,
     /// 发请求的 uri；切换会话后旧结果不得进入新菜单。
     pub uri: Url,
     /// 服务器是否声明 `isIncomplete`。
@@ -1501,6 +1633,9 @@ mod tests {
         let input = cell.into_inner().unwrap();
         input.update(cx, |state, cx| {
             state.set_text("pri", cx);
+            // `set_text` 不移动选区；补全安装按**当前光标**过滤，测试必须
+            // 把光标放到前缀末尾（真实输入路径总会这样）。
+            state.selected_range = (3..3).into();
             let items = vec![
                 CompletionItem {
                     label: "println".into(),
@@ -1520,8 +1655,9 @@ mod tests {
                 },
             ];
             let version = state.text_version();
+            let cursor = state.cursor();
             let mut completion = CompletionState::new();
-            assert!(completion.install(state, items, 3, version, false));
+            assert!(completion.install(state, items, 3, version, false, 0, cursor, version));
             assert_eq!(completion.len(), 2, "`Vec` 不匹配前缀 `pri`，必须被过滤");
             assert_eq!(
                 completion
@@ -1562,7 +1698,9 @@ mod tests {
         let mut completion = CompletionState::new();
         input.update(cx, |state, cx| {
             state.set_text("pri", cx);
+            state.selected_range = (3..3).into();
             let version = state.text_version();
+            let cursor = state.cursor();
             assert!(completion.install(
                 state,
                 vec![CompletionItem {
@@ -1571,7 +1709,10 @@ mod tests {
                 }],
                 3,
                 version,
-                false
+                false,
+                0,
+                cursor,
+                version
             ));
         });
         assert!(input.read_with(cx, |state, _| state.completion_menu().is_some()));

@@ -20,7 +20,7 @@ use crate::components::button::{
 use crate::theme::ActiveTheme;
 
 use super::{
-    EditorInput, Enter, Escape, IndentInline, InputEvent, InputState, Search,
+    EditorInput, Enter, Escape, IndentInline, InputEvent, InputState, Newline, Search,
     movement::MoveDirection,
 };
 
@@ -788,6 +788,21 @@ impl<T: SearchTarget> SearchPanel<T> {
         self.jump(-1, window, cx);
     }
 
+    /// Shift+Enter 在查找面板里 = 上一个匹配（VSCode 同款）。
+    ///
+    /// 键盘绑定是 `editor::Newline`（输入框里 Shift+Enter 换行）。查找框是
+    /// **单行**输入：`InputState::newline` 会 `cx.propagate()` 放行，动作冒泡
+    /// 到这里才被解释成「上一个匹配」。这样同一个按键在编辑器里换行、在
+    /// 查找面板里跳转，不再需要全局绑一个只有面板才有意义的 action。
+    pub(crate) fn on_action_newline(
+        &mut self,
+        _: &Newline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump(-1, window, cx);
+    }
+
     fn on_action_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         self.hide(window, cx);
     }
@@ -1237,6 +1252,9 @@ impl<T: SearchTarget> Render for SearchPanel<T> {
             .on_action(cx.listener(Self::on_action_escape))
             .on_action(cx.listener(Self::on_action_tab))
             .on_action(cx.listener(Self::on_action_search_previous))
+            // Shift+Enter（键位表绑的是 `editor::Newline`）：单行输入框放行后
+            // 到这里，语义是「上一个匹配」。
+            .on_action(cx.listener(Self::on_action_newline))
             .w(px(550.0))
             .max_w_full()
             .rounded(px(8.0))
@@ -1399,6 +1417,165 @@ mod tests {
         cx.run_until_parked();
 
         assert!(weak.upgrade().is_none(), "SearchPanel 不得持有宿主的强引用");
+    }
+
+    /// Shift+Enter 在查找面板里 = 上一个匹配。
+    ///
+    /// 键位表把它绑成 `editor::Newline`（输入框里换行）。查找框是**单行**
+    /// 输入，`InputState::newline` 会 `cx.propagate()` 放行，动作继续冒泡到
+    /// 面板，才被解释成「上一个匹配」。
+    ///
+    /// 回归：此前面板依赖全局 `editor::SearchPrevious`，而那个 action 在编辑器
+    /// 主输入区既不能换行（Shift+Enter 成了死键），又和「补全确认」抢同一
+    /// 个键。
+    #[gpui::test]
+    fn shift_enter_in_search_panel_jumps_to_previous_match(cx: &mut gpui::TestAppContext) {
+        struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+
+        let cell = std::cell::RefCell::new(None);
+        let (_host, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).code_editor("rust"));
+            *cell.borrow_mut() = Some(input.clone());
+            Host(input)
+        });
+        let input = cell.into_inner().unwrap();
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_text("foo bar foo bar foo", cx);
+                state.selected_range = (0..0).into();
+                state.on_action_search(&crate::components::input::Search, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let panel = input
+            .read_with(cx, |state, _| state.search_panel.clone())
+            .expect("打开查找后应有搜索面板");
+
+        // 在查找框里输入查询：匹配通过订阅同步到面板。
+        let search_input = panel.read_with(cx, |panel, _| panel.search_input_for_test());
+        cx.update(|window, cx| {
+            search_input.update(cx, |state, cx| {
+                state.set_value("foo", window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let before = panel.read_with(cx, |panel, _| panel.matcher.current_match_ix);
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.matcher.len()),
+            3,
+            "前置：应有 3 个匹配"
+        );
+
+        // 面板在「上一个」上的行为：从当前匹配回退一项（循环）。
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_action_newline(&Newline, window, cx);
+            });
+        });
+        let after = panel.read_with(cx, |panel, _| panel.matcher.current_match_ix);
+        assert_eq!(
+            after,
+            (before + 2) % 3,
+            "查找面板里的 Shift+Enter 必须回退到上一个匹配（{before} → {after}）"
+        );
+        // 面板是单行输入：换行文本绝不能真的写进查询框。
+        assert!(
+            !search_input.read_with(cx, |state, _| state.value().contains('\n')),
+            "查找框是单行输入，Shift+Enter 不能插入换行"
+        );
+    }
+
+    /// 端到端：真实键位派发下，查找框里的 Shift+Enter 命中「上一个匹配」。
+    ///
+    /// 单元测试直接调 `on_action_newline` 证明不了键位与冒泡两件事：
+    /// 按键必须先解析成 `editor::Newline`（default.json），由单行输入框
+    /// `cx.propagate()` 放行，才轮到面板上的监听器。少任何一环，用户按
+    /// Shift+Enter 都只会看到光标闪一下。
+    #[gpui::test]
+    fn shift_enter_bubbles_from_search_input_to_panel(cx: &mut gpui::TestAppContext) {
+        use gpui::{ParentElement as _, px};
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::keymap::init(cx);
+        });
+
+        struct Host(gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+                    .size(px(600.))
+                    .child(crate::components::input::EditorInput::new(&self.0))
+            }
+        }
+
+        let cell = std::cell::RefCell::new(None);
+        let (_host, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .code_editor("rust")
+                    .multi_line(true)
+            });
+            input.update(cx, |state, cx| {
+                state.set_text("foo bar foo bar foo", cx);
+                state.selected_range = (0..0).into();
+            });
+            *cell.borrow_mut() = Some(input.clone());
+            Host(input)
+        });
+        let input = cell.into_inner().unwrap();
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.on_action_search(&crate::components::input::Search, window, cx);
+            });
+        });
+        let panel = input
+            .read_with(cx, |state, _| state.search_panel.clone())
+            .expect("打开查找后应有搜索面板");
+        let search_input = panel.read_with(cx, |panel, _| panel.search_input_for_test());
+        cx.update(|window, cx| {
+            search_input.update(cx, |state, cx| {
+                state.set_value("foo", window, cx);
+            });
+        });
+        let _ = cx.refresh();
+        cx.run_until_parked();
+
+        let before = panel.read_with(cx, |panel, _| panel.matcher.current_match_ix);
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.matcher.len()),
+            3,
+            "前置：应有 3 个匹配"
+        );
+
+        cx.simulate_keystrokes("shift-enter");
+
+        let after = panel.read_with(cx, |panel, _| panel.matcher.current_match_ix);
+        assert_eq!(
+            after,
+            (before + 2) % 3,
+            "真实派发下 Shift+Enter 也必须回退到上一个匹配（{before} → {after}）"
+        );
+        assert!(
+            !search_input.read_with(cx, |state, _| state.value().contains('\n')),
+            "查找框不能插入换行"
+        );
     }
 }
 

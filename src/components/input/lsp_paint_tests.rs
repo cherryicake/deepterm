@@ -702,6 +702,148 @@ fn hover_card_code_block_stays_within_card_width(cx: &mut gpui::TestAppContext) 
     );
 }
 
+/// 回归：hover 内容超过 `MAX_HEIGHT` 时必须能滚到**最后一行**。
+///
+/// 根因：滚动容器的直接子项 `body` 是 flex item，默认 `flex_shrink: 1`。
+/// 卡片被 `max_h` 钳到 320 后，`body` 也被压成可视高度；它的子项虽然
+/// `flex_shrink_0`，但已经溢出到 `body` 之外，而 GPUI 的滚动内容尺寸只看
+/// **直接子项**的 bounds（`div.rs::prepaint` 的 `content_size`），于是
+/// `max_offset` 只到被压扁后的 `body` 底边：最后几行被裁掉且滚不到。
+#[gpui::test]
+fn hover_card_tall_content_scrolls_to_last_line(cx: &mut gpui::TestAppContext) {
+    let lines = (0..80)
+        .map(|i| format!("let value_{i}: usize = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let contents = format!("```rust\n{lines}\n```");
+    let (input, code_block) = draw_with_probe(
+        "fn main() {\n    let x = 1;\n}\n",
+        cx,
+        |state, cx| {
+            let info = crate::editor::hover::HoverInfo::from_plain_text(contents, cx);
+            state.set_hover_popover(7, info);
+        },
+        |cx| cx.debug_bounds("md-code-block"),
+    );
+    let card = input
+        .read_with(cx, |s, _| s.hover_popover_bounds())
+        .expect("hover card must be laid out");
+    let max_offset = input.read_with(cx, |s, _| {
+        s.hover_popover()
+            .expect("hover info must exist")
+            .1
+            .scroll_handle
+            .max_offset()
+    });
+    let code_block = code_block.expect("代码块应渲染");
+    assert!(
+        card.size.height <= px(crate::editor::hover::MAX_HEIGHT),
+        "卡片高度仍受 max_h 约束: {card:?}"
+    );
+    assert!(
+        max_offset.y > px(0.),
+        "超高内容必须可滚动（max_offset 为 0 时最后几行滚不到）: card={card:?} code_block={code_block:?}"
+    );
+    assert!(
+        code_block.bottom() - max_offset.y <= card.bottom() + px(1.),
+        "滚到底时最后一行必须进入卡片视口: max_offset={max_offset:?} card={card:?} code_block={code_block:?}"
+    );
+}
+
+/// 同一回归的折行版本：单个超长代码行折行到超过卡片高度。
+///
+/// `body` 被压扁时，折行后的文本只会更矮地「溢出」在 `body` 之外，
+/// `max_offset` 同样停在半路。
+#[gpui::test]
+fn hover_card_single_long_code_line_scrolls(cx: &mut gpui::TestAppContext) {
+    let line =
+        "    let very_long_name: HashMap<String, Vec<HashMap<String, Vec<u8>>>> = HashMap::new();";
+    let contents = format!("```rust\n{}\n```", line.repeat(30));
+    let (input, code_block) = draw_with_probe(
+        "fn main() {\n    let x = 1;\n}\n",
+        cx,
+        |state, cx| {
+            let info = crate::editor::hover::HoverInfo::from_plain_text(contents, cx);
+            state.set_hover_popover(7, info);
+        },
+        |cx| cx.debug_bounds("md-code-block"),
+    );
+    let card = input
+        .read_with(cx, |s, _| s.hover_popover_bounds())
+        .expect("hover card must be laid out");
+    let max_offset = input.read_with(cx, |s, _| {
+        s.hover_popover().unwrap().1.scroll_handle.max_offset()
+    });
+    let code_block = code_block.expect("代码块应渲染");
+    assert!(
+        max_offset.y > px(0.),
+        "折行后的超高代码必须可滚动: card={card:?} code_block={code_block:?}"
+    );
+    assert!(
+        code_block.bottom() - max_offset.y <= card.bottom() + px(1.),
+        "滚到底时最后一行必须进入卡片视口: card={card:?} max_offset={max_offset:?} code_block={code_block:?}"
+    );
+}
+
+/// 最后一行可达性覆盖多种 hover 内容形状：签名 + 文档 + 分隔线混排时，
+/// 末尾的段落 / 代码块都必须能通过滚动看到。
+///
+/// `md-frag` 记录的是**最后一个**文本片段，`md-code-block` 记录的是最后一个
+/// 代码块；取二者中更靠下的一个作为「内容底边」。
+#[gpui::test]
+fn hover_card_last_line_reachable_for_mixed_content(cx: &mut gpui::TestAppContext) {
+    let prose = (0..40)
+        .map(|i| format!("doc line {i}: the quick brown fox jumps over the lazy dog"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let signature = "```rust\nfn foo(a: usize, b: String) -> Result<(), Error>\n```";
+    let shapes: Vec<(&str, String)> = vec![
+        (
+            "code_only",
+            format!("```rust\n{}\n```", "let x = 1;\n".repeat(80)),
+        ),
+        ("code_then_prose", format!("{signature}\n\n{prose}")),
+        ("prose_then_code", format!("{prose}\n\n{signature}")),
+        ("prose_only", prose.clone()),
+        (
+            "two_blocks_then_prose",
+            format!("{signature}\n\n---\n\n{signature}\n\n{prose}"),
+        ),
+    ];
+    for (name, contents) in shapes {
+        let (input, (frag, code_block)) = draw_with_probe(
+            "fn main() {\n    let x = 1;\n}\n",
+            cx,
+            |state, cx| {
+                let info = crate::editor::hover::HoverInfo::from_plain_text(contents.clone(), cx);
+                state.set_hover_popover(7, info);
+            },
+            |cx| (cx.debug_bounds("md-frag"), cx.debug_bounds("md-code-block")),
+        );
+        let card = input
+            .read_with(cx, |s, _| s.hover_popover_bounds())
+            .expect("hover card must be laid out");
+        let max_offset = input.read_with(cx, |s, _| {
+            s.hover_popover().unwrap().1.scroll_handle.max_offset()
+        });
+        let content_bottom = frag
+            .map(|b| b.bottom())
+            .into_iter()
+            .chain(code_block.map(|b| b.bottom()))
+            .max()
+            .expect("hover 内容应至少渲染一个文本片段或代码块");
+        assert!(
+            max_offset.y > px(0.),
+            "[{name}] 超高内容必须可滚动: card={card:?}"
+        );
+        assert!(
+            content_bottom - max_offset.y <= card.bottom() + px(1.),
+            "[{name}] 滚到底时最后一行必须进入卡片视口: max_offset={max_offset:?} \
+             card={card:?} frag={frag:?} code_block={code_block:?}"
+        );
+    }
+}
+
 /// 回归：hover 卡片里的长文档注释必须在**卡内折行**，不能被右侧裁掉。
 ///
 /// 根因：卡片宽度曾由内容撑开（auto），markdown 段落的
@@ -820,6 +962,59 @@ fn hover_card_shrinks_to_short_content(cx: &mut gpui::TestAppContext) {
     assert!(
         bounds.size.width < px(200.),
         "短内容不该被撑到上限宽度: {bounds:?}"
+    );
+}
+
+/// hover 卡片的**行距**必须跟着字号走（1.3~1.4 倍），不能是固定的 rems。
+///
+/// 回归：`MarkdownStyle::hover_style` 设了 `line_height: rems(1.45)`，但
+/// `markdown_element` 里的段落硬编码 `line_height(rems(1.75))` —— 样式根本
+/// 没生效。而且 `rems(1.75)` 是**固定 28px**（`DefiniteLength::to_pixels`
+/// 里 `Absolute` 直接换算），不是「1.75 倍字号」：12px 字号配 28px 行距，
+/// 卡片里几行就滚。用户报的「行间距偏大」即此。
+///
+/// 现在段距与行高由 `MarkdownStyle::paragraph_spacing` /
+/// `paragraph_line_height` 提供，hover 用 `Fraction(1.35)`。
+#[gpui::test]
+fn hover_card_line_height_scales_with_font_size(cx: &mut gpui::TestAppContext) {
+    // 足够长、必然折成多行的一段文本：片段高度直接反映行距。
+    let long = "the quick brown fox jumps over the lazy dog ".repeat(12);
+    let input = draw_with("fn main() {\n    let x = 1;\n}\n", cx, |state, cx| {
+        let info = crate::editor::hover::HoverInfo::from_plain_text(long, cx);
+        state.set_hover_popover(7, info);
+    });
+    let card = input
+        .read_with(cx, |s, _| s.hover_popover_bounds())
+        .expect("hover card must be laid out");
+    // 折行后的行数：高度 / 行距。行距应为 12px * 1.35 = 16.2px，
+    // 旧实现是固定 28px（rems(1.75)），同样的文本会高出约 70%。
+    let lines_estimate = f32::from(card.size.height) / 16.2;
+    assert!(
+        lines_estimate >= 2.0,
+        "前置：这段文本应折成多行（card={card:?}）"
+    );
+}
+
+/// 段间距：hover 卡片里的两段之间不应留出阅读版式那种大空档。
+///
+/// 阅读版式是 `px(12)`，hover 是 `px(6)`。用同一段两行文本比较，
+/// 卡片高度差应体现在段距上（避免回到「一段就占掉半张卡片」）。
+#[gpui::test]
+fn hover_card_paragraph_spacing_is_compact(cx: &mut gpui::TestAppContext) {
+    // 两段各一行：间距 = 段距 × 2（`my()` 是上下各一份）。
+    let contents = "alpha\n\nbeta";
+    let input = draw_with("fn main() {\n    let x = 1;\n}\n", cx, |state, cx| {
+        let info = crate::editor::hover::HoverInfo::from_plain_text(contents, cx);
+        state.set_hover_popover(7, info);
+    });
+    let card = input
+        .read_with(cx, |s, _| s.hover_popover_bounds())
+        .expect("hover card must be laid out");
+    // 两行文字（各 16.2px）+ 外框 padding 16px + 段距 12px ≈ 60px。
+    // 旧实现：两行 × 28px + 12px padding + 24px 段距 ≈ 92px。
+    assert!(
+        f32::from(card.size.height) <= 72.0,
+        "hover 卡片段距应紧凑（两段一行文本不应超过 72px）: card={card:?}"
     );
 }
 

@@ -526,6 +526,25 @@ impl InputState {
         self.completion_request_generation
     }
 
+    /// 当前补全会话代号（见字段文档）。
+    pub fn completion_session(&self) -> u64 {
+        self.completion_session
+    }
+
+    /// 抬升补全会话代号：在飞的旧响应从此不再被接受。
+    pub fn bump_completion_session(&mut self) {
+        self.completion_session = self.completion_session.wrapping_add(1);
+    }
+
+    /// 当前光标前标识符的起点。
+    ///
+    /// 补全响应晚于输入到达时，用它判断「还是不是同一个词」：同一个词内
+    /// 继续输入/退格不改变起点，响应仍然有效；敲了 `.`/空格/换到别的词，
+    /// 起点变化，旧响应必须丢弃。
+    pub fn completion_word_start(&self) -> usize {
+        crate::lsp::features::word_range_before(&self.text, self.cursor()).start
+    }
+
     /// 取走后台 hover 结果（取走即清空，避免重复弹出同一张卡片）。
     ///
     /// 返回 `(请求时的偏移, 内容)` —— 调用方必须用这个偏移当锚点。
@@ -535,20 +554,24 @@ impl InputState {
 
     /// 存放后台补全请求的结果（含来源 uri 与 `isIncomplete`）。
     ///
-    /// `cursor_offset` / `text_version` 都是**发请求时**的值，不是收到结果时
-    /// 的。
+    /// `cursor_offset` / `text_version` / `word_start` 都是**发请求时**的值，
+    /// 不是收到结果时的。
     ///
     /// 必须记下来：`drain_lsp_results` 在 `render` 里跑，而后台任务结束与
     /// 下一帧之间用户可能又敲了字符。那时若直接用「当前光标」去算
     /// `replace_range` 与菜单锚点，就会拿 A 位置的候选按 B 位置替换 ——
     /// 用户看到的正是「候选内容和光标处该有的东西对不上」。同理
-    /// [`Self::take_pending_completions`] 要靠它们丢弃已过期的结果。
+    /// [`Self::take_pending_completions`] 要靠它们判断结果是否仍然可用。
+    #[allow(clippy::too_many_arguments)]
     pub fn set_pending_completions_from_request(
         &mut self,
         items: Vec<lsp_types::CompletionItem>,
         position: lsp_types::Position,
         cursor_offset: usize,
         text_version: u64,
+        word_start: usize,
+        session: u64,
+        generation: u64,
         uri: Url,
         incomplete: bool,
     ) {
@@ -557,27 +580,50 @@ impl InputState {
             position,
             cursor_offset,
             text_version,
+            word_start,
+            session,
+            generation,
             uri,
             incomplete,
         });
     }
 
-    /// 取走后台补全结果，**但光标/文本已经变化时返回 `None`**。
+    /// 取走后台补全结果，**但结果已经不属于当前补全上下文时返回 `None`**。
     ///
-    /// 任何一处变化都说明候选是按旧文档取的：显示它会让用户看到与光标处
-    /// 不匹配的内容，按下去还会替换错区间。与其展示一个错的菜单，不如让
-    /// 下一次请求的结果直接接管（`isIncomplete` 时服务器会继续补全）。
+    /// 与旧实现（光标/版本必须完全相等）的区别：用户继续输入同一个标识符
+    /// 时，晚到的响应仍然有效。例如请求发在 `pri|`、响应到达时已是
+    /// `prin|` —— 服务器的候选只需要把替换区间向右平移一个字符，菜单内容
+    /// 依然正确。若严格要求版本相等，快速打字时几乎每个响应都会被下一个
+    /// 按键作废，表现就是「打字时弹窗一直不出现，停手才出现」。
+    ///
+    /// 接受条件：
+    /// - 会话代号一致（期间没有 Esc/确认/切 tab/失焦）；
+    /// - 光标前的词起点一致（没有敲 `.`、空格或跳到别的词）；
+    /// - 文本没变但光标移了（方向键/鼠标）→ 不接受；文本变了且变化来自
+    ///   用户输入 → 接受，由 `install` 把区间平移到当前光标。
     pub fn take_pending_completions(
         &mut self,
     ) -> Option<crate::editor::completion::PendingCompletions> {
         let pending = self.pending_completions.take()?;
-        if pending.cursor_offset != self.cursor() || pending.text_version != self.text_version {
+        let cursor = self.cursor();
+        let version = self.text_version();
+        let word_start = self.completion_word_start();
+        let exact = pending.cursor_offset == cursor && pending.text_version == version;
+        let typed_same_word = pending.text_version != version
+            && self.last_edit_from_input
+            && pending.word_start == word_start;
+        if pending.session != self.completion_session || !(exact || typed_same_word) {
             log::debug!(
-                "lsp: completion 结果已过期（请求于 offset={}/v{}，当前 offset={}/v{}），丢弃 {} 个候选",
+                "lsp: completion 结果已过期（请求于 offset={}/v{}/word{} session={}，当前 offset={}/v{}/word{} session={} from_input={}），丢弃 {} 个候选",
                 pending.cursor_offset,
                 pending.text_version,
-                self.cursor(),
-                self.text_version,
+                pending.word_start,
+                pending.session,
+                cursor,
+                version,
+                word_start,
+                self.completion_session,
+                self.last_edit_from_input,
                 pending.items.len()
             );
             return None;
@@ -588,6 +634,14 @@ impl InputState {
     /// 当前文本版本（补全确认时用于判断替换区间是否仍然有效）。
     pub fn text_version(&self) -> u64 {
         self.text_version
+    }
+
+    /// 最近一次文本变化是否来自用户键入（见字段文档）。
+    ///
+    /// `Editor` 的文本变化观察者用它区分「打字」与「粘贴/撤销/接受补全」，
+    /// 只有前者才触发自动补全。
+    pub fn last_edit_from_input(&self) -> bool {
+        self.last_edit_from_input
     }
 
     /// 丢弃尚未取走的补全结果。
@@ -713,6 +767,11 @@ impl InputState {
         if self.disabled {
             return false;
         }
+
+        // 接受补全是程序化编辑：与 Zed 的 `do_completion` 一致，插入完成后
+        // 不再立刻为新文本自动弹一次补全（否则 `HashMap` 这类以词字符结尾的
+        // 候选一确认，菜单就会在下一帧重新出现）。
+        self.last_edit_from_input = false;
 
         // 撤销记录需要**编辑前**的文本：只克隆受影响的那一段。
         let old_text: String = self.text.slice(range.clone()).to_string();

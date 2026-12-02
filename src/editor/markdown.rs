@@ -40,9 +40,32 @@ pub struct MarkdownStyle {
     pub heading: StyleRefinement,
     pub heading_level_styles: [Option<TextStyleRefinement>; 6],
     pub heading_border_color: Option<Hsla>,
+    /// 段落之间的纵向间距（Zed `MarkdownStyle::paragraph_spacing`）。
+    ///
+    /// 必须由样式给：hover 卡片只有 320px 高，段间距直接决定能看几行。
+    /// 硬编码在 `markdown_element` 里的话，阅读版式（宽松）与 hover（紧凑）
+    /// 就没法用同一套渲染器表达不同的疏密。
+    pub paragraph_spacing: gpui::Pixels,
+    /// 段落行高（Zed `MarkdownStyle::paragraph_line_height`）。
+    ///
+    /// 与 `base_text_style.line_height` 分开的理由同上：行高写在段落 div
+    /// 的 `.line_height()` 上，会盖过 base style，必须由样式显式提供。
+    pub paragraph_line_height: gpui::DefiniteLength,
 }
 
 impl MarkdownStyle {
+    /// 段落行高（`div().line_height()` 的入参）。
+    ///
+    /// 直接用 `DefiniteLength`：`Fraction(1.35)` = 1.35 倍**字号**（随字号
+    /// 缩放），`Absolute(rems(2.0))` = 固定 32px。两种都合法，调用方按需给。
+    ///
+    /// 注意别写成 `rems(1.75)` 还以为是 1.75 倍 —— `DefiniteLength::to_pixels`
+    /// 里 `Fraction(f) => f * base_size`，`Absolute` 则直接换算成像素。
+    /// hover 卡片此前正踩在这上面：字号 12px、行距却是固定 28px。
+    pub fn paragraph_line_height_value(&self) -> gpui::DefiniteLength {
+        self.paragraph_line_height
+    }
+
     pub fn themed(window: &Window, cx: &gpui::App) -> Self {
         let theme = cx.theme();
         let ui = &theme.ui;
@@ -160,6 +183,10 @@ impl MarkdownStyle {
             },
             heading_level_styles,
             heading_border_color: Some(ui.border.opacity(if is_dark { 0.35 } else { 0.22 })),
+            // 阅读版式：宽松。与原先硬编码的 `my_3()`（12px）一致；
+            // 行高用 `Fraction(1.75)` = 1.75 倍字号（不是固定 28px）。
+            paragraph_spacing: gpui::px(12.),
+            paragraph_line_height: gpui::DefiniteLength::Fraction(1.75),
         }
     }
     /// hover 浮层专用的紧凑样式。
@@ -267,6 +294,18 @@ impl MarkdownStyle {
                 Some(heading(12., gpui::FontWeight(600.), 1.5)),
             ],
             heading_border_color: None,
+            // hover 卡片是**紧凑**版式：卡片只有 320px 高，段落间距与行高
+            // 直接决定能看几行。之前这两个值被硬编码在 `markdown_element`
+            // 里（12px / 1.75），面板设置再多也不生效 —— 用户看到的就是
+            // 「行间距偏大、几行就滚」。
+            //
+            // 对照 Zed `hover_markdown_style`：它用 `paragraph_spacing = 8px`
+            // / `paragraph_line_height = 1.3`（`MarkdownStyle::default()`）。
+            //
+            // 行高用 `Fraction` = 字号的倍数。以前写 `rems(1.75)` 是固定
+            // 28px —— 12px 字号配 28px 行距，这就是「行间距偏大」的来源。
+            paragraph_spacing: gpui::px(6.),
+            paragraph_line_height: gpui::DefiniteLength::Fraction(1.35),
         }
     }
 }

@@ -13,12 +13,14 @@
 // 菜单快照与键位上下文之间可能差一帧（失焦、重渲染、旧进程、用户覆盖键位），
 // 一旦漏匹配，Enter/Tab 会先触发普通编辑动作（插入换行/缩进），随后补全再按
 // 新光标插入，表现为「用户输入留在上一行，补全写到下一行开头」。
+//
+// `shift-enter` **不**绑定确认：它应当插入换行（并让文本变化收起菜单），
+// 与 Zed/VSCode 一致；把 Shift+Enter 也当确认会让「想换行」的用户误插候选。
 [
   {
     "context": "Input",
     "bindings": {
       "enter": "editor_panel::CompletionConfirm",
-      "shift-enter": "editor_panel::CompletionConfirm",
       "tab": "editor_panel::CompletionConfirm",
       "down": "editor_panel::CompletionNext",
       "ctrl-n": "editor_panel::CompletionNext",

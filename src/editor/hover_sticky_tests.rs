@@ -4,7 +4,9 @@
 //! 判定逻辑之所以抽成 [`HoverState::off_target_action`]，就是为了能脱离
 //! `Editor`（它要文件、标签页、LSP 会话）直接驱动这三支。
 
-use gpui::{Bounds, Pixels, Point, px, size};
+use gpui::{
+    AppContext as _, Bounds, Context, Pixels, Point, Render, Styled as _, Window, px, size,
+};
 
 use super::hover::{HoverState, OffTargetAction};
 
@@ -145,6 +147,100 @@ fn unknown_geometry_is_not_getting_closer(cx: &mut gpui::TestAppContext) {
             hover.off_target_action(false, None, None),
             OffTargetAction::CancelRequest,
             "没有卡片这一支与几何信息无关"
+        );
+    });
+}
+
+/// 服务器不给 `range` 时（rust-analyzer 常态），卡片必须覆盖**整词**。
+///
+/// 回归：只靠 `anchor == offset` 判断「还在同一张卡片上」时，鼠标在同一个
+/// 标识符里挪一格就会判成换了符号 —— 旧卡片先收起、再发请求、重新弹出，
+/// 用户看到的是「同一个词上卡片闪烁」。
+///
+/// 对照 Zed `hover_popover.rs::fallback_hover_range`：无 `range` 时用光标处
+/// 的词兜底，`same_info_hover` 才能按区间判断。
+#[gpui::test]
+fn hover_without_server_range_covers_the_whole_word(cx: &mut gpui::TestAppContext) {
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| crate::components::input::InputState::new(window, cx));
+        *cell.borrow_mut() = Some(input.clone());
+        struct Host(#[allow(dead_code)] gpui::Entity<crate::components::input::InputState>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        Host(input)
+    });
+    let input = cell.into_inner().unwrap();
+    input.update(cx, |state, cx| {
+        state.set_text("let alpha = beta;", cx);
+        // `alpha` 占 4..9。请求发在词中间的 6。
+        let hover = lsp_types::Hover {
+            contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(
+                "let alpha: i32".into(),
+            )),
+            // 关键：服务器**没给** range。
+            range: None,
+        };
+        let snapshot = state.text().clone();
+        let info = crate::editor::hover::hover_info(&snapshot, &hover, 6, cx);
+        state.set_hover_popover(6, info);
+    });
+
+    input.read_with(cx, |state, _| {
+        // 同一词内任意位置都算「还在这张卡片上」。
+        for offset in 4..=9 {
+            assert!(
+                state.hover_popover_covers(offset),
+                "同一标识符内的 offset={offset} 必须判为仍在卡片上（否则卡片会闪烁）"
+            );
+        }
+        assert!(
+            !state.hover_popover_covers(10),
+            "走出词边界（`alpha` 之后的空格）必须判为离开"
+        );
+    });
+}
+
+/// 服务器给了 `range` 时以它为准（不被词区间覆盖）。
+#[gpui::test]
+fn hover_with_server_range_uses_that_range(cx: &mut gpui::TestAppContext) {
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| crate::components::input::InputState::new(window, cx));
+        *cell.borrow_mut() = Some(input.clone());
+        struct Host(#[allow(dead_code)] gpui::Entity<crate::components::input::InputState>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        Host(input)
+    });
+    let input = cell.into_inner().unwrap();
+    input.update(cx, |state, cx| {
+        state.set_text("let alpha = beta;", cx);
+        let hover = lsp_types::Hover {
+            contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(
+                "let alpha: i32".into(),
+            )),
+            // 服务器只说命中 4..7（`alp`），以它为准。
+            range: Some(lsp_types::Range::new(
+                lsp_types::Position::new(0, 4),
+                lsp_types::Position::new(0, 7),
+            )),
+        };
+        let snapshot = state.text().clone();
+        let info = crate::editor::hover::hover_info(&snapshot, &hover, 6, cx);
+        state.set_hover_popover(6, info);
+    });
+    input.read_with(cx, |state, _| {
+        assert!(state.hover_popover_covers(7), "区间端点算在内（闭区间）");
+        assert!(
+            !state.hover_popover_covers(8),
+            "超出服务器给的区间就应判为离开（不能被词区间放大）"
         );
     });
 }

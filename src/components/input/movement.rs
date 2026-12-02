@@ -45,6 +45,18 @@ impl InputState {
         cx: &mut Context<Self>,
     ) {
         let offset = offset.clamp(0, self.text.len());
+        // 光标真的挪了位置就收起 hover 卡片。
+        //
+        // 对照 Zed：`set_selection` 在 `local` 分支里调 `hide_hover(editor, cx)`
+        // —— 键盘移动、点击定位、跳转都会经过那里。我们所有移动路径最终都
+        // 落到 `move_to`，同一处收口即可。
+        //
+        // 只判 `offset != cursor`：`MoveLeft` 已在行首、`move_to` 被原样
+        // 调用时不该把卡片打掉（那时光标没动，用户的视线也没动）。
+        if offset != self.cursor() && self.hover_popover().is_some() {
+            self.clear_hover_popover();
+            self.cancel_hover_hide();
+        }
         self.cursor_line_end_affinity = false;
         self.selected_range = (offset..offset).into();
         self.scroll_to(offset, direction, cx);

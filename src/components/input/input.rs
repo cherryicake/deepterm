@@ -178,6 +178,8 @@ impl RenderOnce for EditorInput {
                     .on_action(window.listener_for(&self.state, InputState::delete_previous_word))
                     .on_action(window.listener_for(&self.state, InputState::delete_next_word))
                     .on_action(window.listener_for(&self.state, InputState::enter))
+                    // Shift+Enter：换行（不是补全确认，见 `InputState::newline`）。
+                    .on_action(window.listener_for(&self.state, InputState::newline))
                     .on_action(window.listener_for(&self.state, InputState::escape))
                     // vim 键位。仅在 `vim_mode` 上下文匹配时才会派发
                     // （见 assets/keymaps/vim.json），所以 vim 关闭时这些

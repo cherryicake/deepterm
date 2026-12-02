@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Div, EdgesRefinement, Entity, IntoElement, Length,
     ParentElement, SharedString, Stateful, StyleRefinement, Styled, StyledText, TextRun,
-    TextStyleRefinement, div, px, rems, svg,
+    TextStyleRefinement, div, px, svg,
 };
 
 use super::markdown_selectable::SelectableText;
@@ -257,14 +257,17 @@ impl MarkdownElementBuilder {
         match event {
             MarkdownEvent::Start(tag) => match tag {
                 MarkdownTag::Paragraph => {
-                    // 段落：flex_wrap 保留行内混排，my_3 统一间距
+                    // 段落：flex_wrap 保留行内混排。
+                    // 段间距与行高来自样式（见 `MarkdownStyle::paragraph_spacing`
+                    // / `paragraph_line_height`），不再硬编码 —— 阅读版式与
+                    // hover 卡片要用同一套渲染器表达不同疏密。
                     self.push_div(
                         div()
                             .w_full()
                             .flex()
                             .flex_wrap()
-                            .my_3()
-                            .line_height(rems(1.75)),
+                            .my(self.style.paragraph_spacing)
+                            .line_height(self.style.paragraph_line_height_value()),
                         &range,
                         markdown_end,
                     );
@@ -378,8 +381,8 @@ impl MarkdownElementBuilder {
                             .items_start()
                             .gap_1()
                             .w_full()
-                            .mb_2()
-                            .line_height(rems(1.75)),
+                            .mb(self.style.paragraph_spacing / 2.0)
+                            .line_height(self.style.paragraph_line_height_value()),
                         &range,
                         markdown_end,
                     );
@@ -590,8 +593,8 @@ impl MarkdownElementBuilder {
                             .w_full()
                             .flex()
                             .flex_wrap()
-                            .my_3()
-                            .line_height(rems(1.75)),
+                            .my(self.style.paragraph_spacing)
+                            .line_height(self.style.paragraph_line_height_value()),
                         &range,
                         markdown_end,
                     );
@@ -607,9 +610,9 @@ impl MarkdownElementBuilder {
                             .w_full()
                             .flex()
                             .flex_wrap()
-                            .my_3()
+                            .my(self.style.paragraph_spacing)
                             .ml_6()
-                            .line_height(rems(1.75)),
+                            .line_height(self.style.paragraph_line_height_value()),
                         &range,
                         markdown_end,
                     );
@@ -979,8 +982,8 @@ impl MarkdownElementBuilder {
                         .w_full()
                         .flex()
                         .justify_center()
-                        .my_4()
-                        .line_height(rems(1.75)),
+                        .my(self.style.paragraph_spacing)
+                        .line_height(self.style.paragraph_line_height_value()),
                     &range,
                     markdown_end,
                 );

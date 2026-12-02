@@ -235,13 +235,20 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("alt-shift-f", FormatDocument, Some("EditorPanel")),
             KeyBinding::new("secondary-shift-o", DocumentSymbols, Some("EditorPanel")),
             KeyBinding::new("secondary-.", CodeAction, Some("EditorPanel")),
-            // 键盘触发 hover（vim normal 下的 `K`）：第一次显示浮层，第二次把
-            // 焦点移进浮层，此后 hjkl 滚动内容。
+            // 键盘触发 hover 的**非 vim** 快捷键：`alt-h`。
             //
-            // 放在 Rust 侧而不是 `default.json`：与上面这批 LSP 快捷键一致，且
-            // `keymap::tests::default_keymaps_cover_all_migrated_bindings` 会核对
-            // JSON 与迁移前的键位总数，加在 JSON 里得同步改那个魔数。
-            KeyBinding::new("K", Hover, Some("EditorPanel")),
+            // vim 用户仍用 `K`（`assets/keymaps/vim.json` 的
+            // `vim_mode == normal` 段）。原先这里绑的是裸 `K`，而 `EditorPanel`
+            // 覆盖整个编辑区 —— gpui 在 macOS 上 `prefer_character_input` 恒为
+            // false，绑定命中就 `stop_propagation`，于是非 vim 与 vim Insert
+            // 下每打一个大写 K 都会被吃掉、还顺带弹一次 hover。
+            //
+            // **刻意不用 `secondary-k secondary-i`**（Zed 原键）：本仓
+            // `bin/deepterm.rs` 把 `secondary-k` 全局绑给了 SSH 选择器
+            // （无上下文）。gpui 的 `dispatch_key` 在「还有更长序列在等第二键」
+            // 时会把输入挂起 1 秒（`PENDING_INPUT_TIMEOUT`），于是 SSH 选择器
+            // 会被一并拖慢一秒。`alt-h` 不与任何现有绑定共享前缀。
+            KeyBinding::new("alt-h", Hover, Some("EditorPanel")),
             // 补全触发/导航键在 `assets/keymaps/completion.json`：
             // - 全部无条件绑在 `Input` 上，先于普通编辑键；
             // - handler 在菜单不可见时 `cx.propagate()`，普通 Enter/Tab/
@@ -6770,66 +6777,84 @@ impl Editor {
                     }
                     if has_session && is_active {
                         let editor = this.open_files[idx].editor_state.clone();
-                        // 先用**已有候选**按新前缀本地过滤：LSP 往返通常几十
-                        // 到几百毫秒，只等新响应会让菜单在这段时间里继续展示
-                        // 与当前输入不匹配的旧候选（「候选内容错误」的主因之一）。
-                        this.completion.refilter(&editor, cx);
-                        // 触发判定（对照 Zed 的 `completion_query` 与
-                        // `completion_triggers`）：
-                        // 1. 光标前是「词字符」→ 按标识符补全；
-                        // 2. 或者刚输入的字符是**服务器声明的触发字符**
-                        //    （`completionProvider.triggerCharacters`，如
-                        //    Rust 的 `:`、CSS 的 `@`）→ 带 triggerCharacter
-                        //    请求，服务器据此返回对应类别的候选。
-                        //
-                        // 此前只用第 1 条且把 `.` 硬编码成词字符，于是
-                        // 「输入语法匹配不准确」，且 `:`/`@`/`<` 这些服务器
-                        // 明确要求的触发点永远不会请求补全。
-                        let client = this.active_lsp_client(cx);
-                        // 光标前一字符必须走 `char_before`：它用 `RopeExt`
-                        // 做边界吸附。`text.char_at(cursor - 1)` 在光标跟在
-                        // 中文/emoji 后面时会落在字符中间并 panic。
-                        let prev_char = char_before(editor.read(cx).text(), editor.read(cx).cursor());
-
-                        // 服务器声明的触发字符：直接问客户端判定，不再每键
-                        // 克隆一份 `Vec<String>` 触发字符表。
-                        let trigger_character = prev_char
-                            .filter(|c| {
-                                client.as_ref().is_some_and(|cl| cl.is_completion_trigger(*c))
-                            })
-                            .map(|c| c.to_string());
-
-                        let in_identifier = prev_char
-                            .map(|c| {
-                                crate::lsp::features::char_kind(
-                                    c,
-                                    crate::lsp::features::DEFAULT_EXTRA_WORD_CHARS,
-                                ) == crate::lsp::features::CharKind::Word
-                            })
-                            .unwrap_or(false);
-
-                        if in_identifier || trigger_character.is_some() {
-                            let uri = this
-                                .active_lsp_session()
-                                .map(|s| s.uri().clone());
-                            // 同上：处在标识符里打字时每键一次，降为 debug。
-                            log::debug!(
-                                "lsp: 补全触发判定命中 in_identifier={in_identifier} trigger={trigger_character:?} 有session={}",
-                                uri.is_some()
-                            );
-                            if let Some(uri) = uri {
-                                this.completion.trigger_auto(
-                                    &editor,
-                                    client,
-                                    uri,
-                                    trigger_character,
-                                    cx,
-                                );
-                            }
-                        } else {
-                            // 光标离开标识符且非触发字符：收起候选
-                            // （比如刚打完空格）。
+                        // 只有**用户键入**才驱动自动补全。粘贴/撤销/重做/
+                        // 格式化/接受补全也会改文本，但那时弹窗属于
+                        // 「时机不对」：VSCode 的 quick suggestions 与 Zed 的
+                        // `trigger_completion_on_input` 都只由输入事件驱动。
+                        if !editor.read(cx).last_edit_from_input() {
+                            log::debug!("lsp: 文本变化不是用户键入，跳过自动补全并收起菜单");
                             this.completion.hide_in(&editor, cx);
+                        } else {
+                            // 先用**已有候选**按新前缀本地过滤：LSP 往返通常
+                            // 几十到几百毫秒，只等新响应会让菜单在这段时间里
+                            // 继续展示与当前输入不匹配的旧候选。
+                            this.completion.refilter(&editor, cx);
+                            // 触发判定（对照 Zed 的 `completion_query` 与
+                            // `completion_triggers`）：
+                            // 1. 光标前是「词字符」→ 按标识符补全；
+                            // 2. 或者刚输入的字符是**服务器声明的触发字符**
+                            //    （`completionProvider.triggerCharacters`，如
+                            //    Rust 的 `:`、CSS 的 `@`）→ 带 triggerCharacter
+                            //    请求，服务器据此返回对应类别的候选。
+                            let client = this.active_lsp_client(cx);
+                            // 光标前一字符必须走 `char_before`：它用 `RopeExt`
+                            // 做边界吸附。`text.char_at(cursor - 1)` 在光标跟在
+                            // 中文/emoji 后面时会落在字符中间并 panic。
+                            let prev_char =
+                                char_before(editor.read(cx).text(), editor.read(cx).cursor());
+
+                            // 服务器声明的触发字符：直接问客户端判定，不再每键
+                            // 克隆一份 `Vec<String>` 触发字符表。
+                            let trigger_character = prev_char
+                                .filter(|c| {
+                                    client.as_ref().is_some_and(|cl| cl.is_completion_trigger(*c))
+                                })
+                                .map(|c| c.to_string());
+
+                            let in_identifier = prev_char
+                                .map(|c| {
+                                    crate::lsp::features::char_kind(
+                                        c,
+                                        crate::lsp::features::DEFAULT_EXTRA_WORD_CHARS,
+                                    ) == crate::lsp::features::CharKind::Word
+                                })
+                                .unwrap_or(false);
+
+                            if !in_identifier && trigger_character.is_none() {
+                                // 光标离开标识符且非触发字符：收起候选
+                                // （比如刚打完空格）。
+                                this.completion.hide_in(&editor, cx);
+                            } else {
+                                // 菜单已可见、服务器声明结果完整
+                                // （`isIncomplete=false`）且仍是同一个词时，
+                                // 继续输入只需本地过滤。每键都请求会让在飞
+                                // 响应互相作废，表现就是菜单闪烁/迟迟不出现。
+                                let needs_request = trigger_character.is_some()
+                                    || !this.completion.is_visible()
+                                    || this.completion.incomplete()
+                                    || this.completion.is_stale();
+                                if needs_request {
+                                    let uri =
+                                        this.active_lsp_session().map(|s| s.uri().clone());
+                                    // 处在标识符里打字时每键一次，降为 debug。
+                                    log::debug!(
+                                        "lsp: 补全请求 in_identifier={in_identifier} trigger={trigger_character:?} visible={} incomplete={} stale={} 有session={}",
+                                        this.completion.is_visible(),
+                                        this.completion.incomplete(),
+                                        this.completion.is_stale(),
+                                        uri.is_some()
+                                    );
+                                    if let Some(uri) = uri {
+                                        this.completion.trigger_auto(
+                                            &editor,
+                                            client,
+                                            uri,
+                                            trigger_character,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -11593,6 +11618,26 @@ mod tests {
         assert!(
             input.read_with(cx, |state, _| state.completion_menu().is_none()),
             "确认后菜单快照必须清掉"
+        );
+    }
+
+    /// 回归：补全菜单可见时按 Shift+Enter 必须**换行**，不能插入候选。
+    ///
+    /// 之前 `shift-enter` 也绑到 `CompletionConfirm`，用户想换行却被塞进
+    /// 一条候选。Zed/VSCode 里 Shift+Enter 只换行（把菜单收掉）。
+    #[gpui::test]
+    fn shift_enter_while_completion_visible_inserts_newline(cx: &mut gpui::TestAppContext) {
+        let (_editor, input, cx) = completion_key_fixture(cx, true);
+        cx.simulate_keystrokes("shift-enter");
+
+        let text = input.read_with(cx, |state, _| state.text().to_string());
+        assert_eq!(
+            text, "pri\n",
+            "Shift+Enter 必须换行，不能把候选插进来（实际文本 {text:?}）"
+        );
+        assert!(
+            input.read_with(cx, |state, _| state.completion_menu().is_none()),
+            "换行后补全菜单必须收起"
         );
     }
 

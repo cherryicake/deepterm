@@ -115,6 +115,13 @@ actions!(
         Escape,
         Search,
         SearchPrevious,
+        /// 换行（Shift+Enter）。
+        ///
+        /// 不能复用 [`Enter`]：补全菜单可见时 `enter` 归补全确认，而
+        /// Shift+Enter 的语义是「换行并把菜单收掉」（Zed 的
+        /// `editor::Newline` 同款）。两者必须是不同的 action，否则
+        /// 「想换行却插入候选」无法避免。
+        Newline,
         ToggleComment,
         ToggleSoftWrap,
         MoveLineUp,
@@ -603,6 +610,15 @@ pub struct InputState {
     /// parses carry the version they were started for; mismatches are
     /// discarded (prevents stale-tree flicker while typing).
     pub(crate) text_version: u64,
+    /// 最近一次文本变化是否来自**用户键入**（含 IME 组字、退格/删除），
+    /// 而不是程序化编辑（粘贴、撤销/重做、格式化、接受补全、文件重载）。
+    ///
+    /// 自动补全只应在用户打字时弹出。VSCode 的 quick suggestions 与 Zed 的
+    /// `trigger_completion_on_input` 都由输入事件驱动；粘贴/撤销后弹窗属于
+    /// 「时机不对」。四条会改写文本并 `bump_text_version` 的路径都要维护它，
+    /// 见 [`Self::replace_text_in_range_inner`] / [`Self::set_text`] /
+    /// [`Self::replace_and_mark_text_in_range`] / [`Self::apply_completion`]。
+    pub(crate) last_edit_from_input: bool,
     /// Extra empty rows below the last line the editor can scroll into.
     /// See [`Self::scroll_beyond_last_line`].
     pub(crate) scroll_beyond_last_line: Option<usize>,
@@ -628,7 +644,18 @@ pub struct InputState {
     /// 当前 hover 请求的目标字符偏移；见 [`Self::hover_offset`]。
     hover_offset: Option<usize>,
     /// 当前补全请求代号；见 [`Self::completion_request_generation`]。
+    ///
+    /// 只用于**发请求前**的防抖校验（旧任务醒来后发现已有更新的任务，
+    /// 就不再发请求）。响应是否过期由 `completion_session` 判断：输入过程
+    /// 中每敲一个字符都会抬代号，但同一轮的响应仍然有效，不能因此丢弃。
     completion_request_generation: u64,
+    /// 补全「会话」代号：显式收起（Esc/确认/切 tab/失焦/粘贴/撤销）时抬升。
+    ///
+    /// 与 `completion_request_generation` 分开的原因：连续输入会不断发起
+    /// 新请求，若响应也按请求代号校验，快速打字时每个响应都会被下一个
+    /// 按键作废，菜单要等用户停手才出现。会话代号只在用户**真正结束**
+    /// 这次补全时变化，配合「同一个词」判定，晚到的响应仍可安全使用。
+    completion_session: u64,
     /// 进行中的 `$/progress` 令牌表（服务器可同时开多个）。
     lsp_progress: crate::lsp::status::ProgressTracker,
     /// 已应用诊断对应的文档版本（`publishDiagnostics.version`）。
@@ -832,6 +859,7 @@ impl InputState {
             hover_request_generation: 0,
             hover_offset: None,
             completion_request_generation: 0,
+            completion_session: 0,
             lsp_progress: crate::lsp::status::ProgressTracker::default(),
             hover_popover: None,
             pending_hover: None,
@@ -848,6 +876,7 @@ impl InputState {
             completion_anchor: None,
             completion_menu: None,
             completion_accept_requested: false,
+            last_edit_from_input: false,
             _pending_update: false,
             cursor_line_end_affinity: false,
             cursor_shape: CursorShape::default(),
@@ -1251,6 +1280,8 @@ impl InputState {
         let text: SharedString = text.into();
         self.text = Rope::from(text.as_ref());
         self.bump_text_version();
+        // 整体替换是程序化编辑（文件加载/切标签/重载）：自动补全不应因此弹出。
+        self.last_edit_from_input = false;
         if self.mode.is_single_line() {
             self.selected_range = (self.text.len()..self.text.len()).into();
         } else {
@@ -3185,6 +3216,28 @@ impl InputState {
         });
     }
 
+    /// 插入换行（Shift+Enter）。
+    ///
+    /// 与 [`Self::enter`] 分开：补全菜单可见时 Enter 归补全确认，而
+    /// Shift+Enter 的语义始终是「换行并收起菜单」（Zed 的
+    /// `editor::Newline` 同款）。共用 Enter 会重演「想换行却插入候选」。
+    ///
+    /// 单行输入里换行没有意义：`cx.propagate()` 放行，让外层（对话框、
+    /// 查找面板）决定语义。
+    pub(crate) fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mode.is_multi_line() {
+            cx.propagate();
+            return;
+        }
+        if self.mode.is_code_editor() {
+            self.enter_with_smart_indent(window, cx);
+        } else {
+            self.replace_text_in_range_silent(None, "\n", window, cx);
+        }
+        self.pause_blink_cursor(cx);
+        cx.emit(InputEvent::PressEnter { secondary: false });
+    }
+
     /// 代码编辑器中 Tab / Shift+Tab 的缩进单元由 [`Self::tab_size`] 决定：
     /// 默认 [`TabSize::default`]（4 空格，与 Zed 一致），Makefile 等对
     /// 制表符敏感的文件可切成 [`TabSize::HARD_TABS`]。
@@ -3351,6 +3404,21 @@ impl InputState {
             self.unmark_text(window, cx);
         }
 
+        // Esc 先收起 hover 浮层（对照 Zed 的 `editor::Cancel`：它开头的
+        // `dismiss_menus_and_popups` 里就有 `hide_hover`）。
+        //
+        // 没有这一步时，鼠标 hover 出来的卡片只能靠「点别处」或「移开鼠标」
+        // 收掉：用户已经在看 Esc 这个「取消」键了，卡片却纹丝不动。
+        if self.hover_popover.is_some() {
+            self.clear_hover_popover();
+            self.cancel_hover_hide();
+            self.set_hover_keyboard_takeover(false);
+            cx.notify();
+            // 这一层被消费掉：不要再退出 vim Insert / 清选区。
+            cx.stop_propagation();
+            return;
+        }
+
         if self.clean_on_escape {
             return self.clean(window, cx);
         }
@@ -3510,6 +3578,17 @@ impl InputState {
         let old_offset = self.scroll_handle.offset();
         self.update_scroll_offset(Some(old_offset + delta), cx);
 
+        // 滚轮真的滚动了视口 → 收起 hover 卡片（它锚在文本偏移上，滚动后
+        // 会飘到与鼠标无关的位置）。对照 Zed `set_scroll_position_taking_display_map`
+        // 开头的 `hide_hover`。
+        //
+        // 指针在卡片上时上面已经 `return`（交给卡片自己滚），所以这里不会
+        // 把「用户正在读的那张卡片」误收。
+        if old_offset != self.scroll_handle.offset() && self.hover_popover.is_some() {
+            self.clear_hover_popover();
+            self.cancel_hover_hide();
+        }
+
         // Only stop propagation if the offset actually changed
         if self.scroll_handle.offset() != old_offset {
             cx.stop_propagation();
@@ -3550,6 +3629,16 @@ impl InputState {
         // 只有真的挪动了才需要重绘：钳制后的偏移与原来相同是常态（例如已经
         // 停在顶部还在往上滚），这种情况下没必要再请求一帧。
         let changed = offset != previous;
+        // 视口滚动了 → 收起 hover 卡片：卡片锚的是文本偏移，位置由当前帧的
+        // 行布局换算；滚动后它会飘到一个与鼠标无关的位置上。
+        //
+        // 对照 Zed：`set_scroll_position_taking_display_map` /
+        // `set_scroll_anchor` 都先调 `hide_hover`。
+        //
+        // **但「光标跟随」不算**：`element.rs` 每帧 prepaint 都会拿
+        // `cursor_scroll_offset` 调进来，那是布局结果、不是用户滚动。若一并
+        // 收起，卡片刚出现就会被下一帧自己擦掉。所以由 `scroll_to` 在用户
+        // 真的移动光标/滚动时显式收起（见 `move_to` 与 `on_scroll_wheel`）。
         if changed {
             cx.notify();
         }
@@ -4218,6 +4307,14 @@ impl InputState {
         self.clear_completion_menu();
         self.clear_pending_completions();
         self.completion_request_generation = self.completion_request_generation.wrapping_add(1);
+        // 抬会话代号：失焦前发出的请求不能再把菜单弹回来。
+        self.bump_completion_session();
+
+        // hover 卡片同理：失焦后它没有任何东西再驱动它收起（鼠标移开也
+        // 不再产生本编辑器的 mouse_move）。对照 Zed `handle_blur`：
+        // `if !self.hover_state.focused(window, cx) { hide_hover(self, cx); }`
+        // ——卡片没被键盘接管时直接收。
+        self.clear_hover_popover();
 
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.stop(cx);
@@ -4470,6 +4567,12 @@ impl InputState {
         if self.disabled {
             return;
         }
+
+        // 只有真实输入路径（键入、退格/删除、IME）才允许自动补全。
+        // `replace_text_in_range_silent` 的调用方（粘贴、撤销/重做、缩进、
+        // 程序化替换）传入 `allow_auto_pair = false`，Editor 的观察者据此
+        // 跳过自动请求，避免「粘贴/撤销后弹窗突然出现」。
+        self.last_edit_from_input = allow_auto_pair;
 
         self.pause_blink_cursor(cx);
 
@@ -4741,6 +4844,9 @@ impl EntityInputHandler for InputState {
         if self.disabled {
             return;
         }
+
+        // IME 组字是用户输入：自动补全应当跟随。
+        self.last_edit_from_input = true;
 
         let range = range_utf16
             .as_ref()

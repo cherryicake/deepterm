@@ -10,7 +10,10 @@
       "delete": "editor::Delete",
       "shift-delete": "editor::Delete",
       "enter": ["editor::Enter", {"secondary": false}],
-      "shift-enter": "editor::SearchPrevious",
+      // Shift+Enter **换行**，不是补全确认：补全可见时「想换行却插入候选」
+      // 正是它以前的毛病。查找面板把它解释成「上一个匹配」（见
+      // `SearchPanel::on_action_newline`，单行输入会把 Newline 放行上去）。
+      "shift-enter": "editor::Newline",
       "secondary-enter": ["editor::Enter", {"secondary": true}],
       "escape": "editor::Escape",
       "up": "editor::MoveUp",

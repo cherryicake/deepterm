@@ -640,7 +640,7 @@ impl HoverState {
                     // 建 markdown 实体（会再借一次 state），所以先把 rope 克隆
                     // 出来断开借用。
                     let snapshot = state.text().clone();
-                    let info = hover_info(&snapshot, &hover, cx);
+                    let info = hover_info(&snapshot, &hover, offset, cx);
                     // 结果先落进 `InputState` 的槽，由 Editor 取走
                     // （后台任务拿不到 `Editor` 上的 `HoverState`）。
                     // 偏移一起存：取出时必须用它当锚点。
@@ -910,24 +910,35 @@ pub fn render_hover_card(
     // [`HoverInfo::scroll_bar_state`]。
     let scroll_handle = info.scroll_handle.clone();
     let scroll_bar_state = info.scroll_bar_state.clone();
-    let body = div().flex().flex_col().w_full().children(
-        info.markdown
-            .as_ref()
-            .map(|md| {
-                let style = crate::editor::markdown::MarkdownStyle::hover_style(
-                    window,
-                    cx,
-                    code_font.clone(),
-                );
-                crate::editor::markdown::Markdown::render_items_inline(md.clone(), style, cx)
-            })
-            .unwrap_or_default()
-            .into_iter()
-            // 每个条目 `flex_shrink_0`：卡片有 `max_h`，flex 子项默认
-            // `flex_shrink: 1`，内容超高时会被压扁 —— 行高塌陷就是之前
-            // 「多行字符叠在一起」的直接原因。
-            .map(|item| div().flex_shrink_0().w_full().child(item)),
-    );
+    let body = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        // `body` 是滚动容器的直接子项，本身也是 flex item。卡片高度被
+        // `max_h` 钳到 320 后，默认 `flex_shrink: 1` 会把它压成**可视高度**，
+        // 里面的条目虽然 `flex_shrink_0`，却已经溢出到 `body` 之外。而 GPUI
+        // 的滚动内容尺寸只看**直接子项**的 bounds（`div.rs::prepaint` 的
+        // `content_size`），`max_offset` 于是停在被压扁的 `body` 底边 ——
+        // 用户看到的就是「最后几行不渲染、向下滚也到不了」。
+        .flex_shrink_0()
+        .children(
+            info.markdown
+                .as_ref()
+                .map(|md| {
+                    let style = crate::editor::markdown::MarkdownStyle::hover_style(
+                        window,
+                        cx,
+                        code_font.clone(),
+                    );
+                    crate::editor::markdown::Markdown::render_items_inline(md.clone(), style, cx)
+                })
+                .unwrap_or_default()
+                .into_iter()
+                // 每个条目 `flex_shrink_0`：卡片有 `max_h`，flex 子项默认
+                // `flex_shrink: 1`，内容超高时会被压扁 —— 行高塌陷就是之前
+                // 「多行字符叠在一起」的直接原因。
+                .map(|item| div().flex_shrink_0().w_full().child(item)),
+        );
 
     // 滚动容器（卡片内层）。`overflow_y_scroll` **不能**再直接挂在下面的卡片
     // 根节点上：gpui 把滚动容器的**全部**子元素（含 absolute 定位的覆盖层）
@@ -1123,7 +1134,10 @@ impl HoverInfo {
 ///
 /// markdown 实体在这里**一次性**建好（后台任务里），绘制阶段只做排版。
 /// `cx` 是 `&mut App`：需要它来 `cx.new` 出 markdown 实体。
-pub fn hover_info(rope: &Rope, hover: &lsp_types::Hover, cx: &mut App) -> HoverInfo {
+///
+/// `offset` 是请求 hover 的字节偏移，用来在服务器没给 `range` 时算一个
+/// fallback 命中区间（见 [`hover_display_range`]）。
+pub fn hover_info(rope: &Rope, hover: &lsp_types::Hover, offset: usize, cx: &mut App) -> HoverInfo {
     let contents = hover_contents(hover);
     // 纯空白就别建 markdown 实体了：`Markdown::new` 会跑一遍解析，
     // 而这种结果绘制时本来就会被丢掉。
@@ -1135,9 +1149,45 @@ pub fn hover_info(rope: &Rope, hover: &lsp_types::Hover, cx: &mut App) -> HoverI
     };
     HoverInfo {
         contents,
-        range: features::hover_range(rope, hover),
+        range: hover_display_range(rope, hover, offset),
         markdown,
         scroll_handle: gpui::ScrollHandle::new(),
         scroll_bar_state: cx.new(|_| ScrollBarState::default()),
     }
+}
+
+/// 卡片「覆盖」的源区间：优先用服务器给的 `range`，否则退回一个词区间。
+///
+/// 对照 Zed `hover_popover.rs::fallback_hover_range`：只有部分服务器会在
+/// Hover 响应里带 `range`，rust-analyzer 多数情况下**不带**。Zed 因此用
+/// 「光标处的词（或语法祖先节点）」兜底，供 `same_info_hover` 判断「鼠标还
+/// 在不在同一张卡片上」。
+///
+/// 少了这个兜底会怎样：`hover_popover_covers` 只剩 `anchor == offset` 一条，
+/// 而锚点是「鼠标所在字符」的精确偏移 —— 鼠标在同一个标识符里稍微挪一格，
+/// 就判成「换了一个符号」：旧卡片先被收起、再发一次请求、重新弹出。
+/// 用户看到的就是**卡片在同一个词上闪烁**。
+///
+/// 标点返回空区间（`offset..offset`）：Zed 同样如此（`CharKind::Punctuation`
+/// 直接返回 `anchor..anchor`），因为标点没有「符号区间」可言。
+fn hover_display_range(
+    rope: &Rope,
+    hover: &lsp_types::Hover,
+    offset: usize,
+) -> Option<Range<usize>> {
+    if let Some(range) = features::hover_range(rope, hover) {
+        return Some(range);
+    }
+    let offset = offset.min(rope.len());
+    let word = crate::components::input::word_range_at(rope, offset).or_else(|| {
+        // 光标正好停在词尾（`alpha|`）时 `word_range_at` 仍能命中；
+        // 停在**词首前**（`|alpha`）也能命中。都不行就看光标前一个字符，
+        // 与 `features::word_range_before` 的口径一致。
+        if offset == 0 {
+            None
+        } else {
+            crate::components::input::word_range_at(rope, offset - 1)
+        }
+    })?;
+    Some(word)
 }

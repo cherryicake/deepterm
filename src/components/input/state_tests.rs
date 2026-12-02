@@ -888,6 +888,9 @@ fn pending_completion_is_drained_exactly_once(cx: &mut gpui::TestAppContext) {
             lsp_types::Position::new(0, 0),
             state.cursor(),
             version,
+            state.completion_word_start(),
+            state.completion_session(),
+            1,
             lsp_types::Url::parse("file:///a.rs").unwrap(),
             false,
         );
@@ -951,11 +954,17 @@ fn pending_completion_is_dropped_once_cursor_moved(cx: &mut gpui::TestAppContext
             ..Default::default()
         };
         let version = state.text_version();
+        // 请求偏移在文本末尾之后：`word_range_before` 会钳到文本长度，
+        // 所以词起点仍是当前光标前的空词起点。
+        let word_start = state.completion_word_start();
         state.set_pending_completions_from_request(
             vec![item],
             lsp_types::Position::new(0, 3),
             requested_at,
             version,
+            word_start,
+            state.completion_session(),
+            1,
             lsp_types::Url::parse("file:///a.rs").unwrap(),
             false,
         );
@@ -965,6 +974,188 @@ fn pending_completion_is_dropped_once_cursor_moved(cx: &mut gpui::TestAppContext
     assert!(
         taken.is_none(),
         "光标已从 {requested_at} 移开，过期候选必须丢弃（否则菜单内容与光标处不匹配）"
+    );
+}
+
+/// 用户继续敲同一个词时，晚到的响应仍然有效（这是「打字时弹窗不出现」的根因）。
+///
+/// 旧实现要求光标与文本版本**完全相等**，于是快速打字时几乎每个响应都会被
+/// 下一个按键作废，菜单要等停手才出现。现在只要还在同一个词里、且文本变化
+/// 来自用户输入，响应就可用；替换区间由 `install` 平移到当前光标。
+#[gpui::test]
+fn pending_completion_survives_typing_in_the_same_word(cx: &mut gpui::TestAppContext) {
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).code_editor("rust"));
+        *cell.borrow_mut() = Some(input.clone());
+        struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        Host(input)
+    });
+    let input = cell.into_inner().unwrap();
+
+    // 请求发在 `pri|`。
+    input.update(cx, |state, cx| {
+        state.set_text("pri", cx);
+        state.selected_range = (3..3).into();
+    });
+    let requested = input.update(cx, |state, _| {
+        (
+            state.cursor(),
+            state.text_version(),
+            state.completion_word_start(),
+            state.completion_session(),
+        )
+    });
+    input.update(cx, |state, _| {
+        state.set_pending_completions_from_request(
+            vec![lsp_types::CompletionItem {
+                label: "println".into(),
+                ..Default::default()
+            }],
+            lsp_types::Position::new(0, 3),
+            requested.0,
+            requested.1,
+            requested.2,
+            requested.3,
+            1,
+            lsp_types::Url::parse("file:///a.rs").unwrap(),
+            false,
+        );
+    });
+
+    // 响应到达前用户又敲了一个 `n`：`prin|`，词起点没变。
+    //
+    // 必须走 `EntityInputHandler::replace_text_in_range`（真实键入路径，
+    // `last_edit_from_input = true`）；`replace_text_in_range_silent` 是
+    // 程序化编辑，晚到响应本就该被拒（见下一个用例）。
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(state, None, "n", window, cx);
+        });
+    });
+    let taken = input.update(cx, |state, _| state.take_pending_completions());
+    let taken = taken.expect("同一词内继续键入时，晚到的响应仍然有效");
+    assert_eq!(taken.cursor_offset, requested.0, "必须带回请求时的偏移");
+    assert_eq!(taken.word_start, requested.2);
+}
+
+/// 敲下 `.` 之后，旧上下文的响应必须被丢弃（不能拿 `foo` 的候选当成员名）。
+#[gpui::test]
+fn pending_completion_rejected_after_context_character(cx: &mut gpui::TestAppContext) {
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).code_editor("rust"));
+        *cell.borrow_mut() = Some(input.clone());
+        struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        Host(input)
+    });
+    let input = cell.into_inner().unwrap();
+
+    input.update(cx, |state, cx| {
+        state.set_text("foo", cx);
+        state.selected_range = (3..3).into();
+    });
+    let requested = input.update(cx, |state, _| {
+        (
+            state.cursor(),
+            state.text_version(),
+            state.completion_word_start(),
+            state.completion_session(),
+        )
+    });
+    input.update(cx, |state, _| {
+        state.set_pending_completions_from_request(
+            vec![lsp_types::CompletionItem {
+                label: "foo_bar".into(),
+                ..Default::default()
+            }],
+            lsp_types::Position::new(0, 3),
+            requested.0,
+            requested.1,
+            requested.2,
+            requested.3,
+            1,
+            lsp_types::Url::parse("file:///a.rs").unwrap(),
+            false,
+        );
+    });
+
+    // 敲下 `.`：词起点移到点之后，旧候选属于上一个上下文。
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(state, None, ".", window, cx);
+        });
+    });
+    assert!(
+        input
+            .update(cx, |state, _| state.take_pending_completions())
+            .is_none(),
+        "敲下 `.` 后，上一个上下文的候选必须丢弃（否则会按成员名过滤出错误结果）"
+    );
+}
+
+/// Esc 收起草稿后，在飞响应不得再把菜单弹回来。
+#[gpui::test]
+fn pending_completion_rejected_after_session_bump(cx: &mut gpui::TestAppContext) {
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).code_editor("rust"));
+        *cell.borrow_mut() = Some(input.clone());
+        struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        Host(input)
+    });
+    let input = cell.into_inner().unwrap();
+
+    input.update(cx, |state, cx| {
+        state.set_text("pri", cx);
+        state.selected_range = (3..3).into();
+    });
+    let requested = input.update(cx, |state, _| {
+        (
+            state.cursor(),
+            state.text_version(),
+            state.completion_word_start(),
+            state.completion_session(),
+        )
+    });
+    input.update(cx, |state, _| {
+        state.set_pending_completions_from_request(
+            vec![lsp_types::CompletionItem {
+                label: "println".into(),
+                ..Default::default()
+            }],
+            lsp_types::Position::new(0, 3),
+            requested.0,
+            requested.1,
+            requested.2,
+            requested.3,
+            1,
+            lsp_types::Url::parse("file:///a.rs").unwrap(),
+            false,
+        );
+        // Esc / 确认 / 切 tab：抬会话代号。
+        state.bump_completion_session();
+    });
+    assert!(
+        input
+            .update(cx, |state, _| state.take_pending_completions())
+            .is_none(),
+        "会话代号变了以后，在飞响应必须作废（否则 Esc 后菜单自己弹回来）"
     );
 }
 
@@ -999,6 +1190,9 @@ fn pending_completion_reports_the_offset_it_was_requested_at(cx: &mut gpui::Test
             lsp_types::Position::new(0, 7),
             requested_at,
             version,
+            state.completion_word_start(),
+            state.completion_session(),
+            1,
             lsp_types::Url::parse("file:///a.rs").unwrap(),
             false,
         );
@@ -1528,4 +1722,101 @@ fn text_equals_does_not_copy_the_document(cx: &mut gpui::TestAppContext) {
             doc.len()
         );
     });
+}
+
+// ==================== hover 浮层的显示/消失判定 ====================
+
+/// 建一个带 hover 卡片的编辑器（focus 与否由调用方决定）。
+fn hover_fixture(
+    cx: &mut gpui::TestAppContext,
+) -> (gpui::Entity<InputState>, &mut gpui::VisualTestContext) {
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).code_editor("rust"));
+        input.update(cx, |state, cx| {
+            state.set_text("fn main() {\n    let alpha = 1;\n}\n", cx);
+            state.selected_range = (0..0).into();
+        });
+        *cell.borrow_mut() = Some(input.clone());
+        struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+        Host(input)
+    });
+    let input = cell.into_inner().unwrap();
+    input.update(cx, |state, cx| {
+        state.set_hover_popover(
+            12,
+            crate::editor::hover::HoverInfo::from_plain_text("let alpha: i32", cx),
+        );
+    });
+    (input, cx)
+}
+
+/// Esc 必须先收起 hover 卡片（对照 Zed `Cancel` 的 `dismiss_menus_and_popups`）。
+///
+/// 回归：之前 Esc 完全不碰 hover，鼠标 hover 出来的卡片只能靠点别处或移开
+/// 鼠标收掉 —— 用户按「取消」却什么反应都没有。
+#[gpui::test]
+fn escape_hides_hover_popover(cx: &mut gpui::TestAppContext) {
+    let (input, cx) = hover_fixture(cx);
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.escape(&Escape, window, cx);
+        });
+    });
+    assert!(
+        input.read_with(cx, |state, _| state.hover_popover().is_none()),
+        "Esc 必须收起 hover 卡片"
+    );
+}
+
+/// 光标移动收起卡片（对照 Zed `set_selection` 里的 `hide_hover`）。
+#[gpui::test]
+fn moving_cursor_hides_hover_popover(cx: &mut gpui::TestAppContext) {
+    let (input, cx) = hover_fixture(cx);
+    // 移到文末：位置确实变了。
+    cx.update(|_window, cx| {
+        input.update(cx, |state, cx| {
+            let end = state.text().len();
+            state.move_to(end, None, cx);
+        });
+    });
+    assert!(
+        input.read_with(cx, |state, _| state.hover_popover().is_none()),
+        "光标移动后 hover 卡片必须收起（否则它停在一个与光标无关的位置）"
+    );
+}
+
+/// 光标**没动**时不能收：`MoveLeft` 在行首被原样调用不该打掉卡片。
+#[gpui::test]
+fn move_without_position_change_keeps_hover_popover(cx: &mut gpui::TestAppContext) {
+    let (input, cx) = hover_fixture(cx);
+    cx.update(|_window, cx| {
+        input.update(cx, |state, cx| {
+            state.move_to(0, None, cx);
+        });
+    });
+    assert!(
+        input.read_with(cx, |state, _| state.hover_popover().is_some()),
+        "光标位置没变时不该收起卡片"
+    );
+}
+
+/// 失焦收起卡片（对照 Zed `handle_blur` 的 `hide_hover`）。
+#[gpui::test]
+fn blur_hides_hover_popover(cx: &mut gpui::TestAppContext) {
+    let (input, cx) = hover_fixture(cx);
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.on_blur(window, cx);
+        });
+    });
+    assert!(
+        input.read_with(cx, |state, _| state.hover_popover().is_none()),
+        "失焦后 hover 卡片必须收起（否则会一直悬在窗口上）"
+    );
 }

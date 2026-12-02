@@ -288,7 +288,8 @@ mod tests {
             );
             assert_eq!(
                 resolve(cx, "shift-enter").as_deref(),
-                Some("editor_panel::CompletionConfirm")
+                Some("editor::Newline"),
+                "Shift+Enter 是换行，不是补全确认（否则「想换行」会误插候选）"
             );
             assert_eq!(
                 resolve(cx, "alt-z").as_deref(),

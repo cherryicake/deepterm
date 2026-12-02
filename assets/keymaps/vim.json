@@ -79,6 +79,14 @@
       "shift-y": "vim::YankLine",
       "o": "vim::OpenLineBelow",
       "shift-o": "vim::OpenLineAbove",
+      // `K` = hover 文档（Zed 同键）。**只能**放在 normal 段：`EditorPanel`
+      // 深度上的裸 `K` 会在 Insert 模式与不开 vim 时把用户输入的 K 吃掉
+      // （gpui/macOS 绑定命中即 stop_propagation）。
+      //
+      // 注意命名空间是 `editor_panel`（本仓的 LSP 快捷键都注册在这里，
+      // 见 `Editor::init`）；写成 `editor::Hover` 会是一个未注册的 action，
+      // 被键位表解析静默丢弃。
+      "shift-k": "editor_panel::Hover",
       "~": "vim::ToggleCase",
       "^": "vim::FirstNonWhitespace",
       "_": "vim::FirstNonWhitespaceDown",
