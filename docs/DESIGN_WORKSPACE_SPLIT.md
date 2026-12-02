@@ -192,7 +192,12 @@ pub mod render;   // 只有 GUI 需要：GPU 图集与布局
 | `cargo clippy --workspace --all-targets` | 0 error |
 | `cargo fmt --all --check` | 通过 |
 | `cargo tree -p daemon \| grep -E "gpui\|fontconfig\|x11\|wayland"` | **0 命中** |
-| **`cargo build --release -p daemon --bin deepcore --target x86_64-unknown-linux-musl`** | **成功**（1m 22s，18 MB，`static-pie`，无 `NEEDED`） |
+| **`cargo build --release -p daemon --bin deepcore --target x86_64-unknown-linux-musl`** | **成功**（1m 22s，14.9 MB，`statically linked`，无 `INTERP`/`NEEDED`） |
+
+> 这里一度写的是「18 MB，`static-pie`，无 `NEEDED`」，并把它当成了成功证据。
+> 那是错的：`static-pie` 带 `INTERP` 段，运行时要找 `/lib/ld-musl-*.so.1`，
+> 在干净的远端服务器上直接 SIGSEGV（exit 139）。「无 NEEDED」只是说明它
+> 没有动态**库**依赖，完全没覆盖 loader 这一层。详见 §7。
 
 最后一行是这次重构的全部意义所在。
 
@@ -233,7 +238,69 @@ GUI 与 core 必须成对产出才能工作，默认值就该反映这一点。
 `src/lib.rs` 也从 2094 行降到 ~170 行：`AppWindow` 的 1.9k 行实现搬到
 `src/workspace/app_window.rs`。
 
-## 8. 遗留
+## 8. release 流水线的三个断链
+
+拆分让 `deepcore` 第一次能真正构建出来，但也把发布链路上三个互相掩盖的
+问题暴露了出来。它们**都不是重构引入的**，只是此前 core 构建失败得早，
+后面的问题没机会显形。
+
+### 8.1 Windows 安装包缺 `deepcore.exe`
+
+`windows/deepterm.iss` 把 `deepterm.exe` 与 `deepcore.exe` 都装进 `{app}`
+（客户端按「与自身同目录」找 core），但 workflow 只跑了
+`cargo build --bin deepterm`，ISCC 因找不到源文件而失败。
+`v0.1.0` / `v0.1.1` 都是这个原因。
+
+### 8.2 任一安装包失败会跳过整个发布
+
+`release.needs: [build, core]`——`build` 是 macOS/Linux/Windows 矩阵
+job，Windows 一挂，`Publish Release` 就被跳过，**即使另外两个平台已经
+构建成功**。core 决定远端终端能否活过窗口关闭，优先级高于安装包，
+已改为 `needs: [core]`。
+
+### 8.3 `deepcore` 是 static-pie，装上就段错误
+
+这是最隐蔽的一个。stable rustc 对 `x86_64-unknown-linux-musl` 默认产出
+**static-pie**：
+
+```
+INTERP  0x2a8  /lib/ld-musl-x86_64.so.1     ← 有
+NEEDED  (空)                                 ← 无
+```
+
+CI 原来的检查只 `grep NEEDED`，所以一路绿灯；但它带 `INTERP` 段，运行
+时仍要找一个 musl loader，干净的远端服务器上没有就直接 SIGSEGV
+（exit 139）。我在真实远端实测确认了这一点。
+
+修复绕了两圈，值得记下来：
+
+- 第一次加 `RUSTFLAGS="-C target-feature=+crt-static"` —— **无效**。
+  x86_64-musl 的 target spec 里 `crt-static-default` 本来就是 true，
+  所以它是 no-op：编译参数没变，`rust-cache` 缓存的旧 static-pie 被
+  原样复用。当时 aarch64 通过、x86_64 失败，正是因为
+  `static-position-independent-executables` 只在 x86_64-musl 为 true。
+- 第二次加 `-C relocation-model=static` —— 有效。它**改变**了编译参数
+  （强制重编，绕开缓存），并从根上消掉 INTERP。
+
+同时把检查改成两条都查，并加了一条**运行时冒烟测试**（同架构才跑）：
+
+```bash
+readelf -d "$binary" | grep -q NEEDED   # 动态库依赖
+readelf -l "$binary" | grep -q INTERP   # 解释器/loader
+"./$binary" --version                    # 真跑一次
+```
+
+静态检查能看出链接形式，但只有真跑一次才能证明它没坏——上一版产物正是
+通过了所有 `readelf` 检查，却在实际机器上段错误的。
+
+最终产物（远端实测）：
+
+```
+statically linked      INTERP=0   NEEDED=0   (no dynamic section)
+14.9 MB                deepcore 0.1.2        ← 正常运行
+```
+
+## 9. 遗留
 
 - `crates/support/src/wsl.rs` 里 `#[cfg(windows)] #[test] translated_unc_path_is_actually_browsable`
   原本还断言「文件树能枚举该 UNC 路径」，那需要 `file_manager`（GUI 侧）。
