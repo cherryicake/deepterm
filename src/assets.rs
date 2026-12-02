@@ -646,3 +646,21 @@ pub fn file_icon(path: &Path) -> Option<Icon> {
 pub fn file_icon_or_default(path: &Path) -> Icon {
     file_icon(path).unwrap_or(Icon::File)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// agent 的程序表把图标路径当数据返回，真正的 SVG 由本 crate 的
+    /// rust-embed 打包。两边分属不同 crate，必须在这里做交叉校验：
+    /// 表里新增一个程序却忘了放图标，UI 上会变成空方块。
+    #[test]
+    fn every_program_icon_is_embedded() {
+        for (key, icon) in crate::programs::builtin_icon_paths() {
+            assert!(
+                Assets::get(icon).is_some(),
+                "{key}: {icon} 不在 rust-embed 资产里"
+            );
+        }
+    }
+}

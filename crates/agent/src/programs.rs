@@ -1,9 +1,9 @@
 //! 「终端里跑的是什么」：名称、图标与方块底色。
 //!
 //! 移植自 herdr-app 的 `src/programs.rs` 与 `defaults/programs.json`：同一张表、
-//! 同一套判定顺序、同一套配色语义。表内置在 `assets/programs.json`，图标内置在
-//! `assets/icons/programs/`，运行期不读用户文件（deepterm 没有 mod / home 概念，
-//! 也不会把图标写到磁盘）。
+//! 同一套判定顺序、同一套配色语义。表内置在 `crates/agent/assets/programs.json`；
+//! 图标路径指向主 crate 的 `assets/icons/programs/`，由主 crate 的 rust-embed
+//! 打包。运行期不读用户文件（deepterm 没有 mod / home 概念，也不会把图标写到磁盘）。
 //!
 //! 判定顺序（与 herdr 一致，见 [`resolve`]）：
 //!
@@ -95,6 +95,19 @@ static TABLE: LazyLock<Table> =
 /// 命令行（越完整判定越准；只有进程名也能用）。
 pub fn of(app: Option<&str>, argv: &[String]) -> Program {
     resolve(&TABLE, app, argv)
+}
+
+/// 内置程序表的图标路径（`icons/programs/xxx.svg`）。
+///
+/// 图标资产住在主 crate 的 `assets/icons`，程序表住在 agent。主 crate 用
+/// 这个接口校验每个路径都真的被 rust-embed 打包——否则表里新增程序却忘了
+/// 放图标，UI 上会变成「方块语义正确、图形空掉」。
+pub fn builtin_icon_paths() -> Vec<(&'static str, &'static str)> {
+    TABLE
+        .programs
+        .iter()
+        .filter_map(|(key, entry)| entry.icon.as_deref().map(|icon| (key.as_str(), icon)))
+        .collect()
 }
 
 /// 前台程序是否是这张表**认识**的程序（含 shell、agent 与普通程序）。
@@ -311,22 +324,20 @@ mod tests {
         assert!(colors.len() > 1);
     }
 
-    /// 表里每个条目都必须有图标，且图标文件真的在 assets 里——
-    /// herdr 用 `every_entry_has_its_icon` 守这条，漏一个图标会在 UI 上
-    /// 变成「方块语义正确、图形空掉」。
+    /// 表里每个条目都必须有图标路径。文件是否存在由主 crate 的
+    /// `every_program_icon_is_embedded` 校验——图标资产属于主 crate，
+    /// agent 不应反向读取 `../../assets`。
     #[test]
-    fn every_entry_has_its_icon() {
+    fn every_entry_has_an_icon() {
         for (key, entry) in &TABLE.programs {
             let icon = entry
                 .icon
                 .as_deref()
                 .unwrap_or_else(|| panic!("{key} 没有图标"));
-            let file = icon.strip_prefix("icons/").unwrap_or(icon);
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("assets")
-                .join("icons")
-                .join(file);
-            assert!(path.is_file(), "{key}: {icon} 不在 assets 里（{path:?}）");
+            assert!(
+                icon.starts_with("icons/"),
+                "{key}: 图标路径应以 icons/ 开头（{icon}）"
+            );
         }
     }
 

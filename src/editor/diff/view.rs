@@ -2386,7 +2386,7 @@ mod render_tests {
         cx.update(|cx| {
             crate::settings::SettingsStore::init_for_test(cx);
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let old: String = (1..=400).map(|i| format!("line {i}\n")).collect();
         let new = old
@@ -2463,7 +2463,7 @@ mod render_tests {
         cx.update(|cx| {
             crate::settings::SettingsStore::init_for_test(cx);
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let old = "fn main() {\n\n\tlet a = 1;\n\t// 中文注释\n\n}\n";
         let new = "fn main() {\n\n\tlet a = 2;\n\t// 中文注释，改了\n\n}";
@@ -2842,7 +2842,7 @@ mod layout_tests {
     fn init(cx: &mut App) {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
     }
 
     /// A temp repo with `head` committed and `worktree` written, so the view can load it.
@@ -3048,7 +3048,7 @@ mod visual_tests {
     fn init(cx: &mut App) {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
     }
 
     fn repo_with(head: &str, worktree: &str) -> (std::path::PathBuf, GitRepository) {

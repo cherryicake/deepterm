@@ -84,9 +84,9 @@ mod ffi {
 
     /// 返回当前进程 `phys_footprint`（字节）。失败时返回 `None`。
     pub fn phys_footprint() -> Option<u64> {
-        // SAFETY:task_info 是纯查询 API；传入了正确的结构指针与计数。
-        // mach_task_self() 返回当前任务的 send right，生命周期为进程级。
         let mut info = TaskVmInfo::default();
+        // SAFETY: task_info 是纯查询 API；传入了正确的结构指针与计数。
+        // mach_task_self() 返回当前任务的 send right，生命周期为进程级。
         let kr = unsafe {
             task_info(mach_task_self(), TASK_VM_INFO, &mut info, &mut {
                 TASK_VM_INFO_COUNT
@@ -190,6 +190,8 @@ pub struct CountingAllocator<A> {
     pub inner: A,
 }
 
+// SAFETY: 这是对 `GlobalAlloc` 的纯装饰：转发层只做计数，内存仍由 `inner`
+// 分配/释放；所有指针契约原样交给 `inner`，不改变布局与对齐。
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY:GlobalAlloc::alloc 的契约由 inner（被装饰的分配器）保证；

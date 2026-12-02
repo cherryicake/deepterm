@@ -39,7 +39,7 @@ fn the_app_client_connects_through_the_stdio_bridge() {
 
     // 集成测试是独立测试进程，此时还没有创建连接线程；在启动任何 core 之前
     // 设置环境变量，保证 GUI 客户端、connect 子进程与 core 看见同一套路径。
-    // SAFETY：本测试进程此刻尚无并发环境变量读写。
+    // SAFETY: 本测试进程此刻尚无并发环境变量读写。
     unsafe {
         std::env::set_var("HOME", &home);
         std::env::set_var(daemon::RUNTIME_DIR_ENV, &runtime);
@@ -166,7 +166,7 @@ fn terminate_isolated_daemons(runtime: &std::path::Path) {
         .filter_map(|text| text.trim().parse::<libc::pid_t>().ok())
         .collect();
     for &pid in &pids {
-        // SAFETY：只向本测试刚在隔离运行时目录里启动、并由 pid 文件指明的
+        // SAFETY: 只向本测试刚在隔离运行时目录里启动、并由 pid 文件指明的
         // 进程发送 SIGTERM。单独发送信号，不改变信号处理方式。
         unsafe {
             libc::kill(pid, libc::SIGTERM);
@@ -176,7 +176,7 @@ fn terminate_isolated_daemons(runtime: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let alive = pids.iter().any(|&pid| {
-            // SAFETY：信号 0 只检查进程是否存在，不投递信号。
+            // SAFETY: 信号 0 只检查进程是否存在，不投递信号。
             unsafe { libc::kill(pid, 0) == 0 }
         });
         if !alive {

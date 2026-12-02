@@ -18,6 +18,10 @@ russh-sftp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+# 远端 LSP 用：russh channel 的读写是 `tokio::io::AsyncRead/AsyncWrite`，
+# 而 LSP 的帧循环基于 `futures` 的同名 trait。`compat` 提供两个方向的
+# 桥接。该 crate 已在依赖树里（russh-sftp 传递引入），开 feature 不新增
+# 编译单元，只需重编它自己。
 tokio-util.workspace = true
 uuid.workspace = true
 zeroize = "1"
@@ -35,9 +39,5 @@ russh = { version = "0.61.1", default-features = false, features = [
     "rsa",
 ] }
 
-# 本 crate 实测零 unsafe：锁死，避免以后有人为图方便引入裸指针。
-[lints.rust]
-unsafe_code = "deny"
-
-[lints.clippy]
-module_inception = { level = "allow", priority = 0 }
+[lints]
+workspace = true

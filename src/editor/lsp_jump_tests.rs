@@ -273,7 +273,7 @@ fn editor_ctx(
     cx.update(|cx| {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         crate::file_manager::watcher::init(cx);
         // 打开文件时会向 LspManager 查询服务器（本地文件即使没有 server
         // 也会走这条路径），缺这个全局会 panic。

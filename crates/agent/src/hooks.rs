@@ -31,7 +31,7 @@
 //! 1. **OSC 777 在白名单里**，所以 [`crate::AGENT_EVENT_SENTINEL`] 那套
 //!    现有信道可以原样复用，本模块不需要新协议。
 //! 2. **OSC 1337 被明确拒绝**，所以**不能**照抄 shell 集成里
-//!    `OSC 1337;Proc=` 的写法（`assets/shell-integration/zsh/deepterm-integration:126`）。
+//!    `OSC 1337;Proc=` 的写法（`crates/vt/assets/shell-integration/zsh/deepterm-integration:126`）。
 //!    这是最容易踩的坑。
 //!
 //! 越界即**整段字段被丢弃**（不是截断），所以一个 hook 只能发一种序列。

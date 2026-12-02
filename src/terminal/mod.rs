@@ -7,6 +7,8 @@ pub mod local_pty;
 pub mod mappings;
 pub mod terminal;
 
+pub(crate) mod grid_hint;
+
 /// 以下六项的实现都在 `vt` crate 里，这里只把模块名挂到本命名空间，
 /// 让全仓既有的 `crate::terminal::escape_scan::xxx` 这类路径继续成立。
 ///

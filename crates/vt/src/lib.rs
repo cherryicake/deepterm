@@ -27,6 +27,7 @@ pub mod kitty;
 pub mod link_detector;
 pub mod mappings;
 pub mod row_text;
+pub mod shell_integration;
 pub mod vt_shared;
 
 pub use vt_shared::{

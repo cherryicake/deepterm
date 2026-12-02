@@ -32,6 +32,43 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+  core-check:
+    name: Core check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # 只检查非 GUI crate：gpui 在 Linux/Windows 需要系统 C 库，不适合
+      # 放进通用 runner；而 deepcore 的价值恰恰是「不编译 GUI」。
+      - name: cargo check (non-GUI crates)
+        run: cargo check -p support -p vt -p agent -p ssh -p daemon --all-targets
+
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      # check 不链接，但依赖的 build script 仍会用 cc 编译 C 代码，所以需要
+      # musl-gcc；链接与 static-pie 仍由 release.yml 负责。
+      - name: cargo check (deepcore, musl)
+        if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo check -p daemon --bin deepcore --target x86_64-unknown-linux-musl
+
   clippy:
     name: Clippy (blocking)
     runs-on: macos-latest

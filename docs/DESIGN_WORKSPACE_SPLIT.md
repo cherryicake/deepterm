@@ -143,13 +143,20 @@ undocumented_unsafe_blocks = "warn"
 
 ```toml
 # crates/ssh/Cargo.toml 与 crates/agent/Cargo.toml
-[lints.rust]
-unsafe_code = "deny"    # 实测零 unsafe，锁死
+[lints]
+workspace = true
+```
+
+```rust
+// crates/ssh/src/lib.rs 与 crates/agent/src/lib.rs
+#![forbid(unsafe_code)]   // 实测零 unsafe，锁死
 ```
 
 不照搬 Winc 的全局 `unsafe_code = "deny"`：终端的 PTY 操作天然需要 unsafe
 （实测 daemon 50 块、support 16 块、vt 11 块），一刀切只会制造 43 条噪音。
-`ssh`/`agent` 实测零 unsafe，在它们身上 deny 才是有效护栏。
+`ssh`/`agent` 实测零 unsafe，用 crate 级 `forbid` 才是有效护栏；同时仍能继承
+workspace 的 clippy deny 列表（Cargo 不允许 `[lints] workspace = true` 与局部
+`[lints.rust]` 并存，局部覆盖会让整张 clippy 表静默失效）。
 
 ## 4. 兼容性：`pub use` 转发
 
@@ -187,8 +194,9 @@ pub mod render;   // 只有 GUI 需要：GPU 图集与布局
 
 | 项目 | 结果 |
 |---|---|
-| `cargo test --workspace --lib` | **2615 passed, 0 failed** |
-| `cargo check --workspace --all-targets` | 0 error，未使用依赖 0 |
+| `cargo test --workspace --lib` | **2614 passed, 0 failed** |
+| `cargo check --workspace --all-targets` | 0 error |
+| `cargo machete` | **0 命中**（未使用依赖由它验证；`cargo check` 只能证明依赖可编译，证明不了被用到） |
 | `cargo clippy --workspace --all-targets` | 0 error |
 | `cargo fmt --all --check` | 通过 |
 | `cargo tree -p daemon \| grep -E "gpui\|fontconfig\|x11\|wayland"` | **0 命中** |
@@ -203,7 +211,6 @@ pub mod render;   // 只有 GUI 需要：GPU 图集与布局
 
 > 测试数 2619 → 2615：删掉了 `ssh::remote_deploy`（375 行死代码，其自带
 > 4 条用例）。这不是少测了东西，是那些用例测的代码本来就没有生产调用方。
-
 
 ## 6. 构建脚本的改动
 
@@ -308,3 +315,25 @@ statically linked      INTERP=0   NEEDED=0   (no dynamic section)
 - 主 crate 的 `src/terminal/mappings/{keys,colors,mouse}.rs` 仍是完整实现
   （不转发）：它们依赖 `gpui::Keystroke` / `Hsla` / `ScrollWheelEvent`，
   属于界面层。
+
+## 10. 2026-12-02 清理
+
+结构审查后的第一批落地项：
+
+- `ssh`/`agent` 改用 `#![forbid(unsafe_code)]` + `[lints] workspace = true`，
+  恢复 workspace 的 clippy deny 继承；`undocumented_unsafe_blocks` 升为 `deny`
+  （7 条历史告警已清零）。
+- 删除未使用依赖：根包 8 条、`support` 1 条、`vt` 2 条、`agent` 1 条、
+  `daemon` 6 条（`cargo machete` 复验 0 命中）。
+- 删除 `agent` 的 383 个重复图标、根 `assets/programs.json`、根与 `ssh` 的
+  shell-integration 副本；shell-integration 的单一来源改为
+  `vt::shell_integration`。
+- 删除 `cargo-bundle` 的 `resources = ["assets"]`：所有资产都在编译期通过
+  rust-embed / `include_str!` 进入二进制，运行期没有按路径读取。
+- 断开 `editor → sidebar_view`、`terminal → terminal_view` 两个模块环：
+  字体默认值归 `settings`，网格尺寸提示归 `terminal::grid_hint`。
+- CI 增加 Linux/Windows 非 GUI crate 检查，以及 musl 目标的
+  `cargo check -p daemon --bin deepcore`。
+- 验证：`cargo check --workspace --all-targets`、`cargo clippy --workspace
+  --all-targets`（0 error）、`cargo test --workspace --lib`（2614 passed）。
+

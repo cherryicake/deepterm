@@ -98,6 +98,15 @@ impl UiTheme {
     pub fn transparent(&self) -> Hsla {
         gpui::transparent_black()
     }
+
+    /// 浮层 hairline 描边：取 `text` 的低透明度。
+    ///
+    /// 暗色主题下 text 接近白，形成玻璃边缘的亮边反光；亮色主题下 text
+    /// 接近黑，即自然的深色细线。侧边栏、island 卡片等浮层共用同一套
+    /// 明暗取值，避免各自硬编码。
+    pub fn hairline_color(&self, is_dark: bool) -> Hsla {
+        self.text.opacity(if is_dark { 0.13 } else { 0.16 })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

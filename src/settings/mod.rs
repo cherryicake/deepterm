@@ -15,7 +15,7 @@ pub mod store;
 pub mod watcher;
 
 pub use content::*;
-pub use font_state::FontState;
+pub use font_state::{FontState, platform_default_fallbacks, platform_default_font_family};
 pub use store::{Settings, SettingsStore};
 
 use gpui::App;

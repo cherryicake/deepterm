@@ -2084,6 +2084,8 @@ mod tests {
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         file.set_len(4096).unwrap();
         // macOS 的 shm fd 不支持 write，用 mmap 写入测试数据。
+        // SAFETY: fd 归本测试所有，刚 set_len 到 4096；映射长度与偏移均未越界，
+        // 返回值下面立即断言非 MAP_FAILED，并在同一函数内 munmap。
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),

@@ -85,7 +85,7 @@ fn a_remote_terminal_survives_local_core_restart() {
     std::fs::create_dir_all(home.join(".config/deepterm")).expect("create isolated config dir");
     seed_known_hosts(&home, &relay_host, relay_port);
 
-    // SAFETY：本集成测试进程只运行这一个用例，设置环境变量时没有并发读写。
+    // SAFETY: 本集成测试进程只运行这一个用例，设置环境变量时没有并发读写。
     unsafe {
         std::env::set_var("HOME", &home);
         std::env::set_var(daemon::RUNTIME_DIR_ENV, &runtime);
@@ -809,7 +809,7 @@ fn terminate_local_daemons(runtime: &std::path::Path) {
         let Ok(pid) = text.trim().parse::<libc::pid_t>() else {
             continue;
         };
-        // SAFETY：只结束本测试在隔离运行时目录中启动的进程。
+        // SAFETY: 只结束本测试在隔离运行时目录中启动的进程。
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }

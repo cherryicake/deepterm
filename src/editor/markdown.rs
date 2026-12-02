@@ -11,9 +11,7 @@ use gpui::{
 };
 
 use crate::editor::syntax::SyntaxHighlighter;
-use crate::sidebar_view::font_settings::{
-    platform_default_fallbacks, platform_default_font_family,
-};
+use crate::settings::{platform_default_fallbacks, platform_default_font_family};
 use crate::theme::{ActiveTheme, AppTheme};
 
 use super::markdown_element::MarkdownElementBuilder;
@@ -735,7 +733,7 @@ mod chrome_tests {
     fn hover_code_block_renders_without_card_chrome(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) = cx.add_window_view(|_, cx| Host {
             markdown: cx.new(|cx| Markdown::new(SAMPLE, cx)),

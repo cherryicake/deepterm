@@ -71,6 +71,19 @@ tokio = { version = "1", features = [
 ] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
+# Credential storage (for secure password/key storage)
+#
+# feature 按平台显式声明各自的后端：macOS 是 Keychain、Windows 是 Credential
+# Manager、linux 是 freedesktop Secret Service（GNOME Keyring / KWallet 的共同
+# 后端）。Linux 远端 core 是静态 musl 产物，不能链接系统 libdbus；
+# `async-secret-service` 走纯 Rust 的 zbus，保持同一套 Secret Service
+# 语义与同步 `Entry` API，同时不把系统 C 库带进 core 发布包。
+#
+# 注意这不是「漏了某个平台就一定不能用」——实测 keyring 3.6 在 Windows 上即使
+# 只开 `apple-native` 也能正常读写 Credential Manager（库内有兜底）。显式列出
+# 的价值在于两点：一是 linux 侧确实需要一个真实后端（`linux-native` 是
+# keyutils，属于**会话级**内存键环、重启即失，承担不了「记住 SSH 密码」，所以
+# 选 Secret Service）；二是让依赖关系写在明面上，而不是依赖库的隐式兜底行为。
 keyring = { version = "3.6", default-features = false, features = [
     "apple-native",
     "windows-native",
@@ -89,8 +102,9 @@ gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788
 [workspace.lints.rust]
 # 故意**不设**全局 `unsafe_code`：终端的 PTY 操作天然需要 unsafe（实测
 # daemon 50 块、support 16 块、vt 11 块），一刀切 warn 只会制造 43 条噪音。
-# 需要严格的 crate（ssh / agent，实测零 unsafe）在各自 Cargo.toml 里
-# 单独设 `unsafe_code = "deny"`，那才是有效护栏。
+# 需要严格的 crate（ssh / agent，实测零 unsafe）在各自 `lib.rs` 里写
+# `#![forbid(unsafe_code)]`，这样仍能继承本表——Cargo 不允许
+# `[lints] workspace = true` 与局部 `[lints.rust]` 并存。
 
 [workspace.lints.clippy]
 # 已有 8 处历史遗留（UI 构建、绘制辅助），只报不拦。
@@ -102,8 +116,8 @@ single_range_in_vec_init = "deny"
 if_same_then_else = "deny"
 only_used_in_recursion = "deny"
 items_after_test_module = "deny"
-# 文档规范：unsafe 块必须有 SAFETY 注释（已验证现有覆盖率达 100%）。
-undocumented_unsafe_blocks = "warn"
+# 文档规范：unsafe 块必须有 SAFETY 注释（已清零，设 deny 防回归）。
+undocumented_unsafe_blocks = "deny"
 
 [package]
 name = "deepterm"
@@ -149,33 +163,6 @@ smol = "2.0"
 # （alacritty 的 EventLoop 内部同款依赖，此处需直接引用其 poller 类型）。
 polling.workspace = true
 
-# SSH dependencies
-bytes.workspace = true
-russh-sftp.workspace = true
-# 远端 LSP 用：russh channel 的读写是 `tokio::io::AsyncRead/AsyncWrite`，
-# 而 LSP 的帧循环基于 `futures` 的同名 trait。`compat` 提供两个方向的
-# 桥接。该 crate 已在依赖树里（russh-sftp 传递引入），开 feature 不新增
-# 编译单元，只需重编它自己。
-tokio-util.workspace = true
-
-# Credential storage (for secure password/key storage)
-#
-# feature 按平台显式声明各自的后端：macOS 是 Keychain、Windows 是 Credential
-# Manager、linux 是 freedesktop Secret Service（GNOME Keyring / KWallet 的共同
-# 后端）。Linux 远端 core 是静态 musl 产物，不能链接系统 libdbus；
-# `async-secret-service` 走纯 Rust 的 zbus，保持同一套 Secret Service
-# 语义与同步 `Entry` API，同时不把系统 C 库带进 core 发布包。
-#
-# 注意这不是「漏了某个平台就一定不能用」——实测 keyring 3.6 在 Windows 上即使
-# 只开 `apple-native` 也能正常读写 Credential Manager（库内有兜底）。显式列出
-# 的价值在于两点：一是 linux 侧确实需要一个真实后端（`linux-native` 是
-# keyutils，属于**会话级**内存键环、重启即失，承担不了「记住 SSH 密码」，所以
-# 选 Secret Service）；二是让依赖关系写在明面上，而不是依赖库的隐式兜底行为。
-keyring.workspace = true
-
-# Async runtime compatibility
-tokio.workspace = true
-
 # Logging
 log.workspace = true
 env_logger.workspace = true
@@ -199,11 +186,6 @@ pulldown-cmark = "0.12"
 # 只用于 markdown 图片加载，不参与启动路径。
 ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
 
-# 远端 core 发布包：manifest 里带 SHA-256，下载后必须在本地校验通过
-# 才允许上传；tar 只用于从固定布局的 release archive 中取出 deepcore。
-sha2 = "0.10"
-tar = { version = "0.4", default-features = false }
-
 # Utility
 memchr = "2"
 uuid.workspace = true
@@ -211,7 +193,6 @@ unicode-segmentation = "1.12"
 unicode-width = "0.2"
 notify = "7"
 aho-corasick = "1"
-toml_edit = "0.22"
 # 敏感内存清零（口令/私钥字节），防堆内存残留与 core dump 泄露
 zeroize = "1"
 
@@ -392,7 +373,6 @@ name = "DeepTerm"
 identifier = "com.deepterm.app"
 icon = ["assets/icon.png"]
 version = "0.1.2"
-resources = ["assets"]
 copyright = "Copyright (c) 2024"
 category = "Developer Tool"
 short_description = "A modern terminal emulator"

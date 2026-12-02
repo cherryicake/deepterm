@@ -2900,7 +2900,7 @@ impl Terminal {
     ///   直接返回 `None`，连 argv 都不取。但检测是**轮询**，它的 `None` 不可靠，
     ///   所以走 [`Self::apply_detected_agent`] 而不是这里。
     /// - 远程：没有 pgrp 概念，壳集成回到提示符时会**重新上报 shell 自己的 basename**
-    ///   （`assets/shell-integration/zsh/deepterm-integration:126` 发 `OSC 1337;Proc=zsh`），
+    ///   （`crates/vt/assets/shell-integration/zsh/deepterm-integration:126` 发 `OSC 1337;Proc=zsh`），
     ///   所以 `remote_process_name` 永远不会变回 `None`，只会被覆盖成 shell 名；
     ///   这是**事件驱动**、结论明确，所以直接调这里。
     ///
@@ -4879,11 +4879,8 @@ impl Terminal {
         // 记下网格尺寸，供 `attach` 向守护进程报出真实大小。
         //
         // 恢复会话时拿不到 `window`（调用链一路把它丢了），只能靠这里
-        // 在布局时留下的提示。见 `TerminalView::remember_grid_size`。
-        crate::terminal_view::terminal_view::TerminalView::remember_grid_size(
-            cols as u16,
-            rows as u16,
-        );
+        // 在布局时留下的提示。见 `crate::terminal::grid_hint`。
+        crate::terminal::grid_hint::remember(cols as u16, rows as u16);
 
         // 对应 ghostty `Terminal.resize` 的 cols/rows 未变早退。
         let applied_cols = self.terminal_bounds.num_columns();
@@ -7664,7 +7661,7 @@ mod tests {
     ///
     /// 远程的清除机制靠"检测对 shell 名返回 `None`"，所以这里直接喂壳集成在
     /// 回到提示符时上报的值（`OSC 1337;Proc=zsh`，见
-    /// `assets/shell-integration/zsh/deepterm-integration:126`）。
+    /// `crates/vt/assets/shell-integration/zsh/deepterm-integration:126`）。
     #[gpui::test]
     fn returning_to_shell_clears_agent_and_session(cx: &mut TestAppContext) {
         let terminal = cx.new(|_| anchor_test_terminal());

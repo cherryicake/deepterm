@@ -8585,7 +8585,7 @@ mod live_render_tests {
     fn live_lines_shape_with_nonzero_size(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(SAMPLE, cx))));
@@ -8666,7 +8666,7 @@ mod live_render_tests {
     fn group_heights_pruned_to_rolling_window(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(SAMPLE, cx))));
@@ -8708,7 +8708,7 @@ mod live_render_tests {
     fn showcase_rows_keep_sane_heights(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) = cx
             .add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(SHOWCASE, cx))));
@@ -8806,7 +8806,7 @@ mod live_frame_tests {
     fn code_language_badge_matches_mermaid_tab_pill(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str =
             "```rust\nfn main() {}\n```\n\n```mermaid\nflowchart TD\n    A --> B\n```\n";
@@ -8881,7 +8881,7 @@ mod live_frame_tests {
     fn live_typing_keeps_code_painted(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(SAMPLE, cx))));
@@ -8957,7 +8957,7 @@ mod live_frame_tests {
     fn live_showcase_frame_renders_code_and_tables(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = include_str!("../../../docs/markdown-showcase.md");
         let (host, cx) =
@@ -9023,7 +9023,7 @@ mod live_frame_tests {
     fn live_mermaid_graph_mode_and_source_tab(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // 0:# 标题 1:空 2:```mermaid 3:A-->B 4:``` 5:空 6:尾段
         const DOC: &str = "# T\n\n```mermaid\nflowchart TD\n    A[开始] --> B[结束]\n```\n\ntail\n";
@@ -9165,7 +9165,7 @@ mod live_frame_tests {
     fn live_table_cell_editing_stays_in_grid(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // 0:表头 1:分隔 2:数据 3:数据 4:空 5:尾段
         const DOC: &str = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\ntail\n";
@@ -9308,7 +9308,7 @@ mod live_frame_tests {
     fn live_table_typora_keyboard_semantics(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // 0:表头 1:分隔 2:数据 3:数据
         const DOC: &str = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\ntail\n";
@@ -9448,7 +9448,7 @@ mod live_frame_tests {
     fn live_table_sentinel_backspace_delete_spec12(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // 0:表头 1:分隔 2:数据(第1格空) 3:数据 4:空行 5:尾段
         const DOC: &str = "| A | B |\n|---|---|\n|   | 2 |\n| 3 | 4 |\n\ntail\n";
@@ -9547,7 +9547,7 @@ mod live_frame_tests {
     fn live_table_empty_table_backspace_deletes_table(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "|  |  |\n|---|---|\n|  |  |\n\ntail\n";
         let (host, cx) =
@@ -9578,7 +9578,7 @@ mod live_frame_tests {
     fn live_table_auto_prettify_after_typing_spec13(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "| a | bb |\n|---|---|\n| 1 | 2 |\n";
         let (host, cx) =
@@ -9643,7 +9643,7 @@ mod live_frame_tests {
     fn live_table_source_mode_skips_prettify_spec13(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "| a | bb |\n|---|---|\n| 1 | 2 |\n";
         let (host, cx) =
@@ -9688,7 +9688,7 @@ mod live_frame_tests {
     fn live_table_copy_and_delete_line_spec15(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\ntail\n";
         let (host, cx) =
@@ -9769,7 +9769,7 @@ mod live_frame_tests {
     fn live_table_blank_row_click_lands_in_clicked_cell(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "| a | b |\n|---|---|\n| 1 | 2 |\n";
         let (host, cx) =
@@ -9817,7 +9817,7 @@ mod live_frame_tests {
     fn live_table_cross_cell_selection_merge_spec6(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // 0:表头 1:分隔 2:数据 3:数据 4:空 5:尾段
         const DOC: &str = "| aa | bb |\n|---|---|\n| cc | dd |\n| ee | ff |\n\ntail\n";
@@ -10015,7 +10015,7 @@ mod live_frame_tests {
         use crate::editor::markdown_live::table_ops as t;
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             // 生产入口（main.rs）注册的组件按键绑定：PopupMenu 的
             // escape→Cancel / enter→Confirm / ↑↓ 都在这儿，不注册则
             // 菜单吃不到 Esc（测试 setup 默认不跑 components::init）。
@@ -10232,7 +10232,7 @@ mod live_frame_tests {
     fn live_table_arrow_keys_skip_pipes(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // `| foo | bar |`：内容分别在第 2..5 与 8..11 列。
         const DOC: &str = "| foo | bar |\n|---|---|\n| baz | qux |\n";
@@ -10289,7 +10289,7 @@ mod live_frame_tests {
     fn live_table_escaped_pipe_keeps_cell_mapping(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "| a\\|b | c |\n|---|---|\n| 1 | 2 |\n";
         let (host, cx) =
@@ -10321,7 +10321,7 @@ mod live_frame_tests {
     fn live_image_drop_imports_into_assets(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let dir = std::env::temp_dir().join(format!("deepterm-live-img-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -10374,7 +10374,7 @@ mod live_frame_tests {
     fn live_real_docs_render_code_and_tables(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         for (name, doc, want_code, want_table) in [
             (
@@ -10487,7 +10487,7 @@ mod live_frame_tests {
         }
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) = cx.add_window_view(|_, cx| {
             EditorHost(cx.new(|cx| LiveMarkdownView::with_text(SAMPLE, cx)))
@@ -10508,7 +10508,7 @@ mod live_frame_tests {
     fn live_frame_maximized(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(SAMPLE, cx))));
@@ -10520,7 +10520,7 @@ mod live_frame_tests {
     fn live_frame_narrow_pane(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let cell = std::cell::RefCell::new(None);
         let handle = cx.open_window(gpui::size(px(800.), px(600.)), |_, cx| {
@@ -10554,7 +10554,7 @@ mod live_caret_animation_tests {
     ) -> (gpui::Entity<LiveMarkdownView>, gpui::VisualTestContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let cell = std::cell::RefCell::new(None);
         let handle = cx.open_window(gpui::size(px(800.), px(600.)), |_, cx| {
@@ -10874,7 +10874,7 @@ mod live_screenshot_tests {
         let mut cx = gpui::VisualTestAppContext::new(gpui_platform::current_platform(false));
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let window = cx
             .open_offscreen_window(gpui::size(px(900.), px(800.)), |_, cx| {
@@ -10925,7 +10925,7 @@ flowchart TD
         let mut cx = gpui::VisualTestAppContext::new(gpui_platform::current_platform(false));
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let cell = std::cell::RefCell::new(None);
         let window = cx
@@ -11026,7 +11026,7 @@ mod layout_shrink_tests {
     fn long_doc_small_window_keeps_row_heights(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::new();
         for i in 0..12 {
@@ -11112,7 +11112,7 @@ mod scroll_to_caret_tests {
     fn clicking_visible_row_of_any_tall_container_does_not_scroll(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         // Each fixture: (label, document, first line of the tall container).
@@ -11265,7 +11265,7 @@ mod scroll_to_caret_tests {
     fn clicking_visible_row_of_tall_table_does_not_scroll(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::from("intro paragraph\n\n| col a | col b |\n|---|---|\n");
         for i in 0..40 {
@@ -11358,7 +11358,7 @@ mod scroll_to_caret_tests {
     fn tall_table_last_row_stays_visible(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // A table with many rows: the grid is far taller than the 300px window.
         let mut doc = String::from("intro paragraph\n\n");
@@ -11432,7 +11432,7 @@ mod scroll_to_caret_tests {
     fn tall_code_card_late_line_stays_visible(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::from("intro\n\n```rust\n");
         for i in 0..60 {
@@ -11503,7 +11503,7 @@ mod scroll_to_caret_tests {
     fn tall_quote_and_paragraph_late_rows_stay_visible(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         // `(label, doc, caret line)` — each container is far taller than the
@@ -11592,7 +11592,7 @@ mod scroll_to_caret_tests {
     fn caret_row_rect_is_available_for_the_scroll_decision(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // Tall table: a single element containing many rows.
         let mut doc = String::from("intro paragraph\n\n| col a | col b |\n|---|---|\n");
@@ -11710,7 +11710,7 @@ mod scroll_to_caret_tests {
     fn typing_in_visible_tall_container_does_not_scroll(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let mut table = String::from("intro paragraph\n\n| col a | col b |\n|---|---|\n");
@@ -11830,7 +11830,7 @@ mod scroll_to_caret_tests {
     fn caret_below_viewport_scrolls_into_view(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::new();
         for i in 0..30 {
@@ -11887,7 +11887,7 @@ mod scroll_to_caret_tests {
     fn large_doc_virtualizes_row_elements(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::new();
         for i in 0..300 {
@@ -11958,7 +11958,7 @@ mod scroll_stability_tests {
     fn bottom_scroll_up_diagnostic(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::new();
         for i in 0..300 {
@@ -12082,7 +12082,7 @@ mod interaction_fallback_tests {
     ) -> (gpui::Entity<LiveMarkdownView>, gpui::VisualTestContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let cell = std::cell::RefCell::new(None);
         let handle = cx.open_window(gpui::size(px(700.), px(500.)), |_, cx| {
@@ -12342,7 +12342,7 @@ mod interaction_fallback_tests {
     fn click_outside_content_viewport_keeps_sibling_focus(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         struct RightPane {
@@ -12432,7 +12432,7 @@ mod live_ime_tests {
     ) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
@@ -12535,7 +12535,7 @@ mod live_ime_tests {
     fn live_ime_unfocused_and_read_only_drop(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         const DOC: &str = "abc\n";
         // 不聚焦：连处理器注册都不该认领。
@@ -12835,7 +12835,7 @@ mod live_table_regression_tests {
     ) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
@@ -13058,7 +13058,7 @@ mod e2e_smoke_tests {
     fn combined_document_smoke(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let doc = "Title\n===\n\nintro one\nintro two\n\n```rust\nfn main() {}\n```\n\n1. first\n2. second\n\nfinal\n";
         let cell = std::cell::RefCell::new(None);
@@ -13386,7 +13386,7 @@ mod incremental_plan_tests {
     fn fence_language_edit_replans_its_code_rows(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let doc = "para\n\n```\nfn a() {}\nfn b() {}\n```\n\ntail\n";
         let (host, cx) =
@@ -13434,7 +13434,7 @@ mod incremental_plan_tests {
     fn incremental_matches_full_plan(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) = cx.add_window_view(|_, cx| {
             Host(cx.new(|cx| LiveMarkdownView::with_text(&tricky_doc(), cx)))
@@ -13504,7 +13504,7 @@ mod incremental_plan_tests {
     fn checkpoint_boundary_edits_match_full_plan(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let period = crate::editor::markdown_live::reveal::CLASSIFY_CHECKPOINT;
         // One unbroken paragraph run (no blank lines) several periods long.
@@ -13557,7 +13557,7 @@ mod incremental_plan_tests {
     fn dirty_accumulator_stays_bounded_across_distant_edits(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let mut doc = String::new();
         for i in 0..4000 {
@@ -13616,7 +13616,7 @@ mod hscroll_and_wide_tests {
     ) -> (gpui::Entity<LiveMarkdownView>, gpui::VisualTestContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let cell = std::cell::RefCell::new(None);
         let handle = cx.open_window(window, |_, cx| {

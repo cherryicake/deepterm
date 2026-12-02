@@ -16,8 +16,6 @@ memchr.workspace = true
 regex.workspace = true
 flate2.workspace = true
 log.workspace = true
-serde.workspace = true
-parking_lot.workspace = true
 image = "0.25.1"
 libc.workspace = true
 

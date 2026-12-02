@@ -76,11 +76,11 @@ pub fn glass_bg(theme: UiTheme, is_dark: bool) -> Background {
 
 /// 侧边栏 hairline 描边。
 ///
-/// 取 `text` 的低透明度：暗色主题下 text 接近白，形成玻璃边缘的亮边反光；
-/// 亮色主题下 text 接近黑，即自然的深色 hairline。两种外观都贴合 macOS。
+/// 与 island 卡片共用 [`UiTheme::hairline_color`]：暗色主题下 text 接近白，
+/// 形成玻璃边缘的亮边反光；亮色主题下 text 接近黑，即自然的深色 hairline。
 /// 亮色下略提高不透明度以强化与白色主背景的分界。
 pub fn border_color(theme: UiTheme, is_dark: bool) -> Hsla {
-    theme.text.opacity(if is_dark { 0.13 } else { 0.16 })
+    theme.hairline_color(is_dark)
 }
 
 /// 顶部玻璃反光渐变：第一个色标（微亮）位于顶部，向下渐隐至全透明。

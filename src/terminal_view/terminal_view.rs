@@ -1016,12 +1016,6 @@ fn plain_text_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
     }
 }
 
-/// 最近一次布局算出的网格尺寸（打包成 `cols << 16 | rows`，0 表示未知）。
-///
-/// 见 [`TerminalView::remember_grid_size`]：恢复会话时拿不到 `window`，
-/// 只能靠渲染时留下的这个提示让 `attach` 报出正确尺寸。
-static GRID_SIZE_HINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 impl TerminalView {
     /// 处理 SSH 连接异常断开事件
     fn handle_ssh_abnormal_disconnect(&self, cx: &mut Context<Self>) {
@@ -1539,27 +1533,18 @@ impl TerminalView {
     ///
     /// 麻烦在于恢复会话的调用链（`Workspace::from_session_state` →
     /// `SplitContainer` → `Panel`）一路把 `window` 丢掉了，到面板创建时
-    /// 已经拿不到窗口。所以在渲染时把**最近一次**布局算出的网格存进这个
-    /// 全局量，attach 时直接取。
+    /// 已经拿不到窗口。所以在渲染时把**最近一次**布局算出的网格存进
+    /// [`crate::terminal::grid_hint`]，attach 时直接取。
     ///
     /// 取不到（首次启动、还没渲染过）时返回 `None`，attach 退回守护进程
     /// 的尺寸——那是次优但不会出错的路径。
     pub fn remember_grid_size(cols: u16, rows: u16) {
-        if cols > 0 && rows > 0 {
-            GRID_SIZE_HINT.store(
-                u32::from(cols) << 16 | u32::from(rows),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        crate::terminal::grid_hint::remember(cols, rows);
     }
 
     /// 读回 [`Self::remember_grid_size`] 记下的网格尺寸。
     pub fn grid_size_hint() -> Option<(u16, u16)> {
-        let packed = GRID_SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed);
-        if packed == 0 {
-            return None;
-        }
-        Some(((packed >> 16) as u16, (packed & 0xffff) as u16))
+        crate::terminal::grid_hint::get()
     }
 
     /// 当前活动窗口换算出的网格尺寸。

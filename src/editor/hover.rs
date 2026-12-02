@@ -901,7 +901,7 @@ pub fn render_hover_card(
     // 等宽字体：与代码编辑器同一套设置（用户改了字号/字体，hover 里的
     // 代码块也跟着变）。
     let code_font = cx
-        .try_global::<crate::sidebar_view::font_settings::FontState>()
+        .try_global::<crate::settings::FontState>()
         .map(|s| s.settings.editor_font_family.clone())
         .unwrap_or_else(|| "Menlo".to_string());
 

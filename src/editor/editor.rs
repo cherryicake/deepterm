@@ -8433,7 +8433,7 @@ impl Render for Editor {
                 .rounded(crate::theme::ISLAND_RADIUS)
                 .bg(theme.app_background)
                 .border(px(if is_dark { 0.5 } else { 0.75 }))
-                .border_color(crate::sidebar_view::style::border_color(theme, is_dark))
+                .border_color(theme.hairline_color(is_dark))
                 .shadow(vec![
                     BoxShadow {
                         color: theme.shadow.opacity(if is_dark { 0.45 } else { 0.22 }),
@@ -9288,7 +9288,7 @@ mod tests {
     fn restore_live_tab_from_cache_keeps_live_view(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9344,7 +9344,7 @@ mod tests {
     fn live_tab_with_crlf_content_is_clean_without_edits(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9400,7 +9400,7 @@ mod tests {
     fn restored_live_tab_crlf_baseline_dirty_state(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9472,7 +9472,7 @@ mod tests {
     fn plain_editor_dirty_check_covers_length_changes(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9542,7 +9542,7 @@ mod tests {
     fn restore_of_vanished_file_closes_tab_without_prompt(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9605,7 +9605,7 @@ mod tests {
     fn restore_diff_tab_from_cache_rebuilds_diff_view(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9766,7 +9766,7 @@ mod tests {
     fn lsp_session_survives_file_tree_state_restore(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct Host {
@@ -9825,7 +9825,7 @@ mod tests {
     ) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct Host {
@@ -9888,7 +9888,7 @@ mod tests {
     fn diff_tabs_from_distinct_repos_do_not_collide(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct EditorHost(gpui::Entity<Editor>);
@@ -9973,7 +9973,7 @@ mod tests {
     fn editor_width_follows_window(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct WidthHost {
@@ -10097,7 +10097,7 @@ mod tests {
     fn editor_shares_sidebar_width_change(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct WidthHost {
@@ -10232,7 +10232,7 @@ mod tests {
     fn editor_opens_at_half_of_available_width(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct Host(gpui::Entity<Editor>);
@@ -10350,7 +10350,7 @@ mod tests {
     fn restore_does_not_replay_stale_animations(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         struct Host {
@@ -10466,7 +10466,7 @@ mod tests {
     fn snap_request_clears_when_editor_empty(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
         });
         let (host, cx) = cx.add_window_view(|window, cx| {
@@ -10795,7 +10795,7 @@ mod tests {
         let _ = env_logger::builder().is_test(true).try_init();
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
             crate::vim::init(cx);
             crate::keymap::init(cx);

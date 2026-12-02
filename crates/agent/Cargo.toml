@@ -10,10 +10,9 @@ support.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
-log.workspace = true
 toml_edit = "0.22"
 
-# 本 crate 实测零 unsafe：锁死，避免以后有人为图方便引入裸指针。
-# 注意不能同时写 `[lints] workspace = true`——Cargo 不允许「继承 + 覆盖」。
-[lints.rust]
-unsafe_code = "deny"
+# 本 crate 实测零 unsafe：`lib.rs` 里 `#![forbid(unsafe_code)]` 锁死，
+# 同时保留 workspace lint 继承（Cargo 不允许继承 + 局部覆盖并存）。
+[lints]
+workspace = true

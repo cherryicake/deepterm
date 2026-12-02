@@ -10,6 +10,8 @@
 //!   的**上报脚本**（纯 POSIX shell，写进 `$HOME` 固定位置）来归一化事件并写入
 //!   `/dev/tty`；Claude 保留宿主代发 `terminalSequence` 的独立传输方式。
 
+#![forbid(unsafe_code)]
+
 pub mod cli_agent;
 pub mod hooks;
 pub mod programs;

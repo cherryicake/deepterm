@@ -1087,7 +1087,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         // 与 `markdown-showcase.md` 里完全一致的引用：文档在仓库根，图片在
         // `assets/` 子目录（此前相对路径按进程工作目录解析，只有恰好在仓库
@@ -1127,7 +1127,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let dir = temp_dir("live-forms");
         let sub = dir.join("sub");
@@ -1183,7 +1183,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let repo = temp_dir("matrix");
         let docs = repo.join("docs");
@@ -1263,7 +1263,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let dir = temp_dir("shapes");
         std::fs::write(dir.join("a.png"), PNG).unwrap();
@@ -1337,7 +1337,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let dir = temp_dir("md-entity-shapes");
         std::fs::write(dir.join("a.png"), PNG).unwrap();
@@ -1396,7 +1396,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let dir = temp_dir("multi-image-line");
         std::fs::write(dir.join("a.png"), PNG).unwrap();
@@ -1435,7 +1435,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let doc = dir.join("demo.md");

@@ -10,6 +10,8 @@
 //! - [`sftp_fs`]: SFTP 文件系统
 //! - [`tunnel`][]: 按主机共享的反向端口转发隧道（同一主机的标签只监听一次）
 
+#![forbid(unsafe_code)]
+
 pub mod agent;
 pub mod auth;
 pub mod config;
@@ -36,12 +38,10 @@ pub use keychain::{KeychainItem, KeychainItemKind, KeychainStore};
 pub use russh_terminal::RusshTerminal;
 pub use ssh_pty::SshPtyTerminal;
 
-const REMOTE_BASH_INTEGRATION: &str =
-    include_str!("../assets/shell-integration/bash/deepterm.bash");
-const REMOTE_BASH_PREEXEC: &str = include_str!("../assets/shell-integration/bash/bash-preexec.sh");
-const REMOTE_ZSHENV: &str = include_str!("../assets/shell-integration/zsh/.zshenv");
-const REMOTE_ZSH_INTEGRATION: &str =
-    include_str!("../assets/shell-integration/zsh/deepterm-integration");
+use vt::shell_integration::{
+    BASH_INTEGRATION as REMOTE_BASH_INTEGRATION, BASH_PREEXEC as REMOTE_BASH_PREEXEC,
+    ZSH_ENV as REMOTE_ZSHENV, ZSH_INTEGRATION as REMOTE_ZSH_INTEGRATION,
+};
 
 fn append_remote_file(script: &mut String, path: &str, marker: &str, content: &str) {
     // 行尾归一化：Windows（core.autocrlf=true）下 `include_str!` 嵌入的脚本

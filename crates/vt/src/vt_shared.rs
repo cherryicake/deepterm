@@ -337,19 +337,16 @@ pub fn write_local_shell_integration_files() -> Option<PathBuf> {
     let integration_files = [
         (
             bash_dir.join("deepterm.bash"),
-            include_str!("../assets/shell-integration/bash/deepterm.bash"),
+            crate::shell_integration::BASH_INTEGRATION,
         ),
         (
             bash_dir.join("bash-preexec.sh"),
-            include_str!("../assets/shell-integration/bash/bash-preexec.sh"),
+            crate::shell_integration::BASH_PREEXEC,
         ),
-        (
-            zsh_dir.join(".zshenv"),
-            include_str!("../assets/shell-integration/zsh/.zshenv"),
-        ),
+        (zsh_dir.join(".zshenv"), crate::shell_integration::ZSH_ENV),
         (
             zsh_dir.join("deepterm-integration"),
-            include_str!("../assets/shell-integration/zsh/deepterm-integration"),
+            crate::shell_integration::ZSH_INTEGRATION,
         ),
     ];
 
