@@ -219,16 +219,48 @@ jobs:
           export PKG_CONFIG_ALLOW_CROSS=1
           export RUST_FONTCONFIG_DLOPEN=1
 
-          # `+crt-static` 必须显式开：rustc 对 `x86_64-unknown-linux-musl`
-          # 默认产出 **static-pie**，它带 INTERP 段、要在运行时找
-          # /lib/ld-musl-*.so.1。目标机器是「干净」的远端服务器时那个
-          # loader 不存在或版本不符，进程直接 SIGSEGV（exit 139）——
-          # 而 `grep NEEDED` 检查**看不到 INTERP**，所以此前一路绿灯。
-          export RUSTFLAGS="-C target-feature=+crt-static"
+          # `+crt-static` 不足以解决问题，两个层面：
+          #
+          # 1. x86_64-unknown-linux-musl 的 target spec 里
+          #    `crt-static-default` 已经是 true，所以单独写 `+crt-static`
+          #    是 **no-op**——它不改变编译参数，cargo 的 fingerprint 认为
+          #    无须重编，`Swatinem/rust-cache` 缓存的旧 static-pie 产物被
+          #    原样复用。
+          # 2. 真正决定 PIE 的是 `static-position-independent-executables`，
+          #    x86_64-musl 为 true、aarch64-musl 没有这个字段——这正好解释
+          #    了为什么同一份脚本 aarch64 通过而 x86_64 失败。
+          #
+          # `-C relocation-model=static` 明确产出非 PIE，既改变编译参数
+          # （强制重编，绕开缓存里的 static-pie），又从根本上消掉 INTERP。
+          export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static"
 
           cargo build --release --locked -p daemon --bin deepcore --target "${{ matrix.target }}"
 
           binary="target/${{ matrix.target }}/release/deepcore"
+
+          # 运行期检查放在 strip 之前：真静态的二进制要能在构建机上直接
+          # 执行。`--version` 是最轻的路径，连它都段错误就说明链接方式
+          # 不对（历史上 static-pie 就是这样静默坏掉的）。
+          #
+          # 只在同架构时跑：aarch64 的构建跑在 arm runner 上——如果哪天
+          # 换回 x86 runner 做交叉编译，这里会 exec format error，那是
+          # 环境限制而不是产物缺陷，不能误判为失败。
+          host_arch=$(uname -m)
+          case "${{ matrix.target }}" in
+            x86_64-*)  target_arch=x86_64 ;;
+            aarch64-*) target_arch=aarch64 ;;
+            *)         target_arch=unknown ;;
+          esac
+          if [ "$host_arch" = "$target_arch" ]; then
+            echo "=== 运行时冒烟测试（$host_arch）==="
+            if ! "./$binary" --version; then
+              echo "::error::${{ matrix.target }} 的 deepcore 无法执行"
+              exit 1
+            fi
+          else
+            echo "跳过运行时测试：宿主 $host_arch 无法执行 $target_arch 产物"
+          fi
+
           strip --strip-all "$binary"
           file "$binary"
 
