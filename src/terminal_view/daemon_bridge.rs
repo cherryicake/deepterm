@@ -12,8 +12,9 @@
 //! musl 上交叉编译失败的根因之一：`deepterm` lib 里的 `gpui` 依赖会把
 //! fontconfig / x11 / wayland 这些 C 库一起拉进来。
 //!
-//! 放在顶层（GUI 侧）之后，`daemon/` 里不再有任何 `gpui` 引用，守护进程
-//! 逻辑可以被独立成无 GUI 的 crate。
+//! 放在 `terminal_view/`（GUI 侧）之后，`daemon/` 里不再有任何 `gpui` 引用，
+//! 守护进程逻辑可以被独立成无 GUI 的 crate。它只服务 `TerminalView` 的
+//! 挂接路径，所以与视图实现放在同一个模块目录下，而不是 `src/` 根目录。
 
 use gpui::{App, Entity};
 
@@ -33,7 +34,7 @@ const RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 /// 返回的句柄不需要保留——任务随实体一起被丢弃。但**调用方要负责在实体
 /// 销毁时 `detach`**，否则守护进程会一直往一个没人读的 channel 发数据
 /// （虽然它会因发送失败自行清理，但那要等下一次输出）。
-pub fn pump_into(
+pub(super) fn pump_into(
     session: Session,
     terminal: Entity<Terminal>,
     handle: SessionHandle,

@@ -79,7 +79,8 @@ pub fn pump_into(session: Session, terminal: Entity<Terminal>, cx: &mut App)
 ```
 
 这是纯 GUI 逻辑（把字节泵进 GUI 的 `Terminal` 实体），却住在守护进程模块里。
-搬到 `src/daemon_gui.rs` 后，`daemon/` 零 GPUI。
+搬到 `src/terminal_view/daemon_bridge.rs` 后，`daemon/` 零 GPUI；它只服务
+`TerminalView` 的挂接路径，所以与视图实现同目录。
 
 顺带做了封装改进：原来直接访问 `session.client.attach_channel(...)`（`client`
 是私有字段），改成 `Session` 上的三个语义化方法：

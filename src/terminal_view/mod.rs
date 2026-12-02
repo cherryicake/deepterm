@@ -4,6 +4,7 @@
 
 pub mod blink_cursor;
 pub mod box_drawing;
+pub(crate) mod daemon_bridge;
 pub mod overlay_wrap;
 pub mod powerline;
 pub mod terminal_element;

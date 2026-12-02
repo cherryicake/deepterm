@@ -16,7 +16,6 @@
 pub mod assets;
 pub mod builtin_commands;
 pub mod components;
-pub mod daemon_gui;
 pub mod editor;
 pub mod file_manager;
 pub mod keymap;
