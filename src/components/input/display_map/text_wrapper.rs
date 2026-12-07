@@ -413,12 +413,96 @@ impl WrapDisplayPoint {
     }
 }
 
+/// 一段插入在 shaped line 里的虚拟文本（LSP Inlay Hint）。
+#[derive(Clone, Debug)]
+pub(crate) struct InlaySplice {
+    /// 该视觉行内的 buffer 字节偏移（hint 插在这个位置**之前**）。
+    pub(crate) at: usize,
+    /// hint 文本的 UTF-8 字节长度（已计入 shaped line 的 `text`）。
+    pub(crate) len: usize,
+}
+
+/// 一个视觉行与 buffer 文本的映射。
+///
+/// 未插 hint 时 `buffer_len == shaped.len`、`splices` 为空，映射是恒等的；
+/// 插入 hint 后 shaped line 比 buffer 片段长，所有「buffer 偏移 ↔ 像素/显示
+/// 偏移」的换算都必须经过这里，否则光标/选区会被 hint 文本带偏。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LineSegment {
+    /// 该视觉行对应的 buffer 字节长度（不含 hint 文本）。
+    pub(crate) buffer_len: usize,
+    /// 该视觉行 buffer 末字符的 UTF-8 字节数（软换行边界修正用）。
+    pub(crate) last_char_len: usize,
+    /// 按 `at` 升序的 hint 插槽。
+    pub(crate) splices: SmallVec<[InlaySplice; 2]>,
+}
+
+impl LineSegment {
+    pub(crate) fn identity(buffer_len: usize, last_char_len: usize) -> Self {
+        Self {
+            buffer_len,
+            last_char_len,
+            splices: SmallVec::new(),
+        }
+    }
+
+    /// buffer 偏移（段内）→ shaped line 的显示字节偏移。
+    ///
+    /// 位于 hint 锚点时映射到 hint **之前**：光标/选区停在锚点，hint 始终在
+    /// 光标右侧（与 VSCode / Neovim 的 virtual text 行为一致）。
+    pub(crate) fn display_index(&self, buffer_index: usize) -> usize {
+        let buffer_index = buffer_index.min(self.buffer_len);
+        self.splices
+            .iter()
+            .take_while(|s| s.at < buffer_index)
+            .map(|s| s.len)
+            .sum::<usize>()
+            + buffer_index
+    }
+
+    /// shaped line 的显示字节偏移 → buffer 偏移（段内）。
+    ///
+    /// 落在 hint 文本内部时吸附到 hint 锚点：虚拟文本不产生光标停靠点。
+    pub(crate) fn buffer_index(&self, display_index: usize) -> usize {
+        let mut shift = 0;
+        for splice in &self.splices {
+            let start = splice.at + shift;
+            if display_index < start {
+                break;
+            }
+            if display_index < start + splice.len {
+                return splice.at;
+            }
+            shift += splice.len;
+        }
+        display_index.saturating_sub(shift).min(self.buffer_len)
+    }
+
+    /// 显示偏移是否落在某段 hint 文本内部（空白指示器要跳过这些空格）。
+    pub(crate) fn is_hint_text(&self, display_index: usize) -> bool {
+        let mut shift = 0;
+        for splice in &self.splices {
+            let start = splice.at + shift;
+            if display_index < start {
+                return false;
+            }
+            if display_index < start + splice.len {
+                return true;
+            }
+            shift += splice.len;
+        }
+        false
+    }
+}
+
 /// The layout info of a line with soft wrapped lines.
 pub(crate) struct LineLayout {
     /// Total bytes length of this line.
     len: usize,
     /// The soft wrapped lines of this line (Include the first line).
     pub(crate) wrapped_lines: SmallVec<[ShapedLine; 1]>,
+    /// 每个视觉行与 buffer 的映射，与 `wrapped_lines` 平行。
+    segments: SmallVec<[LineSegment; 1]>,
     pub(crate) longest_width: Pixels,
     pub(crate) whitespace_indicators: Option<WhitespaceIndicators>,
     /// Whitespace indicators: (line_index, x_position, is_tab)
@@ -431,18 +515,44 @@ impl LineLayout {
             len: 0,
             longest_width: px(0.),
             wrapped_lines: SmallVec::new(),
+            segments: SmallVec::new(),
             whitespace_chars: Vec::new(),
             whitespace_indicators: None,
         }
     }
 
-    pub(crate) fn lines(mut self, wrapped_lines: SmallVec<[ShapedLine; 1]>) -> Self {
-        self.set_wrapped_lines(wrapped_lines);
-        self
+    pub(crate) fn lines(self, wrapped_lines: SmallVec<[ShapedLine; 1]>) -> Self {
+        let segments = wrapped_lines
+            .iter()
+            .map(|line| {
+                let last_char_len = line
+                    .text
+                    .chars()
+                    .next_back()
+                    .map(char::len_utf8)
+                    .unwrap_or(0);
+                LineSegment::identity(line.len, last_char_len)
+            })
+            .collect::<SmallVec<[LineSegment; 1]>>();
+        self.with_segments(wrapped_lines, segments)
     }
 
-    pub(crate) fn set_wrapped_lines(&mut self, wrapped_lines: SmallVec<[ShapedLine; 1]>) {
-        self.len = wrapped_lines.iter().map(|l| l.len).sum();
+    /// 用带 hint 插槽的视觉行构造。
+    pub(crate) fn lines_with_segments(
+        self,
+        wrapped_lines: SmallVec<[ShapedLine; 1]>,
+        segments: SmallVec<[LineSegment; 1]>,
+    ) -> Self {
+        debug_assert_eq!(wrapped_lines.len(), segments.len());
+        self.with_segments(wrapped_lines, segments)
+    }
+
+    fn with_segments(
+        mut self,
+        wrapped_lines: SmallVec<[ShapedLine; 1]>,
+        segments: SmallVec<[LineSegment; 1]>,
+    ) -> Self {
+        self.len = segments.iter().map(|s| s.buffer_len).sum();
         let width = wrapped_lines
             .iter()
             .map(|l| l.width)
@@ -450,6 +560,8 @@ impl LineLayout {
             .unwrap_or_default();
         self.longest_width = width;
         self.wrapped_lines = wrapped_lines;
+        self.segments = segments;
+        self
     }
 
     pub(crate) fn with_whitespaces(mut self, indicators: Option<WhitespaceIndicators>) -> Self {
@@ -461,7 +573,12 @@ impl LineLayout {
         let space_indicator_offset = indicators.space.width.half();
 
         for (line_index, wrapped_line) in self.wrapped_lines.iter().enumerate() {
+            let segment = &self.segments[line_index];
             for (relative_offset, c) in wrapped_line.text.char_indices() {
+                // hint 文本里的空格/制表符不是 buffer 内容，不画空白点。
+                if segment.is_hint_text(relative_offset) {
+                    continue;
+                }
                 if matches!(c, ' ' | '\t') {
                     let is_tab = c == '\t';
                     let start_x = wrapped_line.x_for_index(relative_offset);
@@ -485,6 +602,12 @@ impl LineLayout {
         self.len
     }
 
+    /// 该行的第 `ix` 个视觉行的映射。
+    #[inline]
+    fn segment(&self, ix: usize) -> &LineSegment {
+        &self.segments[ix]
+    }
+
     /// Get the position (x, y) for the given index in this line layout.
     ///
     /// - The `offset` is a local byte index in this line layout.
@@ -503,24 +626,24 @@ impl LineLayout {
         let x_offset = last_layout.alignment_offset(self.longest_width);
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
+            let segment = self.segment(i);
             let is_last = i + 1 == self.wrapped_lines.len();
 
             let matches = if is_last || line_end_affinity {
                 // Inclusive: cursor can sit at end of this visual line.
-                offset >= acc_len && offset <= acc_len + line.len
+                offset >= acc_len && offset <= acc_len + segment.buffer_len
             } else {
                 // Exclusive: boundary offset belongs to the next visual line.
-                offset >= acc_len && offset < acc_len + line.len
+                offset >= acc_len && offset < acc_len + segment.buffer_len
             };
 
             if matches {
-                let x = line.x_for_index(offset.saturating_sub(acc_len)) + x_offset;
+                let local = offset.saturating_sub(acc_len);
+                let x = line.x_for_index(segment.display_index(local)) + x_offset;
                 return Some(point(x, offset_y));
             }
 
-            // Always advance by actual line length. The last line gets +1 so the
-            // cursor can be placed after the final character.
-            acc_len += if is_last { line.len + 1 } else { line.len };
+            acc_len += segment.buffer_len;
             offset_y += last_layout.line_height;
         }
 
@@ -534,18 +657,18 @@ impl LineLayout {
         let x = x - x_offset;
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
+            let segment = self.segment(i);
             let is_last = i + 1 == self.wrapped_lines.len();
             if x <= line.width {
-                let mut ix = line.closest_index_for_x(x);
-                if !is_last && ix == line.text.len() {
+                let mut ix = segment.buffer_index(line.closest_index_for_x(x));
+                if !is_last && ix == segment.buffer_len {
                     // For soft wrap line, we can't put the cursor at the end of the line.
-                    let c_len = line.text.chars().last().map(|c| c.len_utf8()).unwrap_or(0);
-                    ix = ix.saturating_sub(c_len);
+                    ix = ix.saturating_sub(segment.last_char_len);
                 }
 
                 return acc_len + ix;
             }
-            acc_len += line.text.len();
+            acc_len += segment.buffer_len;
         }
 
         acc_len
@@ -564,19 +687,19 @@ impl LineLayout {
         let mut line_top = px(0.);
         let x_offset = last_layout.alignment_offset(self.longest_width);
         for (i, line) in self.wrapped_lines.iter().enumerate() {
+            let segment = self.segment(i);
             let is_last = i + 1 == self.wrapped_lines.len();
             let line_bottom = line_top + last_layout.line_height;
             if pos.y >= line_top && pos.y < line_bottom {
-                let mut ix = line.closest_index_for_x(pos.x - x_offset);
-                if !is_last && ix == line.text.len() {
+                let mut ix = segment.buffer_index(line.closest_index_for_x(pos.x - x_offset));
+                if !is_last && ix == segment.buffer_len {
                     // For soft wrap line, we can't put the cursor at the end of the line.
-                    let c_len = line.text.chars().last().map(|c| c.len_utf8()).unwrap_or(0);
-                    ix = ix.saturating_sub(c_len);
+                    ix = ix.saturating_sub(segment.last_char_len);
                 }
                 return Some(offset + ix);
             }
 
-            offset += line.text.len();
+            offset += segment.buffer_len;
             line_top = line_bottom;
         }
 
@@ -591,14 +714,15 @@ impl LineLayout {
         let mut offset = 0;
         let mut line_top = px(0.);
         let x_offset = last_layout.alignment_offset(self.longest_width);
-        for line in self.wrapped_lines.iter() {
+        for (i, line) in self.wrapped_lines.iter().enumerate() {
+            let segment = self.segment(i);
             let line_bottom = line_top + last_layout.line_height;
             if pos.y >= line_top && pos.y < line_bottom {
-                let ix = line.index_for_x(pos.x - x_offset)?;
+                let ix = segment.buffer_index(line.index_for_x(pos.x - x_offset)?);
                 return Some(offset + ix);
             }
 
-            offset += line.text.len();
+            offset += segment.buffer_len;
             line_top = line_bottom;
         }
 
@@ -1065,5 +1189,61 @@ mod tests {
         apply_edit(&mut incr, &mut full, &mut text, first_line, "ré\n");
         let all = 0..text.len();
         apply_edit(&mut incr, &mut full, &mut text, all, "");
+    }
+
+    #[test]
+    fn line_segment_maps_buffer_and_display_indices() {
+        // 文本 `let x = 1`；在 `x` 之后（offset 5）插入 `: i32`。
+        let segment = LineSegment {
+            buffer_len: 9,
+            last_char_len: 1,
+            splices: smallvec::smallvec![InlaySplice { at: 5, len: 5 }],
+        };
+
+        // 锚点处的光标停在 hint 之前；锚点之后的字符整体右移 hint 宽度。
+        assert_eq!(segment.display_index(5), 5);
+        assert_eq!(segment.display_index(6), 11);
+        assert_eq!(segment.display_index(9), 14);
+
+        // hint 内部任意显示位置都吸附回锚点：虚拟文本不产生光标停靠点。
+        assert_eq!(segment.buffer_index(5), 5);
+        assert_eq!(segment.buffer_index(9), 5);
+        assert_eq!(segment.buffer_index(10), 5);
+        assert_eq!(segment.buffer_index(11), 6);
+
+        assert!(segment.is_hint_text(5));
+        assert!(segment.is_hint_text(9));
+        assert!(!segment.is_hint_text(4));
+        assert!(!segment.is_hint_text(10));
+    }
+
+    #[test]
+    fn line_segment_keeps_same_offset_hints_in_order_and_cursor_before_them() {
+        let segment = LineSegment {
+            buffer_len: 3,
+            last_char_len: 1,
+            splices: smallvec::smallvec![
+                InlaySplice { at: 1, len: 2 },
+                InlaySplice { at: 1, len: 3 },
+            ],
+        };
+
+        // 同一锚点的多个 hint 按插入顺序累加。
+        assert_eq!(segment.display_index(1), 1);
+        assert_eq!(segment.display_index(2), 7);
+        assert_eq!(segment.buffer_index(2), 1);
+        assert_eq!(segment.buffer_index(5), 1);
+        assert_eq!(segment.buffer_index(6), 1);
+        assert_eq!(segment.buffer_index(7), 2);
+
+        // 行尾锚点的 hint 在光标右侧，不把光标推进行尾之外。
+        let end_hint = LineSegment {
+            buffer_len: 3,
+            last_char_len: 1,
+            splices: smallvec::smallvec![InlaySplice { at: 3, len: 4 }],
+        };
+        assert_eq!(end_hint.display_index(3), 3);
+        assert_eq!(end_hint.buffer_index(4), 3);
+        assert!(end_hint.is_hint_text(3));
     }
 }

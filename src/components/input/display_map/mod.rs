@@ -20,7 +20,7 @@ mod wrap_map;
 // Re-export public API
 pub use self::display_map::DisplayMap;
 pub use self::display_map::{GitInsertedLine, GitInsertion};
-pub(crate) use self::text_wrapper::LineLayout;
+pub(crate) use self::text_wrapper::{InlaySplice, LineLayout, LineSegment};
 
 // Re-export fold model (zed-style)
 pub use fold_map::Fold;

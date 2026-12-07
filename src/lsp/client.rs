@@ -868,6 +868,25 @@ impl LspClient {
         self.conn.is_registered(method)
     }
 
+    /// `workspace/inlayHint/refresh` 的代际计数。
+    ///
+    /// 客户端是共享的（一个服务器进程服务多个标签），编辑器各自记住上次
+    /// 见到的代际；变化就重发自己的可见区请求。
+    pub fn inlay_refresh_generation(&self) -> u64 {
+        self.conn.inlay_refresh_generation()
+    }
+
+    /// 服务器是否支持 `textDocument/inlayHint`。
+    ///
+    /// 能力可能来自 `initialize` 的静态声明，也可能由服务器启动后动态
+    /// 注册。两者都不满足时不发请求：部分服务器对未声明的方法直接报错。
+    pub fn supports_inlay_hints(&self) -> bool {
+        matches!(
+            &self.capabilities.capabilities.inlay_hint_provider,
+            Some(lsp_types::OneOf::Left(true)) | Some(lsp_types::OneOf::Right(_))
+        ) || self.is_registered("textDocument/inlayHint")
+    }
+
     /// 服务器是否声明 `codeActionProvider.resolveProvider`。
     fn supports_code_action_resolve(&self) -> bool {
         supports_code_action_resolve(&self.capabilities.capabilities)

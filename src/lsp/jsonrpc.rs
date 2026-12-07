@@ -370,6 +370,12 @@ pub struct Connection {
     /// `InitializeResult.capabilities` 里，而是启动后由服务器动态注册。
     /// 不记录就无法判断「该不该发这个通知」。
     registered_methods: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// 服务器发过多少次 `workspace/inlayHint/refresh`。
+    ///
+    /// 这是**共享**连接上的计数器：多个标签共用一个服务器进程，编辑器各自
+    /// 记住「上次见到的是第几代」，代际变化就重发可见区请求。用共享计数
+    /// 而不是一次性 flag，才能让每个标签都收到同一次刷新。
+    inlay_refresh_generation: Arc<std::sync::atomic::AtomicU64>,
     /// 服务器通过 `client/registerCapability` 注册的
     /// `workspace/didChangeWatchedFiles` **glob 模式**。
     ///
@@ -521,6 +527,7 @@ impl Connection {
             process: Arc::new(Mutex::new(process)),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             registered_methods: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            inlay_refresh_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             watched_globs: Arc::new(Mutex::new(Vec::new())),
             logger,
         };
@@ -539,6 +546,7 @@ impl Connection {
         let closed2 = conn.closed.clone();
         let replies2 = conn.replies.clone();
         let registered2 = Arc::clone(&conn.registered_methods);
+        let inlay_refresh2 = Arc::clone(&conn.inlay_refresh_generation);
         let globs2 = Arc::clone(&conn.watched_globs);
         let logger2 = conn.logger.clone();
         smol::spawn(async move {
@@ -548,6 +556,7 @@ impl Connection {
                 pending2,
                 subscribers,
                 registered2,
+                inlay_refresh2,
                 globs2,
                 logger2,
             )
@@ -600,6 +609,12 @@ impl Connection {
     /// 服务器是否动态注册过某个方法（`client/registerCapability`）。
     pub fn is_registered(&self, method: &str) -> bool {
         self.registered_methods.lock().contains(method)
+    }
+
+    /// `workspace/inlayHint/refresh` 的代际计数（只增不减）。
+    pub fn inlay_refresh_generation(&self) -> u64 {
+        self.inlay_refresh_generation
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// 服务器注册过的 `didChangeWatchedFiles` glob（空 = 没注册过）。
@@ -894,6 +909,7 @@ impl Connection {
             process: Arc::clone(&self.process),
             closed: Arc::clone(&self.closed),
             registered_methods: Arc::clone(&self.registered_methods),
+            inlay_refresh_generation: Arc::clone(&self.inlay_refresh_generation),
             watched_globs: Arc::clone(&self.watched_globs),
             logger: self.logger.clone(),
         }
@@ -916,12 +932,14 @@ impl Drop for Connection {
 /// 这个循环**不碰写端**：要应答就丢进队列，由 [`reply_writer`] 落笔。它一旦
 /// 停在写锁上，服务器等不到应答、我们等不到它后续的字节，远端 channel 的
 /// 缓冲就是这两者之间的死结。
+#[allow(clippy::too_many_arguments)]
 async fn read_loop<R>(
     stdout: R,
     replies: Sender<OutgoingReply>,
     pending: Pending,
     subscribers: Arc<Mutex<Vec<Subscription>>>,
     registered_methods: Arc<Mutex<std::collections::HashSet<String>>>,
+    inlay_refresh_generation: Arc<std::sync::atomic::AtomicU64>,
     watched_globs: Arc<Mutex<Vec<String>>>,
     logger: Option<Arc<dyn LogSink>>,
 ) -> Result<()>
@@ -942,6 +960,9 @@ where
             // 记录/清除服务器动态注册的能力（在应答之前处理，保证
             // 「注册成功」与「我们记住了」是同一时刻）。
             if let Message::Request { method, params, .. } = &msg {
+                if method == "workspace/inlayHint/refresh" {
+                    inlay_refresh_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 record_dynamic_registration(&registered_methods, &watched_globs, method, params);
             }
             if let Some((id, reply)) = dispatch(msg, &pending, &subscribers) {

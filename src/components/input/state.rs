@@ -403,6 +403,8 @@ pub(crate) struct LastLayout {
     /// 生成 `lines` 时的文本版本、字号与 run 列表；三者与可见行都未变时
     /// 可直接复用整形结果，跳过每帧 `shape_line`。
     pub(crate) text_version: u64,
+    /// 生成 `lines` 时的 Inlay Hint 版本（hint 文本会拼进整形结果）。
+    pub(crate) inlay_hints_version: u64,
     pub(crate) font_size: Pixels,
     pub(crate) runs: Rc<Vec<TextRun>>,
     /// 生成 `lines` 时是否带空白指示器（•/→），避免关闭开关后复用带标记的行。
@@ -731,6 +733,13 @@ pub struct InputState {
     lsp_highlights: Option<Vec<Range<usize>>>,
     /// LSP Inlay Hint，按 buffer 行号分组（渲染时按可见行查找）。
     inlay_hints: std::collections::HashMap<usize, Vec<crate::lsp::features::InlayHintData>>,
+    /// Inlay Hint 内容版本：每次设置/清空时自增，布局缓存据此失效。
+    inlay_hints_version: u64,
+    /// Inlay Hint 请求序号：只允许最新一次请求的响应落地。
+    ///
+    /// 快速滚动会连发多个可见区请求；若旧请求后返回、覆盖新结果，当前
+    /// 视口会「看起来没有 hint」，而请求去重键已经前进，不会自动重发。
+    inlay_hint_request_seq: u64,
     /// LSP 折叠范围的落地槽。
     pending_folds: Vec<crate::lsp::features::FoldRange>,
     /// 补全菜单的文本锚点（字节偏移）。
@@ -872,6 +881,8 @@ impl InputState {
             pending_symbols: None,
             lsp_highlights: None,
             inlay_hints: std::collections::HashMap::new(),
+            inlay_hints_version: 0,
+            inlay_hint_request_seq: 0,
             pending_folds: Vec::new(),
             completion_anchor: None,
             completion_menu: None,
@@ -1268,6 +1279,12 @@ impl InputState {
     ///   出的语法树应用到新文本上。
     fn bump_text_version(&mut self) {
         self.text_version = self.text_version.wrapping_add(1);
+        // 旧 hint 的字节偏移全部失效：继续按旧位置绘制会错位到别的字符上。
+        // 先清空，等下一次可见区请求返回；期间宁可少画，不能画错。
+        if !self.inlay_hints.is_empty() {
+            self.inlay_hints.clear();
+            self.inlay_hints_version = self.inlay_hints_version.wrapping_add(1);
+        }
     }
 
     /// Set the text of the input field without requiring a window.

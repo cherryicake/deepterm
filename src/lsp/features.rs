@@ -966,19 +966,21 @@ pub fn to_fold_ranges(ranges: Vec<lsp_types::FoldingRange>) -> Vec<FoldRange> {
 /// 一个 inlay hint（已换算成字节偏移）。
 #[derive(Debug, Clone)]
 pub struct InlayHintData {
-    /// 插入位置（字节偏移）。
+    /// 插入位置（字节偏移）。hint 文本插在这个位置**之前**，
+    /// 即该位置的 buffer 字符仍在 hint 之后。
     pub offset: usize,
     pub text: String,
-    /// 是否放在插入点之后（参数名 hint 通常是 true）。
-    pub after: bool,
 }
 
 /// `InlayHint[]` → 编辑器 hint。
+///
+/// 与 Zed/VSCode 一致：`padding_left` / `padding_right` 是**间距**，
+/// 不是「放在插入点前/后」；按需补一个空格即可（label 本身已带空格则不补）。
 pub fn to_inlay_hints(rope: &Rope, hints: Vec<lsp_types::InlayHint>) -> Vec<InlayHintData> {
     hints
         .into_iter()
         .filter_map(|h| {
-            let text = match &h.label {
+            let mut text = match &h.label {
                 lsp_types::InlayHintLabel::String(s) => s.clone(),
                 lsp_types::InlayHintLabel::LabelParts(parts) => {
                     parts.iter().map(|p| p.value.clone()).collect()
@@ -987,12 +989,17 @@ pub fn to_inlay_hints(rope: &Rope, hints: Vec<lsp_types::InlayHint>) -> Vec<Inla
             if text.is_empty() {
                 return None;
             }
+            // 单行渲染：label 里的换行/制表符按空格处理，避免破坏行内排版。
+            text = text.replace(['\n', '\r', '\t'], " ");
+            if h.padding_left.unwrap_or(false) && !text.starts_with(' ') {
+                text.insert(0, ' ');
+            }
+            if h.padding_right.unwrap_or(false) && !text.ends_with(' ') {
+                text.push(' ');
+            }
             Some(InlayHintData {
                 offset: position_to_offset(rope, h.position),
                 text,
-                // `padding_left` 为真表示 hint 应出现在插入点之后
-                // （如参数名），否则在前（如类型标注）。
-                after: h.padding_left.unwrap_or(false),
             })
         })
         .collect()
@@ -1578,8 +1585,28 @@ mod tests {
         ];
         let out = to_inlay_hints(&rope, hints);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, ": i32");
-        assert!(out[0].after);
+        // padding_left 补在 label 左侧，与 Zed 一致。
+        assert_eq!(out[0].text, " : i32");
+        assert_eq!(out[0].offset, 4);
+    }
+
+    #[test]
+    fn inlay_hints_apply_right_padding_and_keep_position() {
+        let rope = rope("foo(a, b);");
+        let hints = vec![lsp_types::InlayHint {
+            position: pos(0, 4),
+            label: lsp_types::InlayHintLabel::String("a:".into()),
+            kind: None,
+            text_edits: None,
+            tooltip: None,
+            padding_left: None,
+            padding_right: Some(true),
+            data: None,
+        }];
+        let out = to_inlay_hints(&rope, hints);
+        assert_eq!(out.len(), 1);
+        // padding 是间距，hint 仍锚在 `a` 之前（offset = 4）。
+        assert_eq!(out[0].text, "a: ");
         assert_eq!(out[0].offset, 4);
     }
 

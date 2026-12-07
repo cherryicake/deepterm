@@ -15,7 +15,7 @@ use crate::{
         RopeExt as _,
         blink_cursor::CURSOR_WIDTH,
         cursor::{CursorLayout, CursorShape},
-        display_map::LineLayout,
+        display_map::{InlaySplice, LineLayout, LineSegment},
     },
     editor::markdown_live::scrollbar::{
         BAR_THICKNESS, GRAB_SLOP, THUMB_RADIUS, scroll_for_drag, thumb_metrics,
@@ -2042,7 +2042,7 @@ impl TextElement {
         last_layout: &LastLayout,
         font_size: Pixels,
         runs: &[TextRun],
-        _default_color: Hsla,
+        hint_color: Hsla,
         whitespace_indicators: Option<WhitespaceIndicators>,
         window: &mut Window,
     ) -> Vec<LineLayout> {
@@ -2128,12 +2128,31 @@ impl TextElement {
 
             debug_assert_eq!(line_item.len(), line_text.len());
 
-            let run_offset = display_text.line_start_offset(buffer_line) - first_line_start;
+            let line_start = display_text.line_start_offset(buffer_line);
+            let run_offset = line_start - first_line_start;
+
+            // 本行 hint：全局字节偏移 → 行内列。文本失同步时 hint 可能越界，
+            // 越界的直接丢弃（否则会切在字符中间 panic）。
+            let mut line_hints: Vec<(usize, &crate::lsp::features::InlayHintData)> = state
+                .inlay_hints_by_line()
+                .get(&buffer_line)
+                .map(|hints| {
+                    hints
+                        .iter()
+                        .filter_map(|hint| {
+                            let at = hint.offset.checked_sub(line_start)?;
+                            (at <= line_text.len()).then_some((at, hint))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            line_hints.sort_by_key(|(at, _)| *at);
+
             let mut wrapped_lines = SmallVec::with_capacity(1);
+            let mut segments = SmallVec::with_capacity(1);
+            let wrap_count = line_item.wrapped_lines.len();
 
-            for range in &line_item.wrapped_lines {
-                let mut line_runs = runs_for_range(runs, run_offset, range);
-
+            for (wrap_ix, range) in line_item.wrapped_lines.iter().enumerate() {
                 // Defensive checks to avoid panics from out-of-sync display map
                 if range.start > line_text.len()
                     || range.end > line_text.len()
@@ -2149,6 +2168,7 @@ impl TextElement {
                     continue;
                 }
 
+                let line_runs = runs_for_range(runs, run_offset, range);
                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
                 let runs_len: usize = line_runs.iter().map(|r| r.len).sum();
                 if runs_len != sub_line.len() {
@@ -2169,19 +2189,28 @@ impl TextElement {
                         first_line_start
                     );
                 }
-                // 高亮 span 与文本失同步时 runs 可能比 sub_line 长；
-                // GPUI 的 layout_line 会按 run.len 逐段 split_at，
-                // 超长即 slice_error_fail abort。这里必须先截断再整形。
-                normalize_runs_for_text(&mut line_runs, sub_line.as_ref());
-                let shaped_line = window
-                    .text_system()
-                    .shape_line(sub_line, font_size, &line_runs, None);
+
+                // hint 落在软换行边界时归到下一段；最后一段包含行尾锚点。
+                let is_last_wrap = wrap_ix + 1 == wrap_count;
+                let seg_hints: Vec<(usize, &crate::lsp::features::InlayHintData)> = line_hints
+                    .iter()
+                    .filter(|(at, _)| {
+                        *at >= range.start
+                            && (*at < range.end || (is_last_wrap && *at == range.end))
+                    })
+                    .copied()
+                    .collect();
+
+                let (shaped_line, segment) = shape_line_with_hints(
+                    &line_text, range, runs, run_offset, &seg_hints, font_size, hint_color, window,
+                );
 
                 wrapped_lines.push(shaped_line);
+                segments.push(segment);
             }
 
             let line_layout = LineLayout::new()
-                .lines(wrapped_lines)
+                .lines_with_segments(wrapped_lines, segments)
                 .with_whitespaces(whitespace_indicators.clone());
             lines.push(line_layout);
         }
@@ -2570,6 +2599,15 @@ impl TextElement {
             .style
             .editor_foreground
             .unwrap_or(text_style.color);
+        // Inlay Hint 颜色与 Zed 一致：优先语法主题的 `hint`，退回状态色 `hint`。
+        // 直接借 `cx.theme()` 会在下面 `window.text_style()` 处撞借用检查，
+        // 先拷成一个独立颜色。
+        let hint_color = cx
+            .theme()
+            .highlight_theme
+            .style("hint")
+            .and_then(|style| style.color)
+            .unwrap_or_else(|| cx.theme().highlight_theme.style.status.hint(cx));
         text_style.color = fg;
         let placeholder_rope;
         let masked_rope;
@@ -2657,6 +2695,7 @@ impl TextElement {
             git_insert_baseline,
             lines: Rc::new(vec![]),
             text_version: state.text_version,
+            inlay_hints_version: state.inlay_hints_version(),
             font_size: text_size,
             runs: Rc::new(Vec::new()),
             has_whitespace_indicators: false,
@@ -2745,6 +2784,7 @@ impl TextElement {
             && state.last_layout.as_ref().is_some_and(|last| {
                 !last.has_whitespace_indicators
                     && last.text_version == state.text_version
+                    && last.inlay_hints_version == state.inlay_hints_version()
                     && last.font_size == text_size
                     && last.text_align == state.text_align
                     && last.visible_buffer_lines == last_layout.visible_buffer_lines
@@ -2764,7 +2804,7 @@ impl TextElement {
                 &last_layout,
                 text_size,
                 runs.as_slice(),
-                fg,
+                hint_color,
                 whitespace_indicators,
                 window,
             ))
@@ -2793,6 +2833,10 @@ impl TextElement {
                     wrap_width,
                 )
                 .width;
+        }
+        // 整形后的可见行可能因 Inlay Hint 变宽；取较大值，滚动范围才够。
+        if let Some(visible_width) = lines.iter().map(|line| line.longest_width).max() {
+            longest_line_width = longest_line_width.max(visible_width);
         }
         last_layout.lines = lines;
         last_layout.runs = runs;
@@ -3684,26 +3728,7 @@ impl TextElement {
         let mut fold_click_targets: Vec<(usize, Bounds<Pixels>)> = Vec::new();
         let fold_placeholder_bg = cx.theme().text.opacity(0.055);
 
-        // Inlay Hint 的渲染素材：在循环外取一次，避免每行都读一次实体锁、
-        // 也不必每行都重算字体。空时不进入绘制分支。
-        // 克隆一份：hint 只在可见行上，量很小；而下面的绘制循环要反复
-        // 可变借用 `cx`，持着实体读锁过不去借用检查。
-        let inlay_hints_by_line = self.state.read(cx).inlay_hints_by_line().clone();
-        let inlay_style = window.text_style();
-        let inlay_font = inlay_style.font();
-        let inlay_font_size = self
-            .state
-            .read(cx)
-            .font_size
-            .unwrap_or_else(|| inlay_style.font_size.to_pixels(window.rem_size()));
-
-        for (i, (line, buffer_line)) in prepaint
-            .last_layout
-            .lines
-            .iter()
-            .zip(prepaint.last_layout.visible_buffer_lines.iter())
-            .enumerate()
-        {
+        for (i, line) in prepaint.last_layout.lines.iter().enumerate() {
             offset_y += line_height * prepaint.last_layout.git_insert_delta(i) as f32;
             let line_y = origin.y + offset_y;
             let p = point(
@@ -3720,42 +3745,6 @@ impl TextElement {
                 window,
                 cx,
             );
-
-            // LSP Inlay Hint：画在该行正文之后（行尾追加式）。
-            //
-            // 真正的 inlay 插在字符之间，需要把一行切成两段分别 shape 再拼
-            // 回去；首版用「行尾追加」这个更简单的形态——类型标注类 hint 的
-            // 语义基本保留，而实现成本与改动风险都低一个量级。
-            if let Some(hints) = inlay_hints_by_line.get(buffer_line) {
-                let mut hint_x = p.x + line.longest_width;
-                for hint in hints {
-                    let run = window.text_system().shape_line(
-                        gpui::SharedString::from(hint.text.clone()),
-                        inlay_font_size,
-                        &[TextRun {
-                            // TextRun.len 是 UTF-8 字节数，不是字符数：中文
-                            // inlay hint 用 chars().count() 会少算字节，尾部字符
-                            // 拿不到字体/颜色。
-                            len: hint.text.len(),
-                            font: inlay_font.clone(),
-                            color: cx.theme().ui.text_muted,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    );
-                    _ = run.paint(
-                        point(hint_x, line_y),
-                        line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    hint_x += run.width;
-                }
-            }
 
             offset_y += line.size(line_height).height;
         }
@@ -4690,6 +4679,149 @@ pub(super) fn runs_for_range(
     }
 
     result
+}
+
+/// 把 `buffer[start..end]` 追加到显示文本，并补齐对应的语法 runs。
+///
+/// `global_base` 是 `buffer[0]` 在 `runs` 坐标系里的偏移（即
+/// `run_offset + range.start`）。`runs` 与文本失同步时先按子串截断，再从
+/// 尾部补默认 run：GPUI 的 `layout_line` 按 `run.len` 逐段切文本，长度多了
+/// 会越界、少了会让尾部字符没有样式。
+#[allow(clippy::too_many_arguments)]
+fn append_buffer_chunk(
+    buffer: &str,
+    runs: &[TextRun],
+    global_base: usize,
+    start: usize,
+    end: usize,
+    fallback: &TextRun,
+    text: &mut String,
+    out: &mut Vec<TextRun>,
+) {
+    if start >= end {
+        return;
+    }
+    let mut chunk_runs = runs_for_range(runs, global_base, &(start..end));
+    normalize_runs_for_text(&mut chunk_runs, &buffer[start..end]);
+    let covered: usize = chunk_runs.iter().map(|r| r.len).sum();
+    if covered < end - start {
+        chunk_runs.push(TextRun {
+            len: end - start - covered,
+            ..fallback.clone()
+        });
+    }
+    text.push_str(&buffer[start..end]);
+    out.extend(chunk_runs);
+}
+
+/// 把一个视觉行整形为「buffer 文本 + Inlay Hint」的显示行。
+///
+/// `range` 是该视觉行在 `line_text` 里的字节区间；`seg_hints` 是已按偏移
+/// 排序、已换算成**行内**偏移的 hint（可含 `range.end`，即行尾锚点）。
+/// hint 文本被直接拼进该行，语法高亮仍按原 buffer 切片，因此光标、选区、
+/// 点击定位只需要一套坐标（[`LineSegment`] 负责 buffer ↔ 显示偏移换算）。
+#[allow(clippy::too_many_arguments)]
+fn shape_line_with_hints(
+    line_text: &str,
+    range: &Range<usize>,
+    runs: &[TextRun],
+    run_offset: usize,
+    seg_hints: &[(usize, &crate::lsp::features::InlayHintData)],
+    font_size: Pixels,
+    hint_color: Hsla,
+    window: &mut Window,
+) -> (ShapedLine, LineSegment) {
+    let buffer = &line_text[range.clone()];
+    let buffer_len = buffer.len();
+    let last_char_len = buffer.chars().next_back().map(char::len_utf8).unwrap_or(0);
+    // hint 用编辑器的**基础**字体：语法 run 可能带粗体/斜体，不能拿第一个
+    // run 的 Font 当模板。补缺 run 也用基础前景色，避免把代码染成 hint 色。
+    let base_style = window.text_style();
+    let hint_font = base_style.font();
+    let fallback_color = base_style.color;
+    let fallback = TextRun {
+        len: 0,
+        font: hint_font.clone(),
+        color: fallback_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+
+    let hint_bytes: usize = seg_hints.iter().map(|(_, hint)| hint.text.len()).sum();
+    let mut text = String::with_capacity(buffer_len + hint_bytes);
+    let mut display_runs: Vec<TextRun> = Vec::with_capacity(runs.len() + seg_hints.len());
+    let mut splices: SmallVec<[InlaySplice; 2]> = SmallVec::new();
+
+    // 子区间以视觉行起点为 0；runs 的坐标系从首个可见行起点开始。
+    let global_base = run_offset + range.start;
+    let mut prev = 0;
+    for &(at, hint) in seg_hints {
+        let at = at.saturating_sub(range.start).min(buffer_len);
+        // 锚点必须在字符边界上；越界/落在多字节字符中间的 hint 直接丢弃。
+        if hint.text.is_empty() || at < prev || !buffer.is_char_boundary(at) {
+            continue;
+        }
+
+        append_buffer_chunk(
+            buffer,
+            runs,
+            global_base,
+            prev,
+            at,
+            &fallback,
+            &mut text,
+            &mut display_runs,
+        );
+        text.push_str(&hint.text);
+        display_runs.push(TextRun {
+            len: hint.text.len(),
+            font: fallback.font.clone(),
+            color: hint_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        splices.push(InlaySplice {
+            at,
+            len: hint.text.len(),
+        });
+        prev = at;
+    }
+    append_buffer_chunk(
+        buffer,
+        runs,
+        global_base,
+        prev,
+        buffer_len,
+        &fallback,
+        &mut text,
+        &mut display_runs,
+    );
+
+    // 防御性收尾：runs 必须恰好覆盖显示文本，否则 GPUI 会切越界。
+    normalize_runs_for_text(&mut display_runs, &text);
+    let covered: usize = display_runs.iter().map(|r| r.len).sum();
+    if covered < text.len() {
+        display_runs.push(TextRun {
+            len: text.len() - covered,
+            ..fallback
+        });
+    }
+
+    let shaped_line =
+        window
+            .text_system()
+            .shape_line(SharedString::from(text), font_size, &display_runs, None);
+
+    (
+        shaped_line,
+        LineSegment {
+            buffer_len,
+            last_char_len,
+            splices,
+        },
+    )
 }
 
 /// 一行缩进前缀的参考线 x 坐标（相对正文左缘）：第 k 项 = 第 k 层
@@ -5949,6 +6081,7 @@ mod tests {
                     git_insert_shift: Rc::new(Vec::new()),
                     git_insert_baseline: 0,
                     text_version: state.text_version,
+                    inlay_hints_version: state.inlay_hints_version(),
                     font_size: px(14.),
                     runs: Rc::new(Vec::new()),
                     has_whitespace_indicators: false,

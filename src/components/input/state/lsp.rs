@@ -368,8 +368,11 @@ impl InputState {
     }
 
     /// 设置 LSP Inlay Hint（按 buffer 行号分组）。
+    ///
+    /// 同一行的 hint 按偏移排序：渲染时按「从左到右」拼接。
     pub fn set_inlay_hints(&mut self, hints: Vec<crate::lsp::features::InlayHintData>) {
         self.inlay_hints.clear();
+        self.inlay_hints_version = self.inlay_hints_version.wrapping_add(1);
         for hint in hints {
             // hint 的偏移 → 行号：inlay 画在它所属那一行。
             let row = self
@@ -377,6 +380,38 @@ impl InputState {
                 .byte_to_line_idx(hint.offset.min(self.text.len()), ropey::LineType::LF);
             self.inlay_hints.entry(row).or_default().push(hint);
         }
+        for hints in self.inlay_hints.values_mut() {
+            hints.sort_by_key(|h| h.offset);
+        }
+    }
+
+    /// Inlay Hint 内容的版本号：每次设置时自增，布局缓存据此失效。
+    pub fn inlay_hints_version(&self) -> u64 {
+        self.inlay_hints_version
+    }
+
+    /// 登记一次新的 Inlay Hint 请求，返回请求代号。
+    ///
+    /// 响应落地时必须带上这个代号（见 [`Self::set_inlay_hints_if_current`]）：
+    /// 滚动会连发多个可见区请求，旧请求后返回时不能覆盖新结果。
+    pub fn begin_inlay_hint_request(&mut self) -> u64 {
+        self.inlay_hint_request_seq = self.inlay_hint_request_seq.wrapping_add(1);
+        self.inlay_hint_request_seq
+    }
+
+    /// 只在 `request_seq` 仍是最新请求时应用 hint。
+    ///
+    /// 返回 `false` 表示响应已过期、被丢弃。
+    pub fn set_inlay_hints_if_current(
+        &mut self,
+        request_seq: u64,
+        hints: Vec<crate::lsp::features::InlayHintData>,
+    ) -> bool {
+        if request_seq != self.inlay_hint_request_seq {
+            return false;
+        }
+        self.set_inlay_hints(hints);
+        true
     }
 
     /// 按 buffer 行号索引的 Inlay Hint（渲染用）。

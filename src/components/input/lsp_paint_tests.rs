@@ -1113,3 +1113,112 @@ fn hover_target_is_none_over_the_line_numbers(cx: &mut gpui::TestAppContext) {
         assert!(offset.is_some(), "正文左缘（y = {y}）必须能取到 hover 目标");
     }
 }
+
+/// Inlay Hint 必须渲染在行内锚点处（VSCode/Neovim 的 virtual text 行为），
+/// 而不是旧实现的「整行尾部追加」。
+#[gpui::test]
+fn inlay_hint_paints_inline_at_anchor(cx: &mut gpui::TestAppContext) {
+    let text = "fn main() {\n    let x = 1;\n}\n";
+    let second_line = "    let x = 1;";
+    let line_start = text.find(second_line).expect("second line");
+    let x_at = second_line.find('x').expect("x");
+    // hint 锚在 `x` 之后（LSP Position 语义：插在该位置之前）。
+    let hint_offset = line_start + x_at + 1;
+
+    let input = draw_with(text, cx, |state, _| {
+        state.set_inlay_hints(vec![crate::lsp::features::InlayHintData {
+            offset: hint_offset,
+            text: ": i32".into(),
+        }]);
+    });
+
+    let (shaped, anchor_x, after_x, click_in_hint, click_after) =
+        input.read_with(cx, |state, _| {
+            let layout = state.last_layout.as_ref().expect("layout");
+            let line = &layout.lines[1];
+            let shaped = line.wrapped_lines[0].text.to_string();
+            let anchor = line
+                .position_for_index(x_at + 1, layout, false)
+                .expect("anchor position");
+            let after = line
+                .position_for_index(x_at + 2, layout, false)
+                .expect("position after hint");
+            let click_in_hint = line.closest_index_for_x(anchor.x + px(1.), layout);
+            let click_after = line.closest_index_for_x(after.x, layout);
+            (shaped, anchor.x, after.x, click_in_hint, click_after)
+        });
+
+    assert_eq!(
+        shaped, "    let x: i32 = 1;",
+        "hint 应拼在 `x` 之后、`=` 之前"
+    );
+    assert!(
+        !shaped.ends_with(": i32"),
+        "hint 不应再追加到行尾: {shaped:?}"
+    );
+    assert!(
+        after_x > anchor_x,
+        "锚点后的文本必须被 hint 宽度推后: anchor={anchor_x:?} after={after_x:?}"
+    );
+    // 点在 hint 文本上：光标吸附到锚点（不进入虚拟文本）。
+    assert_eq!(click_in_hint, x_at + 1);
+    // 点过 hint 之后：恢复正常的 buffer 列。
+    assert_eq!(click_after, x_at + 2);
+}
+
+/// hint 是异步到达的：首帧没有 hint，响应落地后下一帧必须重新整形。
+///
+/// 回归点：`can_reuse_lines` 只比文本/字号/runs，hint 变化不会让缓存失效，
+/// 于是 hint 要等到下次编辑或缩放字号才出现。
+#[gpui::test]
+fn inlay_hint_arrival_invalidates_line_cache(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        crate::theme::init(cx);
+        crate::sidebar_view::font_settings::FontState::init(cx);
+    });
+
+    let cell = std::cell::RefCell::new(None);
+    let (_host, vcx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .code_editor("rust")
+                .multi_line(true)
+        });
+        input.update(cx, |s, cx| {
+            s.set_value("fn main() {\n    let x = 1;\n}\n", window, cx);
+        });
+        *cell.borrow_mut() = Some(input.clone());
+        EditorHost(input)
+    });
+    let input = cell.into_inner().unwrap();
+
+    let _ = vcx.refresh();
+    let text = input.read_with(vcx, |s, _| {
+        s.last_layout.as_ref().expect("layout").lines[1].wrapped_lines[0]
+            .text
+            .to_string()
+    });
+    assert_eq!(text, "    let x = 1;");
+
+    let hint_offset = "fn main() {\n".len() + "    let x".len();
+    vcx.update(|_window, app| {
+        input.update(app, |state, cx| {
+            state.set_inlay_hints(vec![crate::lsp::features::InlayHintData {
+                offset: hint_offset,
+                text: ": i32".into(),
+            }]);
+            cx.notify();
+        });
+    });
+    let _ = vcx.refresh();
+
+    let text = input.read_with(vcx, |s, _| {
+        s.last_layout.as_ref().expect("layout").lines[1].wrapped_lines[0]
+            .text
+            .to_string()
+    });
+    assert_eq!(
+        text, "    let x: i32 = 1;",
+        "hint 到达后必须让已缓存的整形行失效"
+    );
+}

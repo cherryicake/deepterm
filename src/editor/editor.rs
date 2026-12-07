@@ -751,8 +751,11 @@ pub struct Editor {
     nav_history: Vec<NavLocation>,
     /// 上次请求文档高亮时的光标位置（避免重复请求）。
     last_highlight_cursor: Option<usize>,
-    /// 上次请求 Inlay Hint 的可见区间（避免重复请求）。
-    last_inlay_range: Option<lsp_types::Range>,
+    /// 上次请求 Inlay Hint 的 `(uri, 文本版本, 刷新代际, 可见区间)`。
+    ///
+    /// 不能只记可见区间：切标签后区间可能恰好相同，打字后区间也通常不变，
+    /// 只比区间会让 hint 一直挂着旧位置或干脆不再刷新。
+    last_inlay_request: Option<(lsp_types::Url, u64, u64, lsp_types::Range)>,
     /// 上次请求签名帮助时的光标位置（避免重复请求）。
     last_signature_cursor: Option<usize>,
     /// 当前 hover 浮层里显示的是不是签名帮助。
@@ -977,7 +980,7 @@ impl Editor {
             symbols_panel: None,
             nav_history: Vec::new(),
             last_highlight_cursor: None,
-            last_inlay_range: None,
+            last_inlay_request: None,
             last_signature_cursor: None,
             signature_help_active: false,
             signature_hover_anchor: None,
@@ -4324,25 +4327,42 @@ impl Editor {
         let Some(client) = self.active_lsp_session().and_then(|s| s.client().cloned()) else {
             return;
         };
+        // 服务器没有声明（也没有动态注册）该能力时不发请求：部分服务器
+        // 对未知方法直接回错误，日志会被噪声刷满。
+        if !client.supports_inlay_hints() {
+            return;
+        }
         let Some(uri) = self.active_lsp_session().map(|s| s.uri().clone()) else {
             return;
         };
         let Some(range) = editor.read(cx).visible_lsp_range() else {
             return;
         };
-        // 可见区间没变就不重发（滚动/打字会频繁触发渲染）。
-        if self.last_inlay_range.as_ref() == Some(&range) {
+        // 可见区间 + 文本版本 + 文件 + 服务器刷新代际都没变才跳过：文本一变，
+        // 旧 hint 的字节偏移就全部失效（`bump_text_version` 也会先清空），
+        // 必须重发；服务器发 `workspace/inlayHint/refresh` 时同理。
+        let text_version = editor.read(cx).text_version;
+        let refresh_generation = client.inlay_refresh_generation();
+        let key = (uri.clone(), text_version, refresh_generation, range);
+        if self.last_inlay_request.as_ref() == Some(&key) {
             return;
         }
-        self.last_inlay_range = Some(range);
+        self.last_inlay_request = Some(key);
+        let request_seq = editor.update(cx, |state, _| state.begin_inlay_hint_request());
 
         cx.spawn(async move |_this, cx| {
             let Ok(hints) = client.inlay_hints(&uri, range).await else {
                 return;
             };
             cx.update_entity(&editor, |state, cx| {
+                // 请求在飞时文本又改了：Position → 字节偏移的换算已经不可信。
+                if state.text_version != text_version {
+                    return;
+                }
                 let data = crate::lsp::features::to_inlay_hints(state.text(), hints);
-                state.set_inlay_hints(data);
+                if !state.set_inlay_hints_if_current(request_seq, data) {
+                    return;
+                }
                 cx.notify();
             });
         })
