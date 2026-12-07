@@ -28,7 +28,7 @@ use crate::components::input::{
 };
 use crate::components::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use crate::editor::image_viewer::is_image_file;
-use crate::editor::markdown::{Copy, MarkdownStyle, SelectAll};
+use crate::editor::markdown::{Copy, MarkdownStyle, SelectAll, list_bullet};
 use crate::editor::markdown_element::MarkdownElementBuilder;
 use crate::editor::markdown_live::block::{
     Block, split_table_row, table_cell_spans, table_delimiter_cols,
@@ -5851,13 +5851,13 @@ impl Render for LiveMarkdownView {
         // 光标动画的**名义**度量：一律用基础正文行高，与行类型无关。
         // 标题/代码/表格行的真实行高各不相同，若把本行实际行高当动画度量，
         // 跨块移动会被误判成「布局变化」而瞬移（动画退化成跳变）。
+        let base_font_size = style.base_text_style.font_size.to_pixels(window.rem_size());
         let caret_metric_height = {
-            let font_size = style.base_text_style.font_size.to_pixels(window.rem_size());
             window.pixel_snap(
                 style
                     .base_text_style
                     .line_height
-                    .to_pixels(font_size.into(), window.rem_size()),
+                    .to_pixels(base_font_size.into(), window.rem_size()),
             )
         };
         // 文档级宽度：本帧全宽（所有行脱离 780px 窄栏）。逐块「全宽」按钮在
@@ -6354,6 +6354,7 @@ impl Render for LiveMarkdownView {
                                             div()
                                                 .size(px(16.))
                                                 .rounded(px(4.))
+                                                .debug_selector(|| "md-list-task-box".to_string())
                                                 .bg(colors.success)
                                                 .border_1()
                                                 .border_color(colors.success)
@@ -6371,6 +6372,7 @@ impl Render for LiveMarkdownView {
                                             div()
                                                 .size(px(16.))
                                                 .rounded(px(4.))
+                                                .debug_selector(|| "md-list-task-box".to_string())
                                                 .border_1()
                                                 .border_color(ui.text_muted.opacity(0.35))
                                                 .bg(gpui::transparent_black())
@@ -6379,8 +6381,10 @@ impl Render for LiveMarkdownView {
                                         div()
                                             .id(("live-task", line))
                                             .w(px(22.))
+                                            .h(caret_metric_height)
+                                            .flex()
+                                            .items_center()
                                             .flex_shrink_0()
-                                            .mt(px(3.))
                                             .child(div().child(box_el).on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _e, _w, cx| {
@@ -6404,14 +6408,7 @@ impl Render for LiveMarkdownView {
                                             .text_color(ui.text_muted)
                                             .into_any_element()
                                     }
-                                    _ => div()
-                                        .w(px(16.))
-                                        .flex()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .text_size(px(22.))
-                                        .child("•")
-                                        .text_color(ui.accent)
+                                    _ => list_bullet(caret_metric_height, base_font_size, ui.accent)
                                         .into_any_element(),
                                 };
                                 let mut item = div()

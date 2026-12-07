@@ -51,6 +51,13 @@ pub struct MarkdownStyle {
     /// 与 `base_text_style.line_height` 分开的理由同上：行高写在段落 div
     /// 的 `.line_height()` 上，会盖过 base style，必须由样式显式提供。
     pub paragraph_line_height: gpui::DefiniteLength,
+    /// 正文字号的解析值（px）。列表圆点按 `0.34em` 缩放。
+    ///
+    /// `markdown_element` 的构建链路只有 `cx: &mut App`、没有 `Window`，
+    /// 解析不了 `DefiniteLength`，所以在有窗口的构造器里先算好。
+    pub base_font_size_px: gpui::Pixels,
+    /// 段落行高的解析值（px）。列表记号槽位按它居中。
+    pub paragraph_line_height_px: gpui::Pixels,
 }
 
 impl MarkdownStyle {
@@ -82,6 +89,7 @@ impl MarkdownStyle {
             white_space: Some(WhiteSpace::Normal),
             ..Default::default()
         });
+        let base_font_size_px = base_text_style.font_size.to_pixels(window.rem_size());
 
         // 代码块卡片：editor_background 背景，淡边框，圆角 8px
         let code_border = ui.border.opacity(if is_dark { 0.28 } else { 0.20 });
@@ -164,6 +172,11 @@ impl MarkdownStyle {
 
         // 引用边框：左重边框
         let block_quote_border_color = ui.border.opacity(if is_dark { 0.9 } else { 0.65 });
+        // 阅读版式：宽松。与原先硬编码的 `my_3()`（12px）一致；
+        // 行高用 `Fraction(1.75)` = 1.75 倍字号（不是固定 28px）。
+        let paragraph_line_height = gpui::DefiniteLength::Fraction(1.75);
+        let paragraph_line_height_px =
+            paragraph_line_height.to_pixels(base_font_size_px.into(), window.rem_size());
         Self {
             base_text_style,
             container_style: StyleRefinement::default(),
@@ -186,7 +199,9 @@ impl MarkdownStyle {
             // 阅读版式：宽松。与原先硬编码的 `my_3()`（12px）一致；
             // 行高用 `Fraction(1.75)` = 1.75 倍字号（不是固定 28px）。
             paragraph_spacing: gpui::px(12.),
-            paragraph_line_height: gpui::DefiniteLength::Fraction(1.75),
+            paragraph_line_height,
+            base_font_size_px,
+            paragraph_line_height_px,
         }
     }
     /// hover 浮层专用的紧凑样式。
@@ -210,6 +225,7 @@ impl MarkdownStyle {
             white_space: Some(WhiteSpace::Normal),
             ..Default::default()
         });
+        let base_font_size_px = base_text_style.font_size.to_pixels(window.rem_size());
 
         // 代码块：hover 里**不画框**——不铺背景、不描边、不留内边距，只保留
         // 等宽高亮的代码本身（语言徽章与复制按钮由 `code_block_chrome = false`
@@ -269,6 +285,10 @@ impl MarkdownStyle {
             ..Default::default()
         };
 
+        let paragraph_line_height = gpui::DefiniteLength::Fraction(1.35);
+        let paragraph_line_height_px =
+            paragraph_line_height.to_pixels(base_font_size_px.into(), window.rem_size());
+
         Self {
             base_text_style,
             container_style: StyleRefinement::default(),
@@ -305,9 +325,42 @@ impl MarkdownStyle {
             // 行高用 `Fraction` = 字号的倍数。以前写 `rems(1.75)` 是固定
             // 28px —— 12px 字号配 28px 行距，这就是「行间距偏大」的来源。
             paragraph_spacing: gpui::px(6.),
-            paragraph_line_height: gpui::DefiniteLength::Fraction(1.35),
+            paragraph_line_height,
+            base_font_size_px,
+            paragraph_line_height_px,
         }
     }
+}
+
+/// 列表圆点：几何圆，而不是 `•` 字形。
+///
+/// 字形的大小与墨迹位置随字体变化（中文字体里的 `•` 常常偏小、偏低），
+/// 22px 字形放在 15px 正文旁边会明显下沉。这里照 Winc
+/// `winc-typeset::bullet()` 的做法：直径 `0.34em`，居中于首行行高的槽位。
+///
+/// 槽位高度必须等于列表项**首行**的行高；居中后圆点中心 =
+/// `baseline - (ascent - descent)/2`，与 Winc 的 `baseline - 0.35em`
+/// 只差 0.02em 左右。
+pub(crate) fn list_bullet(
+    line_height: gpui::Pixels,
+    font_size: gpui::Pixels,
+    color: Hsla,
+) -> gpui::Div {
+    div()
+        .w(px(16.))
+        .h(line_height)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .debug_selector(|| "md-list-bullet".to_string())
+        .child(
+            div()
+                .size(font_size * 0.34)
+                .rounded_full()
+                .bg(color)
+                .debug_selector(|| "md-list-bullet-dot".to_string()),
+        )
 }
 
 actions!(markdown, [Copy, SelectAll]);
@@ -815,6 +868,90 @@ mod chrome_tests {
         assert!(
             cx.debug_bounds("md-code-copy").is_some(),
             "预览代码块必须有复制按钮"
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_marker_tests {
+    use super::*;
+
+    /// 中文 / 英文 / 任务三种列表项：圆点与任务框都必须和首行中心对齐。
+    const SAMPLE: &str = "- 中文条目\n- Latin item\n- [ ] 待办\n- [x] 已完成\n";
+
+    struct Host {
+        markdown: Entity<Markdown>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let style = MarkdownStyle::themed(window, cx);
+            div().size_full().flex().flex_col().children(
+                Markdown::render_items_inline(self.markdown.clone(), style, cx)
+                    .into_iter()
+                    .map(|item| div().w_full().child(item)),
+            )
+        }
+    }
+
+    /// 回归：`•` 字形换成几何圆后，槽位高度 = 首行行高，圆点/任务框在槽位内居中。
+    ///
+    /// 以前是 22px 的 `•` 顶对齐在行盒里，中文正文旁边会下沉 1–2px；任务框的
+    /// `mt(px(3.))` 又让它比首行中心高 3px。
+    #[gpui::test]
+    fn list_markers_center_on_first_line(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let (_host, cx) = cx.add_window_view(|_, cx| Host {
+            markdown: cx.new(|cx| Markdown::new(SAMPLE, cx)),
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // 阅读版式：15px 字号 × 1.75 行高。
+        let expected_line = px(26.25);
+
+        let bullet = cx
+            .debug_bounds("md-list-bullet")
+            .expect("无序列表的圆点槽位应渲染");
+        let dot = cx
+            .debug_bounds("md-list-bullet-dot")
+            .expect("无序列表的圆点应渲染");
+        assert!(
+            (bullet.size.height - expected_line).abs() <= px(1.),
+            "圆点槽位高度必须等于首行行高：槽位 {:?}，期望 {expected_line:?}",
+            bullet.size
+        );
+        assert!(
+            (dot.center().y - bullet.center().y).abs() <= px(0.5),
+            "圆点必须居中于槽位：圆点 {:?}，槽位 {:?}",
+            dot,
+            bullet
+        );
+        assert!(
+            (dot.size.width - px(15. * 0.34)).abs() <= px(1.),
+            "圆点直径应为 0.34em：{:?}",
+            dot.size
+        );
+
+        let task = cx
+            .debug_bounds("md-list-task-gutter")
+            .expect("任务列表的槽位应渲染");
+        let task_box = cx
+            .debug_bounds("md-list-task-box")
+            .expect("任务复选框应渲染");
+        assert!(
+            (task.size.height - expected_line).abs() <= px(1.),
+            "任务槽位高度必须等于首行行高：槽位 {:?}",
+            task.size
+        );
+        assert!(
+            (task_box.center().y - task.center().y).abs() <= px(0.5),
+            "任务框必须居中于槽位：复选框 {:?}，槽位 {:?}",
+            task_box,
+            task
         );
     }
 }

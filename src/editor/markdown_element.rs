@@ -77,7 +77,7 @@ struct ImageState {
     runs: Vec<TextRun>,
 }
 
-use super::markdown::{HighlightCache, Markdown, MarkdownStyle, highlight_code_runs};
+use super::markdown::{HighlightCache, Markdown, MarkdownStyle, highlight_code_runs, list_bullet};
 use super::markdown_parser::{ColumnAlign, MarkdownEvent, MarkdownTag, MarkdownTagEnd};
 
 pub enum AnyDiv {
@@ -427,6 +427,7 @@ impl MarkdownElementBuilder {
                             div()
                                 .size(px(16.))
                                 .rounded(px(4.))
+                                .debug_selector(|| "md-list-task-box".to_string())
                                 .bg(cx.theme().ui.success)
                                 .border_1()
                                 .border_color(cx.theme().ui.success)
@@ -444,6 +445,7 @@ impl MarkdownElementBuilder {
                             div()
                                 .size(px(16.))
                                 .rounded(px(4.))
+                                .debug_selector(|| "md-list-task-box".to_string())
                                 .border_1()
                                 .border_color(cx.theme().ui.text_muted.opacity(0.35))
                                 .bg(gpui::transparent_black())
@@ -451,20 +453,20 @@ impl MarkdownElementBuilder {
                         };
                         div()
                             .w(px(22.))
+                            .h(self.style.paragraph_line_height_px)
+                            .flex()
+                            .items_center()
                             .flex_shrink_0()
-                            .mt(px(3.))
+                            .debug_selector(|| "md-list-task-gutter".to_string())
                             .child(checkbox)
                             .into()
                     } else if bullet == "•" {
-                        div()
-                            .w(px(16.))
-                            .flex()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .text_size(px(22.))
-                            .child(bullet)
-                            .text_color(cx.theme().ui.accent)
-                            .into()
+                        list_bullet(
+                            self.style.paragraph_line_height_px,
+                            self.style.base_font_size_px,
+                            cx.theme().ui.accent,
+                        )
+                        .into()
                     } else {
                         // 有序列表数字：右对齐，缩短与正文距离
                         div()
