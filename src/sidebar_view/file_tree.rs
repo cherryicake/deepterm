@@ -2063,8 +2063,10 @@ impl SidebarFileTree {
         };
         div()
             .id(id)
-            .w(px(22.0))
-            .h(px(22.0))
+            // 容器贴近图标：24px 容器 + 22px 图标，只有 1px 呼吸空间，
+            // 视觉上更像一组紧凑的图标而不是一排按钮。
+            .w(px(24.0))
+            .h(px(24.0))
             .flex_none()
             .flex()
             .items_center()
@@ -2082,7 +2084,7 @@ impl SidebarFileTree {
             )
             .child(
                 svg()
-                    .size(px(20.0))
+                    .size(px(22.0))
                     .text_color(theme.text)
                     .path(icon.path()),
             )
@@ -2094,7 +2096,8 @@ impl SidebarFileTree {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(1.0))
+            // 无间隙：按钮之间只靠各自的图标留白分隔，整体更紧凑。
+            .gap(px(0.0))
             .child(self.render_root_tool_button(
                 "file-tree-new-file",
                 Icon::FileIcon("icons/winc-new-file.svg"),
@@ -2332,27 +2335,24 @@ impl SidebarFileTree {
             theme.elevated_background.opacity(0.0)
         };
 
-        let hover_path = root_path.clone();
+        // 悬停检测挂在「标题区」，与被高亮的元素是同一个 —— 否则鼠标停在
+        // 工具条上也会点亮文件夹底色。
+        let label_hover_path = root_path.clone();
         let drop_root = root_path.clone();
         let move_root = root_path.clone();
         let row = div()
             .id("sidebar-file-tree-root")
             .w_full()
-            .h(px(LIST_ROW_HEIGHT))
+            // 根行高度自适应（`min_h` 而非固定 `h`）：右侧工具条按钮是
+            // 24px 容器 + 22px 图标，用最小高度保证按钮不被裁切，同时
+            // 其余行仍按 `LIST_ROW_HEIGHT` 排。
+            .min_h(px(LIST_ROW_HEIGHT))
             .pl(px(4.0))
             .pr(px(4.0))
             .cursor_pointer()
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                this.set_hovered_path(hover_path.clone(), *hovered, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _window, cx| {
-                    this.root_expanded = !this.root_expanded;
-                    this.invalidate_flat_cache();
-                    cx.notify();
-                }),
-            )
+            // 注意：悬停高亮与点击折叠都挂在**标题区**（见下方
+            // `sidebar-file-tree-root-label`），那一块才是「文件夹本身」。
+            // 行级只保留右键菜单与拖放，鼠标停在工具条上不会点亮文件夹。
             // 右键：根目录菜单（新建 / 折叠全部；根不可重命名 / 删除）
             .on_mouse_down(
                 MouseButton::Right,
@@ -2391,44 +2391,67 @@ impl SidebarFileTree {
                 .w_full()
                 .h_full()
                 .px(px(2.0))
-                .rounded(px(4.0))
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .bg(row_background)
+                // 悬停底色只作用于左侧「文件夹本身」那一段（箭头 + 图标 +
+                // 名字），右侧工具条是独立按钮组，不该被一起高亮。
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .w(px(12.0))
-                                .flex_none()
-                                .text_color(theme.text_subtle)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if is_expanded { "▾" } else { "▸" }),
-                        )
-                        .child(
-                            svg()
-                                .size(px(14.0))
-                                .text_color(theme.accent)
-                                .path(Icon::Folder.path()),
-                        ),
-                )
-                .child(
-                    div()
+                        .id("sidebar-file-tree-root-label")
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(display_name),
+                        .h_full()
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .bg(row_background)
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                            this.set_hovered_path(label_hover_path.clone(), *hovered, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                this.root_expanded = !this.root_expanded;
+                                this.invalidate_flat_cache();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .w(px(12.0))
+                                        .flex_none()
+                                        .text_color(theme.text_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(if is_expanded { "▾" } else { "▸" }),
+                                )
+                                .child(
+                                    svg()
+                                        .size(px(14.0))
+                                        .text_color(theme.accent)
+                                        .path(Icon::Folder.path()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(display_name),
+                        ),
                 )
                 // 按需求固定在顶层目录名后面，而不是文件/搜索/Git 标签栏。
                 .child(self.render_root_toolbar(cx)),
