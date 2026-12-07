@@ -194,7 +194,7 @@ fn place(anchor_y: f32, prefer_below: bool) -> f32 {
 /// 顶部代码 + hover（优先上方）：上方放不下 → 必须翻到**下方**。
 #[test]
 fn hover_at_top_flips_below() {
-    // 锚点 y=30：上方需要 100+gap 放不下 → 下方。
+    // 锚点 y=30：上方需要 100 放不下（30 - 100 < 0）→ 下方。
     let y = place(30.0, false);
     assert_eq!(y, 50.0, "hover near the top must flip below (30 + row 20)");
 }
@@ -204,7 +204,7 @@ fn hover_at_top_flips_below() {
 /// 这正是用户报告的场景：底部代码的浮层该往上弹。
 #[test]
 fn hover_at_bottom_stays_above() {
-    // 锚点 y=550：下方只剩 50 放不下 100 → 上方 = 550 - 100 - gap。
+    // 锚点 y=550：下方只剩 50 放不下 100 → 上方 = 550 - 100。
     let y = place(550.0, false);
     assert!(
         y < 550.0,
@@ -215,6 +215,47 @@ fn hover_at_bottom_stays_above() {
     assert!(
         y + POP_H <= VIEW_BOTTOM,
         "popover must not extend past the viewport bottom, got y={y}"
+    );
+}
+
+/// 卡片必须与锚点行**贴齐**：中间不能留缝。
+///
+/// 回归：曾经留了 4px 视觉缝（`HOVER_POPOVER_GAP`），而那 4px 仍属于
+/// **上一行文字**的命中区域 —— 指针从符号移向卡片时穿过它，编辑器把它
+/// 命中成上一行的字符，`same_card` 判为 false，`hide_in` 立即收起卡片。
+/// 用户看到的是「鼠标还没碰到卡片，卡片就关了」。
+///
+/// 对照 Zed `place_popovers_above`：它的 `HOVER_POPOVER_GAP` 只用于
+/// **多张浮层之间**，第一张与锚点行之间无缝。
+#[test]
+fn hover_popover_is_flush_with_the_anchor_row() {
+    // 上方：卡片底边 == 锚点行顶。
+    let y = f32::from(popover_y(
+        px(550.0),
+        px(ROW_H),
+        px(POP_H),
+        px(VIEW_TOP),
+        px(VIEW_BOTTOM),
+        false,
+    ));
+    assert_eq!(
+        y + POP_H,
+        550.0,
+        "card bottom must touch the anchor row top (no gap); got y={y}"
+    );
+
+    // 下方：卡片顶边 == 锚点行底。
+    let y = f32::from(popover_y(
+        px(30.0),
+        px(ROW_H),
+        px(POP_H),
+        px(VIEW_TOP),
+        px(VIEW_BOTTOM),
+        false,
+    ));
+    assert_eq!(
+        y, 50.0,
+        "card top must touch the anchor row bottom (no gap); got y={y}"
     );
 }
 
@@ -304,7 +345,7 @@ fn placement_is_invariant_under_scroll() {
             px(viewport_bottom),
             false, // hover: 优先上方
         ));
-        let fits_above = anchor_y - pop_h - 4.0 >= viewport_top;
+        let fits_above = anchor_y - pop_h >= viewport_top;
         if !fits_above {
             assert!(
                 y > anchor_y,

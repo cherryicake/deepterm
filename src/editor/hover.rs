@@ -434,7 +434,14 @@ impl HoverState {
         // 只走鼠标路径：键盘触发在 Zed 里是 `ignore_timeout = true`，整段跳过，
         // 旧卡片留着、等新响应换内容（见 `on_keyboard_triggered`）。
         if debounce && !same_card {
+            let was_visible = editor.read(cx).hover_popover().is_some();
             self.hide_in(editor, cx);
+            if was_visible {
+                // 只在「卡片真的被收起」时打一行，不是每次鼠标移动都打。
+                // 排查「鼠标移向卡片时卡片消失」时，日志能区分是这条路径
+                // （换符号）还是延迟隐藏 / Esc / 滚动。
+                log::info!("lsp: hover 换符号，收起旧卡片 new_offset={offset}");
+            }
         }
 
         // 锚点立刻更新：这样请求回来后浮层就落在当前字符上。

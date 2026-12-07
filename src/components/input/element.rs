@@ -176,9 +176,6 @@ pub(crate) struct TextElement {
     placeholder: SharedString,
 }
 
-/// 悬浮浮层与锚点行之间的间隙（Zed 的 `HOVER_POPOVER_GAP`）。
-const HOVER_POPOVER_GAP: Pixels = px(4.);
-
 /// 浮层与视口边缘之间保留的最小水平间距。
 const POPOVER_VIEWPORT_MARGIN: Pixels = px(8.);
 
@@ -4537,6 +4534,15 @@ fn popover_wrap_width(viewport: Bounds<Pixels>, requested: Pixels) -> Pixels {
 /// 抽成纯函数是因为「上下翻转」这类错误在真实绘制里很难断言——
 /// 而它恰恰是最容易写反的一步（曾经把 `prefer_below == false` 的两支写反，
 /// 结果底部代码的浮层跑到屏幕外下方、顶部代码的跑到屏幕外上方）。
+///
+/// **卡片与锚点行之间不留缝**（贴齐行顶/行底），与 Zed
+/// `place_popovers_above` 对第一张浮层的处理一致：它的 `HOVER_POPOVER_GAP`
+/// 只用于**多张浮层之间**。
+///
+/// 曾经在这里留 4px 视觉缝，代价是一个用户可见的 bug：那 4px 仍属于
+/// **上一行文字**的命中区域，指针从符号移向卡片时穿过它，
+/// `hover_offset_for_mouse` 返回上一行的偏移 → `same_card == false` →
+/// `hide_in` 立即收起卡片。表现为「鼠标还没碰到卡片，卡片就没了」。
 pub(crate) fn popover_y(
     anchor_y: Pixels,
     row_height: Pixels,
@@ -4546,7 +4552,8 @@ pub(crate) fn popover_y(
     prefer_below: bool,
 ) -> Pixels {
     let below = anchor_y + row_height;
-    let above = anchor_y - popover_height - HOVER_POPOVER_GAP;
+    // 贴齐锚点行顶：不能减任何 gap，理由见上面的文档注释。
+    let above = anchor_y - popover_height;
     let fits_below = below + popover_height <= viewport_bottom;
     let fits_above = above >= viewport_top;
 

@@ -413,7 +413,7 @@ enum VisibleRowPick {
     Last,
 }
 
-/// 在给定滚动位置下放置 hover 浮层，返回 (锚点屏幕 y, 浮层实际 y)。
+/// 在给定滚动位置下放置 hover 浮层，返回 (锚点屏幕 y, 浮层实际 y, 浮层尺寸)。
 ///
 /// 流程：先绘制一帧拿到布局 → `scroll_to` 滚到目标行 → 再绘制一帧，
 /// 这样 prepaint 用的是滚动后的状态（`scroll_to` 依赖已有 `last_layout`）。
@@ -421,7 +421,7 @@ fn hover_placement(
     scroll_to_line: Option<usize>,
     pick: VisibleRowPick,
     cx: &mut gpui::TestAppContext,
-) -> Option<(f32, f32)> {
+) -> Option<(f32, f32, gpui::Size<gpui::Pixels>)> {
     // 构造足够长的文本，便于滚动。
     let text: String = (0..80).map(|i| format!("line {i}\n")).collect();
     // 先建好编辑器（不设浮层），滚到目标位置后再设锚点——这样锚点一定
@@ -468,14 +468,18 @@ fn hover_placement(
         // 避免「测试与实现各算一遍、一起算错」的自洽式通过。
         let origin = state.last_popover_origin()?;
         let anchor_y = state.last_popover_anchor_y()?;
-        Some((f32::from(anchor_y), f32::from(origin.y)))
+        // 尺寸来自实现记下的卡片矩形（`record_hover_popover_bounds`），
+        // 用于断言「卡片与锚点行贴齐」。
+        let size = state.hover_popover_bounds()?.size;
+        Some((f32::from(anchor_y), f32::from(origin.y), size))
     })
 }
 
 /// 顶部代码（未滚动，锚点在第 1 行）：上方放不下 → 浮层必须在锚点**下方**。
 #[gpui::test]
 fn hover_at_top_places_popover_below(cx: &mut gpui::TestAppContext) {
-    let Some((anchor_y, popover_y)) = hover_placement(None, VisibleRowPick::First, cx) else {
+    let Some((anchor_y, popover_y, _size)) = hover_placement(None, VisibleRowPick::First, cx)
+    else {
         panic!("popover was not placed");
     };
     assert!(
@@ -489,13 +493,27 @@ fn hover_at_top_places_popover_below(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn hover_in_the_middle_places_popover_above(cx: &mut gpui::TestAppContext) {
     // 滚到第 20 行，锚点取可见区中部 → 上方放得下。
-    let Some((anchor_y, popover_y)) = hover_placement(Some(20), VisibleRowPick::Middle, cx) else {
+    let Some((anchor_y, popover_y, popover_size)) =
+        hover_placement(Some(20), VisibleRowPick::Middle, cx)
+    else {
         panic!("popover was not placed");
     };
     assert!(
         popover_y < anchor_y,
         "mid-screen code: popover should prefer ABOVE the anchor \
          (anchor_y={anchor_y}, popover_y={popover_y})"
+    );
+    // **贴齐锚点行顶**：底边不能与锚点行之间留缝。
+    //
+    // 回归：曾经留 4px（`HOVER_POPOVER_GAP`），那 4px 仍属于上一行文字，
+    // 指针从符号移向卡片时穿过它 → 命中新锚点 → `hide_in` 立即收起。
+    // 用户看到的是「鼠标还没碰到卡片，卡片就关了」。
+    let gap = anchor_y - (popover_y + f32::from(popover_size.height));
+    assert!(
+        gap.abs() < 0.5,
+        "hover card must sit flush against the anchor row (no gap); \
+         gap={gap} (anchor_y={anchor_y}, popover_bottom={}, popover_y={popover_y})",
+        popover_y + f32::from(popover_size.height)
     );
 }
 
@@ -510,7 +528,7 @@ fn placement_direction_is_scroll_invariant(cx: &mut gpui::TestAppContext) {
     let near_top = hover_placement(Some(20), VisibleRowPick::First, cx);
     let near_bottom = hover_placement(Some(20), VisibleRowPick::Last, cx);
 
-    let (Some((a_top, p_top)), Some((a_bot, p_bot))) = (near_top, near_bottom) else {
+    let (Some((a_top, p_top, _)), Some((a_bot, p_bot, _))) = (near_top, near_bottom) else {
         panic!("popover was not placed in both scroll positions");
     };
 
