@@ -12,8 +12,8 @@ use std::time::Duration;
 use lsp_types::Url;
 use ropey::Rope;
 
-use crate::lsp::client::LspClient;
-use crate::lsp::features;
+use crate::editor::lsp::client::LspClient;
+use crate::editor::lsp::features;
 
 /// 服务器可执行文件名 → 是否**真的可用**。
 ///
@@ -105,10 +105,11 @@ fn rust_analyzer_reports_diagnostics() {
         let got = wait_for(
             || {
                 while let Ok(msg) = rx.try_recv() {
-                    if let crate::lsp::jsonrpc::Message::Notification { method, params } = msg
+                    if let crate::editor::lsp::jsonrpc::Message::Notification { method, params } =
+                        msg
                         && method == "textDocument/publishDiagnostics"
-                        && let Some(p) = crate::lsp::client::as_publish_diagnostics(&params)
-                        && crate::lsp::client::uri_eq(&p.uri, &uri)
+                        && let Some(p) = crate::editor::lsp::client::as_publish_diagnostics(&params)
+                        && crate::editor::lsp::client::uri_eq(&p.uri, &uri)
                         && !p.diagnostics.is_empty()
                     {
                         return true;
@@ -155,10 +156,11 @@ fn clangd_reports_diagnostics() {
         let got = wait_for(
             || {
                 while let Ok(msg) = rx.try_recv() {
-                    if let crate::lsp::jsonrpc::Message::Notification { method, params } = msg
+                    if let crate::editor::lsp::jsonrpc::Message::Notification { method, params } =
+                        msg
                         && method == "textDocument/publishDiagnostics"
-                        && let Some(p) = crate::lsp::client::as_publish_diagnostics(&params)
-                        && crate::lsp::client::uri_eq(&p.uri, &uri)
+                        && let Some(p) = crate::editor::lsp::client::as_publish_diagnostics(&params)
+                        && crate::editor::lsp::client::uri_eq(&p.uri, &uri)
                         && !p.diagnostics.is_empty()
                     {
                         return true;
@@ -192,10 +194,7 @@ fn real_diagnostics_convert_to_byte_ranges() {
     };
     let out = features::to_diagnostics(&rope, vec![d]);
     assert_eq!(out.len(), 1);
-    assert_eq!(
-        out[0].severity,
-        crate::editor::syntax::DiagnosticSeverity::Warning
-    );
+    assert_eq!(out[0].severity, lsp::DiagnosticSeverity::Warning);
     // 区间必须落在文本内且在字符边界上——`DiagnosticSet::set` 依赖这一点。
     assert!(out[0].range.end <= rope.len());
     assert!(rope.is_char_boundary(out[0].range.start));

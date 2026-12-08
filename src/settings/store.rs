@@ -190,6 +190,14 @@ impl SettingsStore {
             let (type_id, value) = builder(&self.merged);
             self.values.insert(type_id, value);
         }
+
+        // 把 `lsp` 段推给协议 crate。
+        //
+        // `lsp` crate 不依赖 gpui，拿不到 `SettingsStore`（一个 gpui
+        // `Global`），所以设置必须**主动推送**过去，而不是让它回头来读。
+        // 放在这里而不是 `init`：设置可以热重载，只在初始化时取一次快照
+        // 会让用户改了 `lsp.enabled` 之后必须重启应用。
+        lsp::settings::set_lsp_content(self.merged.lsp.clone());
     }
 
     /// 替换用户文档（热重载路径）。

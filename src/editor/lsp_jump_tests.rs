@@ -277,7 +277,7 @@ fn editor_ctx(
         crate::file_manager::watcher::init(cx);
         // 打开文件时会向 LspManager 查询服务器（本地文件即使没有 server
         // 也会走这条路径），缺这个全局会 panic。
-        crate::lsp::init(cx);
+        crate::editor::lsp::init(cx);
     });
     let (host, cx) =
         cx.add_window_view(|window, cx| Host(cx.new(|cx| super::Editor::new(window, cx))));
@@ -528,7 +528,7 @@ fn other_modifiers_do_not_trigger_goto_definition() {
 #[gpui::test]
 fn not_started_chip_shows_the_server_name(_cx: &mut gpui::TestAppContext) {
     let (label, tone) = super::lsp_chip_content(
-        &crate::lsp::status::LspStatus::NotStarted,
+        &crate::editor::lsp::status::LspStatus::NotStarted,
         Some("rust-analyzer"),
     );
     assert_eq!(label, "rust-analyzer");
@@ -543,7 +543,8 @@ fn not_started_chip_shows_the_server_name(_cx: &mut gpui::TestAppContext) {
 /// 了但状态还留着时的兜底文案。
 #[gpui::test]
 fn not_started_without_a_server_name_falls_back(_cx: &mut gpui::TestAppContext) {
-    let (label, _) = super::lsp_chip_content(&crate::lsp::status::LspStatus::NotStarted, None);
+    let (label, _) =
+        super::lsp_chip_content(&crate::editor::lsp::status::LspStatus::NotStarted, None);
     assert_eq!(label, "未启动");
 }
 
@@ -555,7 +556,7 @@ fn not_started_without_a_server_name_falls_back(_cx: &mut gpui::TestAppContext) 
 #[gpui::test]
 fn diagnostic_counts_pick_the_lamp_colour(_cx: &mut gpui::TestAppContext) {
     let ok = super::lsp_chip_content(
-        &crate::lsp::status::LspStatus::Ready {
+        &crate::editor::lsp::status::LspStatus::Ready {
             errors: 0,
             warnings: 0,
         },
@@ -564,7 +565,7 @@ fn diagnostic_counts_pick_the_lamp_colour(_cx: &mut gpui::TestAppContext) {
     assert_eq!(ok, ("gopls".to_string(), super::LspChipTone::Ok));
 
     let warn = super::lsp_chip_content(
-        &crate::lsp::status::LspStatus::Ready {
+        &crate::editor::lsp::status::LspStatus::Ready {
             errors: 0,
             warnings: 3,
         },
@@ -573,7 +574,7 @@ fn diagnostic_counts_pick_the_lamp_colour(_cx: &mut gpui::TestAppContext) {
     assert_eq!(warn.1, super::LspChipTone::Warning);
 
     let err = super::lsp_chip_content(
-        &crate::lsp::status::LspStatus::Ready {
+        &crate::editor::lsp::status::LspStatus::Ready {
             errors: 2,
             warnings: 3,
         },
@@ -590,7 +591,7 @@ fn diagnostic_counts_pick_the_lamp_colour(_cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn failure_shows_its_reason(_cx: &mut gpui::TestAppContext) {
     let (label, tone) = super::lsp_chip_content(
-        &crate::lsp::status::LspStatus::Failed {
+        &crate::editor::lsp::status::LspStatus::Failed {
             reason: "rust-analyzer 启动失败".into(),
         },
         Some("rust-analyzer"),
@@ -607,7 +608,7 @@ fn failure_shows_its_reason(_cx: &mut gpui::TestAppContext) {
 /// 看起来就像「Python 的 LSP 根本没起来」（实测 basedpyright 报了 59 条）。
 #[gpui::test]
 fn errors_still_light_the_lamp(_cx: &mut gpui::TestAppContext) {
-    use crate::lsp::status::LspStatus;
+    use crate::editor::lsp::status::LspStatus;
 
     // 有错误：红点，不是没有点。
     assert!(super::lsp_chip_shows_lamp(&LspStatus::Ready {

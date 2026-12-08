@@ -21,10 +21,11 @@ use lsp_types::{Position, Url};
 use ropey::Rope;
 
 use crate::components::input::InputState;
-use crate::lsp::client::LspClient;
-use crate::lsp::features;
-use crate::lsp::jsonrpc::Message;
-use crate::lsp::project::{LspManager, ServerKey};
+use crate::editor::lsp::client::LspClient;
+use crate::editor::lsp::features;
+use crate::editor::lsp::jsonrpc::Message;
+use crate::editor::lsp::manager::LspManager;
+use crate::editor::lsp::project::ServerKey;
 
 /// didChange 的防抖窗口。
 ///
@@ -33,6 +34,33 @@ use crate::lsp::project::{LspManager, ServerKey};
 const CHANGE_DEBOUNCE_MS: u64 = 150;
 
 /// 一个标签的 LSP 会话。
+/// 一次「必须立刻送达」的文档同步。
+///
+/// 由 [`LspSession::take_pending_change`] 产出。补全/悬停这类按位置查询
+/// 在发请求前 await 它，确保服务器看到的是当前文本——否则返回的
+/// `textEdit` 区间是旧文档的位置，补全会写错地方。
+#[derive(Clone)]
+pub struct PendingSync {
+    client: Arc<LspClient>,
+    version: Arc<std::sync::atomic::AtomicI32>,
+    uri: Url,
+    text: Rope,
+}
+
+impl PendingSync {
+    /// 真正发出 `didChangeTextDocument`。
+    pub async fn send(self) {
+        let version = self
+            .version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let text = self.text.to_string();
+        if let Err(e) = self.client.did_change(&self.uri, version, &text, &[]).await {
+            log::debug!("lsp didChange (flush) failed for {}: {e}", self.uri);
+        }
+    }
+}
+
 pub struct LspSession {
     /// 文件绝对路径。None 表示不是本地文件（不参与 LSP）。
     path: PathBuf,
@@ -61,6 +89,15 @@ pub struct LspSession {
     client: Option<Arc<LspClient>>,
     /// 发送 didChange 的防抖任务。新编辑到来时替换旧任务即取消它。
     change_task: Option<Task<()>>,
+    /// 尚未送达服务器的最新文本快照。
+    ///
+    /// 补全请求必须在 `didChange` **之后**发出：服务器按自己那份文档算
+    /// `textEdit` 区间，文档落后就会返回错位的区间。防抖窗口是 150 ms
+    /// 而补全请求只等 30 ms，打字时请求会抢在 `didChange` 前面到达。
+    /// 有了这份快照，[`Self::flush_pending_change`] 就能把待发内容立刻
+    /// 发出去（对照 Zed：它在 `on_buffer_edited` 里同步发 didChange，
+    /// 没有防抖）。
+    pending_change: Option<Rope>,
     /// 监听服务器通知（诊断）的任务。
     notify_task: Option<Task<()>>,
     /// 目标编辑器句柄。诊断监听用 `spawn_diagnostic_listener` 传入的实体，
@@ -90,7 +127,7 @@ impl LspSession {
         editor: WeakEntity<InputState>,
         ssh_config: Option<crate::ssh::SshConnectionConfig>,
     ) -> Option<Self> {
-        let uri = crate::lsp::client::path_to_uri(path).ok()?;
+        let uri = crate::editor::lsp::client::path_to_uri(path).ok()?;
         Some(Self {
             path: path.to_path_buf(),
             uri,
@@ -100,6 +137,7 @@ impl LspSession {
             version: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
             client: None,
             change_task: None,
+            pending_change: None,
             notify_task: None,
             editor,
             opened: false,
@@ -373,6 +411,7 @@ impl LspSession {
         // 由原子变量唯一分配。失败时留下版本空洞是允许的（版本只需递增）。
         let version_slot = self.version.clone();
         self.change_task.take();
+        self.pending_change = Some(snapshot.clone());
         self.change_task = Some(cx.spawn(async move |_cx| {
             // 用 smol 的定时器：gpui 的 background_executor 在这里拿不到
             // （`cx` 是 `WeakEntity` 上下文，没有 executor 句柄）。
@@ -385,6 +424,28 @@ impl LspSession {
                 log::debug!("lsp didChange failed for {uri}: {e}");
             }
         }));
+    }
+
+    /// 取走待发的文本变更，用于在按位置查询之前强制同步。
+    ///
+    /// 返回的 [`PendingSync`] 自己带齐了发送所需的一切（client + 版本号
+    /// 分配器 + 文本快照），所以调用方可以在**别的任务里**把它发出去，
+    /// 不必回头借用 `LspSession`（会话被 `open_files` 内联持有，跨任务
+    /// 借用做不到）。
+    ///
+    /// 取走即生效：防抖任务随后醒来会发现没有内容可发，同一次编辑不会
+    /// 产生两个版本。
+    pub fn take_pending_change(&mut self) -> Option<PendingSync> {
+        let snapshot = self.pending_change.take()?;
+        // 取消防抖任务：它要发的内容与调用方即将发出的一模一样。
+        self.change_task.take();
+        let client = self.client.clone().filter(|c| !c.is_closed())?;
+        Some(PendingSync {
+            client,
+            version: self.version.clone(),
+            uri: self.uri.clone(),
+            text: snapshot,
+        })
     }
 
     /// 保存后通知服务器。
@@ -514,13 +575,14 @@ impl LspSession {
                 if method != "textDocument/publishDiagnostics" {
                     continue;
                 }
-                let Some(publish) = crate::lsp::client::as_publish_diagnostics(&params) else {
+                let Some(publish) = crate::editor::lsp::client::as_publish_diagnostics(&params)
+                else {
                     continue;
                 };
                 // 必须走 `uri_eq`：windows 上服务器回的盘符大小写可能与本地不一致，
                 // 精确比较会让这份诊断被当成「别人的」丢掉（于是文件改了、
                 // 诊断不刷新）。
-                if !crate::lsp::client::uri_eq(&publish.uri, &uri) {
+                if !crate::editor::lsp::client::uri_eq(&publish.uri, &uri) {
                     continue;
                 }
                 log::debug!(
@@ -544,7 +606,10 @@ impl LspSession {
                     let items = features::to_diagnostics(state.text(), diagnostics);
                     // LSP 诊断是**全量快照**：直接覆盖，不做合并。
                     // 上一轮的 stale 诊断会随本次快照一起消失。
-                    let applied = state.set_diagnostics_versioned(items, version);
+                    let applied = state.set_diagnostics_versioned(
+                        items.into_iter().map(Into::into).collect(),
+                        version,
+                    );
                     // 状态栏的「实时状态」：按严重级别统计当前文件。
                     let counts = state
                         .diagnostics()
@@ -740,7 +805,7 @@ mod tests {
         std::fs::create_dir_all(&dir).ok();
         let key = server_key_for(None, &dir.join("main.py"), "python", None);
         // 兜底口径：探不到项目标记就退到文件所在目录（见 `fallback_root`）。
-        assert_eq!(key.root, crate::lsp::project::fallback_root(&dir));
+        assert_eq!(key.root, crate::editor::lsp::project::fallback_root(&dir));
         std::fs::remove_dir_all(&dir).ok();
     }
 

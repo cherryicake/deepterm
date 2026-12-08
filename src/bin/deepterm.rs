@@ -122,7 +122,7 @@ fn main() {
                 // 直接丢弃会让子进程变成孤儿（编辑器没了、服务器还在跑）。
                 // 握手是异步的，给它一点时间把帧写出去；`shutdown_all`
                 // 内部有 5s 上限，最坏情况会强杀，不会永久挂住退出。
-                deepterm::lsp::LspManager::shutdown_all(cx);
+                deepterm::editor::lsp::LspManager::shutdown_all(cx);
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 cx.quit();
             });

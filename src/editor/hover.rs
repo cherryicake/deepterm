@@ -57,8 +57,8 @@ use lsp_types::Url;
 use ropey::Rope;
 
 use crate::components::input::InputState;
+use crate::editor::lsp::features::{self, hover_contents};
 use crate::editor::markdown_live::scrollbar::{BAR_THICKNESS, ScrollBarState, scroll_bar};
-use crate::lsp::features::{self, hover_contents};
 use crate::theme::ActiveTheme as _;
 
 /// 鼠标停稳多久才让卡片出现。
@@ -364,7 +364,7 @@ impl HoverState {
         &mut self,
         offset: usize,
         editor: &Entity<InputState>,
-        client: Option<std::sync::Arc<crate::lsp::client::LspClient>>,
+        client: Option<std::sync::Arc<crate::editor::lsp::client::LspClient>>,
         uri: Url,
         cx: &mut App,
     ) {
@@ -385,7 +385,7 @@ impl HoverState {
         &mut self,
         offset: usize,
         editor: &Entity<InputState>,
-        client: Option<std::sync::Arc<crate::lsp::client::LspClient>>,
+        client: Option<std::sync::Arc<crate::editor::lsp::client::LspClient>>,
         uri: Url,
         cx: &mut App,
     ) {
@@ -400,7 +400,7 @@ impl HoverState {
         &mut self,
         offset: usize,
         editor: &Entity<InputState>,
-        client: Option<std::sync::Arc<crate::lsp::client::LspClient>>,
+        client: Option<std::sync::Arc<crate::editor::lsp::client::LspClient>>,
         uri: Url,
         debounce: bool,
         cx: &mut App,

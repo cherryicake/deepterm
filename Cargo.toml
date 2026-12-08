@@ -18,6 +18,7 @@ repository = "https://github.com/cherryicake/deepterm"
 [workspace.dependencies]
 # 内部 crate：路径只在这里声明一次，各成员用 `foo.workspace = true` 引用。
 support = { path = "crates/support" }
+lsp = { path = "crates/lsp" }
 vt = { path = "crates/vt" }
 agent = { path = "crates/agent" }
 ssh = { path = "crates/ssh" }
@@ -27,6 +28,18 @@ daemon = { path = "crates/daemon" }
 # 只在这里写版本。多 crate 各自写版本号会漂移，升级时必漏。
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# 语言服务器协议类型。`Url`/`Range`/`Position` 都由它传递导出，
+# 故协议层与 app 侧共用同一份定义。
+lsp-types = "0.95.1"
+# 轻量异步运行时：LSP 的读写循环跑在它上面。
+smol = "2.0"
+# UTF-8 文本 rope。`metric_utf16` 是 LSP `Position.character` 的换算基础，
+# `metric_chars` 让 char <-> byte 互转走 O(log N) 树查询。
+ropey = { version = "2.0.0-beta.1", features = [
+    "metric_lines_lf",
+    "metric_utf16",
+    "metric_chars",
+] }
 log = "0.4"
 env_logger = "0.11"
 anyhow = "1.0"
@@ -135,6 +148,7 @@ support.workspace = true
 vt.workspace = true
 agent.workspace = true
 ssh.workspace = true
+lsp.workspace = true
 daemon.workspace = true
 
 gpui.workspace = true
@@ -158,7 +172,7 @@ async-channel.workspace = true
 sysinfo = "0.31"
 itertools = "0.13"
 futures.workspace = true
-smol = "2.0"
+smol.workspace = true
 # 本地 PTY 读线程用 poller 同时等待 PTY 主设备 fd 与子进程 SIGCHLD fd
 # （alacritty 的 EventLoop 内部同款依赖，此处需直接引用其 poller 类型）。
 polling.workspace = true
@@ -197,14 +211,7 @@ aho-corasick = "1"
 zeroize = "1"
 
 # Code Editor
-ropey = { version = "2.0.0-beta.1", features = [
-    "metric_lines_lf",
-    "metric_utf16",
-    # char 度量：让 char <-> byte 互转走 O(log N) 的树查询，而不是逐字符累加。
-    # masked 输入框在 paint 路径（`masked_display_offset`）和每次 `on_drag_move`
-    # 都要做这个转换。
-    "metric_chars",
-] }
+ropey.workspace = true
 sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
 smallvec = "1"
 tree-sitter = "0.25"
@@ -254,7 +261,7 @@ ignore = "0.4.32"
 # 是路径与 URI 互转的可靠入口；0.96+ 换成 `fluent_uri::Uri`（无文件路径
 # 转换），自行实现容易在 Windows 盘符与 UNC 上出错。能力结构体名也在
 # 0.96 后有变动，故锁定 0.95。
-lsp-types = "0.95.1"
+lsp-types.workspace = true
 # 异步子进程：语言服务器以 stdio 管道通信，需要 `Command`/`Child` 的
 # 异步版本以在后台线程驱动读写循环（smol 已在依赖树内，版本与其对齐）。
 async-process.workspace = true

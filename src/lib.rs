@@ -19,7 +19,6 @@ pub mod components;
 pub mod editor;
 pub mod file_manager;
 pub mod keymap;
-pub mod lsp;
 pub mod settings;
 pub mod sidebar_view;
 pub mod single_instance;
@@ -72,7 +71,7 @@ pub fn init(cx: &mut gpui::App) {
     sidebar_view::font_settings::FontState::init(cx);
     keymap::init(cx);
     file_manager::watcher::init(cx);
-    lsp::init(cx);
+    editor::lsp::init(cx);
     vim::init(cx);
     components::init(cx);
     terminal_view::init(cx);
@@ -134,7 +133,10 @@ mod init_tests {
             );
             assert!(cx.has_global::<crate::theme::ThemeState>(), "ThemeState");
             assert!(cx.has_global::<crate::settings::FontState>(), "FontState");
-            assert!(cx.has_global::<crate::lsp::LspManager>(), "LspManager");
+            assert!(
+                cx.has_global::<crate::editor::lsp::LspManager>(),
+                "LspManager"
+            );
         });
     }
 }

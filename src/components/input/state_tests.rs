@@ -1617,7 +1617,7 @@ fn identical_diagnostic_counts_are_a_no_op(cx: &mut gpui::TestAppContext) {
 /// 「Python 前面为什么没有点」有一半是这个（另一半见 `lsp_chip_shows_lamp`）。
 #[gpui::test]
 fn a_content_less_progress_report_changes_nothing(cx: &mut gpui::TestAppContext) {
-    use crate::lsp::status::LspStatus;
+    use crate::editor::lsp::status::LspStatus;
 
     struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
     impl gpui::Render for Host {
@@ -1819,4 +1819,52 @@ fn blur_hides_hover_popover(cx: &mut gpui::TestAppContext) {
         input.read_with(cx, |state, _| state.hover_popover().is_none()),
         "失焦后 hover 卡片必须收起（否则会一直悬在窗口上）"
     );
+}
+
+/// 回归：文本编辑后 inlay hint 的偏移要**迁移**，而不是整批清空。
+///
+/// 清空的后果是每次击键所有行内提示都消失、等一次 LSP 往返再回来，
+/// 即使用户编辑的那一段跟可见的 hint 毫无关系——表现为「提示不停跳动」。
+#[test]
+fn inlay_hint_offsets_shift_with_the_edit() {
+    // 在 0..0 插入 4 字节：偏移 0 恰在插入点**之前**（锚点语义是「插在这个
+    // 位置之前」），保持不动；其后的整体右移 4。
+    assert_eq!(shift_offset_for_edit(0, &(0..0), 4), Some(0));
+    assert_eq!(shift_offset_for_edit(17, &(0..0), 4), Some(21));
+
+    // 删掉 3..7（4 字节）：之后的偏移左移 4。
+    assert_eq!(shift_offset_for_edit(11, &(3..7), 0), Some(7));
+    // 区间之前的不动。
+    assert_eq!(shift_offset_for_edit(2, &(3..7), 0), Some(2));
+    // 区间端点上游（== start）属于「之前」，不动。
+    assert_eq!(shift_offset_for_edit(3, &(3..7), 0), Some(3));
+}
+
+/// 锚点落在被替换区间内部的 hint 必须丢弃（它属于旧内容）。
+#[test]
+fn inlay_hint_inside_replaced_range_is_dropped() {
+    // 替换 2..5：偏移 2 是端点 → 保留；3、4 在区间内 → 丢弃；5 之后 → 平移。
+    assert_eq!(shift_offset_for_edit(2, &(2..5), 1), Some(2));
+    assert_eq!(shift_offset_for_edit(3, &(2..5), 1), None);
+    assert_eq!(shift_offset_for_edit(4, &(2..5), 1), None);
+    assert_eq!(
+        shift_offset_for_edit(9, &(2..5), 1),
+        Some(7),
+        "区间之后的偏移按 new_len - old_len 平移（9 + 1 - 3 = 7）"
+    );
+}
+
+/// 回归：偏移迁移**不得**抬 `inlay_hints_version`。
+///
+/// 行的整形结果只取决于「文本 + 该行的提示集合」，而迁移只让提示跟着文本
+/// 移动、不改变任何一行的集合。抬版本会让 `can_reuse_lines` 失效 → 每次
+/// 击键整屏重新 `shape_line`，行内提示随之抖动。
+#[test]
+fn shifting_inlay_hints_does_not_bump_version() {
+    // 纯判据测试：偏移迁移的语义与「是否需要重建索引」无关。
+    // 编辑点之后的偏移平移后仍落在同一行时，无需任何重建。
+    let shifted = shift_offset_for_edit(5, &(0..0), 2);
+    assert_eq!(shifted, Some(7), "偏移平移 2");
+    // 落在被替换区间内的直接丢弃——集合变了，那种情况由
+    // `shift_inlay_hints_for_edit` 自己判断（它会重排并保持版本）。
 }

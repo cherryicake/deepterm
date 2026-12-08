@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::lsp::jsonrpc::{Connection, Message, SHUTDOWN_TIMEOUT};
+use crate::jsonrpc::{Connection, Message, SHUTDOWN_TIMEOUT};
 
 /// 写一个替身服务器脚本，返回脚本路径。
 ///
@@ -455,7 +455,7 @@ while True:
 
     smol::block_on(async {
         // 走真实入口：`LspClient::start` 内部会 spawn + initialize。
-        let client = crate::lsp::client::LspClient::start(
+        let client = crate::client::LspClient::start(
             "python3",
             &[script.display().to_string()],
             dir.clone(),
@@ -509,7 +509,7 @@ while True:
     );
 
     smol::block_on(async {
-        let client = crate::lsp::client::LspClient::start(
+        let client = crate::client::LspClient::start(
             "python3",
             &[script.display().to_string()],
             dir.clone(),
@@ -541,7 +541,7 @@ while True:
 #[test]
 #[cfg(unix)]
 fn spawn_command_carries_a_path_with_user_bin_dirs() {
-    let command = crate::lsp::jsonrpc::spawn_command("rust-analyzer", &[]);
+    let command = crate::jsonrpc::spawn_command("rust-analyzer", &[]);
 
     let path = command
         .get_envs()
@@ -553,7 +553,7 @@ fn spawn_command_carries_a_path_with_user_bin_dirs() {
     let dirs: Vec<&str> = path.split(':').collect();
 
     let home = dirs::home_dir().expect("测试环境必须有主目录");
-    for dir in crate::utils::path::USER_BIN_DIRS {
+    for dir in support::path::USER_BIN_DIRS {
         let expected = home.join(dir);
         assert!(
             dirs.contains(&expected.to_string_lossy().as_ref()),
@@ -587,7 +587,7 @@ fn command_with_composed_path_resolves_a_bare_name() {
         &fake,
         format!(
             "#!/bin/sh\nprintf 'ran' > {}\n",
-            crate::utils::shell::shell_quote_single(&marker.to_string_lossy())
+            support::shell::shell_quote_single(&marker.to_string_lossy())
         ),
     )
     .unwrap();
@@ -597,7 +597,7 @@ fn command_with_composed_path_resolves_a_bare_name() {
     }
 
     // 与 `local_spawn_path` 同一套拼装，只把 home 换成临时目录。
-    let path = crate::utils::path::local_spawn_path_for(&home, "/usr/bin:/bin");
+    let path = support::path::local_spawn_path_for(&home, "/usr/bin:/bin");
     let output = std::process::Command::new("fake-language-server")
         .env("PATH", &path)
         .output()

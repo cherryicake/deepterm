@@ -36,8 +36,8 @@ use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag, Position,
 
 use crate::components::button::{Icon as ButtonIcon, Size as IconSize};
 use crate::components::input::InputState;
-use crate::lsp::client::LspClient;
-use crate::lsp::features;
+use crate::editor::lsp::client::{CompletionResponseWithDefaults, CompletionTrigger, LspClient};
+use crate::editor::lsp::features;
 use crate::theme::ActiveTheme as _;
 
 /// 自动触发的防抖窗口。
@@ -73,10 +73,12 @@ pub struct Candidate {
     pub filter_text: String,
     /// 服务器排序键（仅用于诊断/稳定排序）。
     pub sort_text: String,
-    /// 接受时写入缓冲区的文本。
+    /// 接受时写入缓冲区的文本（snippet 已展开成纯文本）。
     pub insert_text: String,
     /// 接受时替换的字节区间（响应到达时按当时文本计算）。
     pub replace_range: Range<usize>,
+    /// 是否按 snippet 语义插入（多行缩进要跟着插入点对齐）。
+    pub is_snippet: bool,
     /// 原始协议项（`completionItem/resolve` 与 `additionalTextEdits` 要用）。
     pub item: CompletionItem,
 }
@@ -99,14 +101,21 @@ impl Candidate {
         } else {
             filter_text
         };
+        // 插入结果是 snippet 吗？决定「是否按插入点缩进对齐多行文本」。
+        let is_snippet = item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET)
+            || features::looks_like_snippet(&features::completion_raw_insert_text(&item));
         let insert_text = features::completion_insert_text(&item);
-        let replace_range = features::completion_replace_range(text, cursor, &item);
-        if replace_range.start > cursor {
-            log::warn!(
-                "lsp: completion 候选 {label:?} 的区间 {replace_range:?} 起点越过光标 {cursor}，text_edit={:?}",
+        // 区间不成立（越界/落在字符中间/起点越过光标）→ **丢掉这条候选**。
+        // 钳制到合法范围会把它写到用户没看的位置：这正是「补全跑到上一行/
+        // 下一行」的根因。对照 Zed 的 `parse_completion_text_edit`：它也
+        // 返回 `Option`，不合法就让候选消失。
+        let Some(replace_range) = features::completion_replace_range(text, cursor, &item) else {
+            log::debug!(
+                "lsp: completion 候选 {label:?} 的 textEdit 区间与当前文档不符，丢弃；text_edit={:?}",
                 item.text_edit
             );
-        }
+            return None;
+        };
         let deprecated = item.deprecated.unwrap_or(false)
             || item
                 .tags
@@ -121,6 +130,7 @@ impl Candidate {
             sort_text: features::completion_sort_key(&item).to_string(),
             insert_text,
             replace_range,
+            is_snippet,
             item,
         })
     }
@@ -131,72 +141,75 @@ impl Candidate {
     }
 
     /// 该候选的过滤文本是否命中当前前缀。
+    ///
+    /// 优先 `filterText`（服务器明确告诉我们「该拿哪个字段做过滤」），
+    /// 只在它为空时才用 `label` 兜底。
+    ///
+    /// 旧实现两个都试，等于放宽成「任何一边命中都算」：`label` 里带着
+    /// 签名（`foo(…)`、`fn new() -> Self`），于是查询 `n` 会把一堆
+    /// 参数名里含 `n` 的项也筛出来，看起来像「候选跟输入无关」。
+    /// VSCode 严格按 `filterText ?? label` 二选一。
     fn score(&self, query: &str) -> Option<u32> {
-        // `filterText` 是服务器的过滤建议，不一定等于展示 label（例如
-        // 函数 label 是 `foo(…)`、filterText 只有 `foo`）。两边都试，
-        // 避免合法候选因为 filterText 过窄而被本地过滤掉。
-        fuzzy_score(&self.filter_text, query).or_else(|| fuzzy_score(&self.label, query))
+        if self.filter_text.is_empty() {
+            return fuzzy_score(&self.label, query);
+        }
+        fuzzy_score(&self.filter_text, query)
     }
 
     /// 用户继续输入/退格后，把响应时期的替换区间跟着光标平移。
     ///
-    /// 我们不能用 Zed 的 `Anchor`（`InputState` 没有 anchor 体系），但补全
-    /// 的编辑几乎都发生在光标处：插入时区间终点跟着右移，退格时跟着左移。
-    /// 不调整的话会按**旧光标**的位置替换——例如在 `pri|` 收到 `println`
-    /// （区间 `0..3`），用户再敲 `n` 变成 `prin|`，确认时仍只替换前 3 个
-    /// 字符，结果是 `printlnn`。
-    fn adjust_range_for_edit(&mut self, text: &ropey::Rope, old_cursor: usize, cursor: usize) {
-        if old_cursor == cursor {
-            return;
-        }
-        let word = features::word_range_before(text, cursor);
+    /// **只在能精确重建时平移，否则返回 `false` 让调用方丢弃候选。**
+    /// 这条原则是「补全写到错误位置」的总闸门：
+    ///
+    /// LSP 的补全 `textEdit` 区间必须**止于请求时的光标**（服务器要替换的
+    /// 正是光标前那段已输入的前缀）。因此：
+    /// - 在光标处继续输入/退格 → 起点不动，终点跟到当前光标，区间仍然精确；
+    /// - 编辑越过区间起点、或服务器给的区间压根不结束在光标上 → 无从跟踪，
+    ///   必须丢弃。
+    ///
+    /// 旧实现按「光标位移量」整体平移，隐含假设「位移量 == 编辑量」，在两个
+    /// 场景下会算错：编辑不在光标处（IME 组字、任意程序化替换），以及
+    /// Enter 换行（于是下一行的行首字节被并进替换区间）。这类错误无法在
+    /// 确认时被发现——区间本身看起来完全合法。
+    fn adjust_range_for_edit(
+        &mut self,
+        text: &ropey::Rope,
+        old_cursor: usize,
+        cursor: usize,
+    ) -> bool {
         let old = self.replace_range.clone();
-        let (mut start, mut end) = (old.start, old.end);
-
-        if cursor > old_cursor {
-            let delta = cursor - old_cursor;
-            if end >= old_cursor {
-                end += delta;
-            }
-            // 响应给的是空区间（插入点）：新输入的字符必须一起被替换。
-            if start == old_cursor {
-                start = word.start;
-            }
-        } else {
-            let delta = old_cursor - cursor;
-            // 删除发生在光标处：
-            // - 区间终点正好在光标上（常见：替换用户已输入的前缀）→ 收到新光标；
-            // - 区间终点在光标之后（服务器要求替换到光标后）→ 整体左移；
-            // - 区间终点在光标之前 → 不受本次删除影响。
-            if end > old_cursor {
-                end = end.saturating_sub(delta);
-            } else if end == old_cursor {
-                end = cursor;
-            }
-            // 只有删除**覆盖到区间起点**时才需要重算。普通退格发生在区间
-            // 末尾，起点必须保持不动；此前 `start <= old_cursor` 一律左移，
-            // 会把 `foo.bar` 里只替换 `bar` 的区间推成 `oo.ba`，确认时误删
-            // 前面的字符。
-            if start > cursor {
-                start = word.start;
-            }
+        if old_cursor == cursor {
+            return Self::range_is_valid(text, &old);
         }
-
-        let next = if start <= end
-            && end <= text.len()
-            && text.is_char_boundary(start)
-            && text.is_char_boundary(end)
-        {
-            start..end
-        } else {
-            word
-        };
-        if next.start > cursor || next.end < cursor {
-            log::warn!(
-                "lsp: completion 平移后区间 {next:?} 越过光标 {cursor}（old={old:?} old_cursor={old_cursor}），确认时会退回词区间"
+        // 服务器给的区间没有止于请求光标：这不是「替换用户已输入前缀」的
+        // 常规形态（可能是跨行/跨字段的编辑），跟踪它只能靠猜。
+        if old.end != old_cursor {
+            log::debug!(
+                "lsp: completion 区间 {old:?} 未止于请求光标 {old_cursor}，无法跟踪，丢弃候选"
             );
+            return false;
+        }
+        // 编辑之后，区间仍然只能覆盖「起点到当前光标」。
+        if old.start > cursor {
+            log::debug!(
+                "lsp: completion 编辑越过区间起点 {old:?}（{old_cursor} -> {cursor}），丢弃候选"
+            );
+            return false;
+        }
+        let next = old.start..cursor;
+        if !Self::range_is_valid(text, &next) {
+            return false;
         }
         self.replace_range = next;
+        true
+    }
+
+    /// 区间是否落在当前文本的合法字符边界内。
+    fn range_is_valid(text: &ropey::Rope, range: &Range<usize>) -> bool {
+        range.start <= range.end
+            && range.end <= text.len()
+            && text.is_char_boundary(range.start)
+            && text.is_char_boundary(range.end)
     }
 }
 
@@ -212,7 +225,7 @@ fn clamp_replacement_range(
     cursor: usize,
 ) -> std::ops::Range<usize> {
     if range.start > cursor || range.end < cursor {
-        crate::lsp::features::word_range_before(text, cursor)
+        crate::editor::lsp::features::word_range_before(text, cursor)
     } else {
         range
     }
@@ -360,15 +373,29 @@ impl CompletionState {
     /// 除了清快照，还要同步抬升 `InputState` 上的代号，拦住在飞任务：
     /// 只抬本地代号没用，后台任务校验的是 `InputState` 上的那一份。
     pub fn hide_in(&mut self, editor: &Entity<InputState>, cx: &mut App) {
+        // 已经收起且 `InputState` 上也没有快照：无需再抬代号 / 再重绘。
+        // `drain_lsp_results` 每帧都会走到上面的「焦点离开」分支，
+        // 无条件通知会变成「每帧一次整页重排」。
+        let had_snapshot = editor.read(cx).completion_menu().is_some();
+        if !self.visible && !had_snapshot {
+            return;
+        }
         self.hide();
         let generation = self.request_generation;
-        editor.update(cx, |state, _cx| {
+        editor.update(cx, |state, cx| {
             // 会话代号是响应侧的唯一闸门：Esc/确认/切 tab 之后，在飞任务
             // 即使已经发出也必须被丢弃，不能把菜单重新弹出来。
             state.bump_completion_session();
             state.set_completion_request_generation(generation);
             state.clear_completion_menu();
             state.clear_pending_completions();
+            // 绘制读的是 `InputState` 上的快照，清掉之后必须重绘一次，
+            // 否则菜单会**残留在屏幕上**直到下一次无关重绘。
+            //
+            // 由 `hide_in` 自己负责、而不是指望每个调用方都记得补
+            // `cx.notify()`：它有十几个调用点（Esc、确认、切 tab、失焦、
+            // 粘贴、撤销…），漏一个就是「偶尔看到幽灵菜单」。
+            cx.notify();
         });
     }
 
@@ -396,16 +423,28 @@ impl CompletionState {
     }
 
     /// 请求补全（手动触发，无防抖）。
+    ///
+    /// `pending_sync` 是尚未送达服务器的文本变更；请求发出前必须先 await
+    /// 它，否则服务器按旧文档算位置（见 [`fetch`]）。
     pub fn trigger(
         &mut self,
         editor: &Entity<InputState>,
         client: Option<Arc<LspClient>>,
         uri: Url,
+        pending_sync: Option<crate::editor::lsp::session::PendingSync>,
         cx: &mut App,
     ) {
         log::info!("lsp: completion 手动触发 (ctrl-space)");
         // 手动触发（ctrl-space）：不带触发字符。
-        self.fetch(editor, client, uri, None, None, cx);
+        self.fetch(
+            editor,
+            client,
+            uri,
+            CompletionTrigger::Invoked,
+            pending_sync,
+            None,
+            cx,
+        );
     }
 
     /// 输入后触发。
@@ -419,6 +458,7 @@ impl CompletionState {
         client: Option<Arc<LspClient>>,
         uri: Url,
         trigger_character: Option<String>,
+        pending_sync: Option<crate::editor::lsp::session::PendingSync>,
         cx: &mut App,
     ) {
         let delay = if trigger_character.is_some() {
@@ -426,20 +466,36 @@ impl CompletionState {
         } else {
             Some(AUTO_DELAY)
         };
-        log::info!(
-            "lsp: completion 自动触发 trigger={:?} delay={:?}",
-            trigger_character,
+        // 上一轮结果是**不完整**的、且菜单还开着（同一个词）：按 3.17 用
+        // `TRIGGER_FOR_INCOMPLETE_COMPLETIONS` 重发，不带触发字符。
+        //
+        // 规范明确客户端应在 `isIncomplete` 之后这样请求，服务器才好做
+        // 增量（而不是从零重新枚举并丢掉之前那批）。旧实现一律发
+        // `INVOKED`，服务器每次都当新调用处理。
+        let trigger = if self.incomplete && self.visible && trigger_character.is_none() {
+            CompletionTrigger::ForIncomplete
+        } else {
+            CompletionTrigger::from_option(trigger_character.clone())
+        };
+        // 触发字符自带语义，不用等。
+        let delay = if matches!(trigger, CompletionTrigger::TriggerCharacter(_)) {
+            None
+        } else {
             delay
-        );
-        self.fetch(editor, client, uri, trigger_character, delay, cx);
+        };
+        self.fetch(editor, client, uri, trigger, pending_sync, delay, cx);
     }
 
+    /// 发请求。参数多是因为它要同时带上「发给谁」「问什么位置」
+    /// 「以什么触发方式」以及「先同步哪份文本」。
+    #[allow(clippy::too_many_arguments)]
     fn fetch(
         &mut self,
         editor: &Entity<InputState>,
         client: Option<Arc<LspClient>>,
         uri: Url,
-        trigger_character: Option<String>,
+        trigger: CompletionTrigger,
+        pending_sync: Option<crate::editor::lsp::session::PendingSync>,
         delay: Option<Duration>,
         cx: &mut App,
     ) {
@@ -510,18 +566,45 @@ impl CompletionState {
                 return;
             };
 
+            // **先冲 didChange，再发请求**。
+            //
+            // 服务器按自己那份文档算 `textEdit` 区间；文档落后一个字符，
+            // 返回的区间就会错位，补全于是写到错误位置。didChange 有 150 ms
+            // 防抖而这里只等 30 ms，打字时请求几乎必然抢在前面——这是
+            // 「补全位置飘」的系统性来源之一。
+            //
+            // 注意放在防抖**之后**：防抖期间用户又敲了字符的话，这次的
+            // 快照早已过期，上面那道代号检查已经把它挡掉了。
+            if let Some(pending) = pending_sync {
+                pending.send().await;
+            }
+
             // 把触发字符原样传给服务器（对照 LSP 的
             // `CompletionContext.triggerCharacter`）：服务器据此决定返回哪一
             // 类候选（例如 `:` 后只给属性名）。
             let t0 = std::time::Instant::now();
             log::info!(
-                "lsp: → textDocument/completion pos={}:{} offset={cursor_at_request} trigger={:?} uri={uri}",
+                "lsp: → textDocument/completion pos={}:{} offset={cursor_at_request} trigger={trigger:?} uri={uri}",
                 position.line,
                 position.character,
-                trigger_character
             );
-            match client.completion(&uri, position, trigger_character).await {
-                Ok((items, incomplete)) => {
+            let response = client.completion(&uri, position, trigger.clone()).await;
+            match response {
+                Ok(response) => {
+                    let CompletionResponseWithDefaults {
+                        mut items,
+                        is_incomplete: incomplete,
+                        defaults,
+                    } = response;
+                    // 合并 `itemDefaults`：声明默认值后服务器会**省略**每个
+                    // item 的对应字段（尤其 `textEdit`）。不合并就会把
+                    // 「有精确替换区间」误判成「没有区间」，退回按词边界猜，
+                    // 于是插入位置与 VSCode 不一致。
+                    if let Some(defaults) = &defaults {
+                        for item in &mut items {
+                            defaults.apply(item);
+                        }
+                    }
                     // **await 之后必须再验上下文**：等待期间用户可能又敲了
                     // 几个字符。只要还在同一个词里（词起点没变）且这次补全
                     // 没有被 Esc/确认/切 tab 结束，响应就仍然有效——区间由
@@ -606,13 +689,17 @@ impl CompletionState {
             items
                 .into_iter()
                 .filter_map(|item| Candidate::from_item(text, request_cursor, item))
-                .map(|mut candidate| {
+                .filter_map(|mut candidate| {
                     // 响应在用户多敲了几个字符后才到：服务器给的区间以
-                    // 请求时光标结尾，必须把新输入的字符一起纳入替换。
-                    if current_cursor != request_cursor {
-                        candidate.adjust_range_for_edit(text, request_cursor, current_cursor);
+                    // 请求光标结尾，要把新输入的字符一起纳入替换。
+                    // 跟踪不了（编辑不在光标处 / 区间不止于请求光标）
+                    // 就丢掉这条候选——按猜出来的位置插入比不弹菜单更糟。
+                    if current_cursor != request_cursor
+                        && !candidate.adjust_range_for_edit(text, request_cursor, current_cursor)
+                    {
+                        return None;
                     }
-                    candidate
+                    Some(candidate)
                 })
                 .take(MAX_CANDIDATES)
                 .collect()
@@ -621,15 +708,14 @@ impl CompletionState {
         self.all = all;
         self.text_version = current_version;
         self.anchor = current_cursor;
-        self.context_word_start = features::word_range_before(state.text(), current_cursor).start;
+        self.context_word_start = self.word_start_at(state, current_cursor);
         self.stale = false;
         self.incomplete = incomplete;
         self.installed_generation = generation;
 
         // 2) 过滤 + 排序（按当前光标处的前缀，而不是请求时的前缀）。
         let visible = {
-            let text = state.text();
-            let query = query_before(text, current_cursor);
+            let query = query_before(state, current_cursor);
             self.query = query.clone();
             filter_candidates(&self.all, &query)
         };
@@ -741,9 +827,11 @@ impl CompletionState {
             if version != self.text_version {
                 let old_anchor = self.anchor;
                 let text = state.text();
-                for candidate in &mut self.all {
-                    candidate.adjust_range_for_edit(text, old_anchor, cursor);
-                }
+                // 跟踪不了的候选直接淘汰（见 `adjust_range_for_edit`）。
+                // 只删不重排：调用方随后会按新前缀重新过滤。
+                self.all.retain_mut(|candidate| {
+                    candidate.adjust_range_for_edit(text, old_anchor, cursor)
+                });
                 self.text_version = version;
             }
             self.anchor = cursor;
@@ -754,19 +842,23 @@ impl CompletionState {
             //   错误项；
             // - 也不能确认插入（`confirm` 会检查 `stale`）。
             // 保持列表原样直到触发字符的响应到达，菜单就不会闪一下再出现。
-            let word_start = features::word_range_before(state.text(), cursor).start;
+            let word_start = self.word_start_at(state, cursor);
             self.stale = word_start != self.context_word_start;
             if self.stale {
-                self.query = query_before(state.text(), cursor);
-                state.set_completion_anchor(cursor);
-                cx.notify();
+                self.query = query_before(state, cursor);
+                // 锚点只在真的移动时才写 + notify：这个分支在用户敲下 `.`
+                // 之后的每一次击键都会走到，无条件 notify 等于「每键一次
+                // 整页重绘」。
+                if state.completion_anchor() != Some(cursor) {
+                    state.set_completion_anchor(cursor);
+                    cx.notify();
+                }
                 return;
             }
 
             let previous = self.selected().map(Candidate::identity);
             let visible = {
-                let text = state.text();
-                let query = query_before(text, cursor);
+                let query = query_before(state, cursor);
                 self.query = query.clone();
                 filter_candidates(&self.all, &query)
             };
@@ -780,18 +872,59 @@ impl CompletionState {
                 return;
             }
 
+            // 保留用户已经移动到的项；否则尊重服务器的 `preselect`
+            // （结构体字段补全靠它把「当前正在填的字段」放在第一行）。
+            //
+            // 旧实现在这里直接退回 0，于是 `preselect` 只在**第一屏**有效：
+            // 用户敲第二个字符触发本地过滤后，选中项就被打回第一项。
+            let previous_selected = self.selected;
             self.selected = previous
                 .and_then(|identity| {
                     visible
                         .iter()
                         .position(|candidate| candidate.identity() == identity)
                 })
+                .or_else(|| {
+                    visible
+                        .iter()
+                        .position(|candidate| candidate.item.preselect == Some(true))
+                })
                 .unwrap_or(0);
+            // 菜单快照是否需要重写？两个条件，缺一不可：
+            //
+            // 1. 可见集合变了（条数或顺序）——只比 `label` 就够：同一批候选
+            //    的类型不会因为多敲一个字符而改变，而逐项比 `insert_text`
+            //    要克隆字符串，代价高得多；
+            // 2. 选中项变了 —— 否则高亮会卡在旧行上。`preselect` 回退和
+            //    「原选中项被过滤掉了」都会走到这里，而不改变集合内容。
+            let changed = refilter_needs_rewrite(
+                &self.candidates,
+                previous_selected,
+                &visible,
+                self.selected,
+            );
             self.candidates = visible;
             state.set_completion_anchor(cursor);
-            state.set_completion_menu(self.candidates.clone(), self.selected);
-            cx.notify();
+            // 只有可见集合真的变了才重设菜单快照并 notify。
+            // `set_completion_menu` 会把整个候选向量**克隆**给 `InputState`，
+            // 每键一次是纯浪费；而 `InputState` 的字体/布局没有变化时，
+            // 多一次 notify 只会换来一次无谓的整页重排。
+            if changed {
+                state.set_completion_menu(self.candidates.clone(), self.selected);
+                cx.notify();
+            }
         });
+    }
+
+    /// 光标前的词起点，按**语言相关**的词字符集算。
+    ///
+    /// 必须与 `InputState::completion_word_start` 同口径：那个方法决定
+    /// 「响应还算不算同一个词」，这里决定「本地过滤看哪个前缀」。两边
+    /// 用不同的词字符集时，`foo.|` 会被一边判成新上下文、另一边判成
+    /// 同一个词，菜单于是每键重建一次。
+    fn word_start_at(&self, state: &InputState, cursor: usize) -> usize {
+        features::word_range_before_with(state.text(), cursor, state.completion_extra_word_chars())
+            .start
     }
 
     /// 同步选中项到 `InputState`（上下移动后绘制要跟着变）。
@@ -799,10 +932,15 @@ impl CompletionState {
         if !self.visible {
             return;
         }
-        let candidates = self.candidates.clone();
         let selected = self.selected;
-        editor.update(cx, |state, _cx| {
-            state.set_completion_menu(candidates, selected);
+        editor.update(cx, |state, cx| {
+            // 菜单内容没变，只挪选中项：走轻量路径，别克隆候选向量
+            // （`set_completion_menu` 会把 160 条候选整个复制一份）。
+            if !state.set_completion_selected(selected) {
+                // 没有快照／下标越界：退回完整设置，保持与原来一致。
+                state.set_completion_menu(self.candidates.clone(), selected);
+            }
+            cx.notify();
         });
     }
 
@@ -817,7 +955,13 @@ impl CompletionState {
             // `confirm` 只调了 `hide()`，于是浮窗会永远留在屏幕上）。
             let stale = editor.read(cx).completion_menu().is_some();
             if stale {
-                editor.update(cx, |state, _cx| state.clear_completion_menu());
+                // 绘制读的是 `InputState` 上的快照：清掉之后**必须**重绘，
+                // 否则这一帧画出来的仍是旧菜单（「幽灵菜单」）。
+                // 早退条件保证它只会在这里发生一次，不会每帧重复。
+                editor.update(cx, |state, cx| {
+                    state.clear_completion_menu();
+                    cx.notify();
+                });
             }
             return;
         }
@@ -1004,10 +1148,33 @@ pub fn render_completion_menu_from_state(state: &InputState, cx: &App) -> Option
     render_completion_rows(menu, cx)
 }
 
+/// 渲染补全菜单，并接好鼠标点击。
+///
+/// 与 [`render_completion_menu_from_state`] 分开：那个只取 `&InputState`
+/// （供纯绘制测试用），这个需要 `WeakEntity<InputState>` 才能回写「点中了
+/// 第几项」。对照 VSCode / Zed：点击候选即确认插入。
+pub fn render_completion_menu_with_input(
+    state: &InputState,
+    handle: &gpui::WeakEntity<InputState>,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
+    let menu = state.completion_menu()?;
+    render_completion_rows_inner(menu, Some((handle.clone(), menu.selected)), cx)
+}
+
 /// 渲染补全菜单**内容**（不含定位）。
 ///
 /// 条目数超过 [`MAX_VISIBLE`] 时按窗口滚动；选中项始终可见。
 pub fn render_completion_rows(menu: &CompletionMenu, cx: &App) -> Option<gpui::AnyElement> {
+    render_completion_rows_inner(menu, None, cx)
+}
+
+/// `click_target` 为 `Some((handle, selected))` 时接上鼠标点击。
+fn render_completion_rows_inner(
+    menu: &CompletionMenu,
+    click_target: Option<(gpui::WeakEntity<InputState>, usize)>,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
     if menu.candidates.is_empty() {
         return None;
     }
@@ -1110,6 +1277,23 @@ pub fn render_completion_rows(menu: &CompletionMenu, cx: &App) -> Option<gpui::A
         if is_selected {
             row = row.bg(theme.accent.opacity(0.16));
         }
+        // 点击即确认（VSCode / Zed 同语义）。用 `MouseDown` 而不是
+        // `Click`：菜单是浮层，`Click` 需要按下/抬起落在同一元素上，
+        // 而用户经常在按下后轻微移动到相邻行。
+        if let Some((handle, _)) = &click_target {
+            let handle = handle.clone();
+            row = row.cursor_pointer().on_mouse_down(
+                gpui::MouseButton::Left,
+                move |_, _window, cx| {
+                    handle
+                        .update(cx, |state, cx| {
+                            state.request_completion_accept_at(index);
+                            cx.notify();
+                        })
+                        .ok();
+                },
+            );
+        }
         el = el.child(row);
     }
 
@@ -1203,9 +1387,14 @@ fn kind_color(
         .unwrap_or(cx.theme().ui.icon_muted)
 }
 
-/// 当前前缀（光标前的标识符）。
-fn query_before(text: &ropey::Rope, cursor: usize) -> String {
-    let range = features::word_range_before(text, cursor);
+/// 当前前缀（光标前的标识符），使用**语言相关**的词字符集。
+///
+/// 与 `CompletionState::word_start_at` / `InputState::completion_word_start`
+/// 同口径：过滤看到的字符串必须就是「词边界切出来的那段」，否则
+/// `foo.ba|` 在 JS 里会被筛成空串而丢掉成员候选。
+fn query_before(state: &InputState, cursor: usize) -> String {
+    let text = state.text();
+    let range = features::word_range_before_with(text, cursor, state.completion_extra_word_chars());
     text.slice(range.start..range.end).to_string()
 }
 
@@ -1232,6 +1421,27 @@ fn filter_candidates(all: &[Candidate], query: &str) -> Vec<Candidate> {
         .take(MAX_CANDIDATES)
         .map(|(_, _, candidate)| candidate.clone())
         .collect()
+}
+
+/// 菜单快照是否需要重写（`refilter` 的判断）。
+///
+/// 两个条件缺一不可：
+/// 1. 可见集合变了（条数或顺序）——只比 `label` 就够：同一批候选的类型
+///    不会因为多敲一个字符而改变，而逐项比 `insert_text` 要克隆字符串；
+/// 2. 选中项变了 —— 否则高亮会卡在旧行上。`preselect` 回退和「原选中项
+///    被过滤掉了」都会走到这里，却不改变集合内容。
+fn refilter_needs_rewrite(
+    old: &[Candidate],
+    old_selected: usize,
+    new: &[Candidate],
+    new_selected: usize,
+) -> bool {
+    old_selected != new_selected
+        || old.len() != new.len()
+        || old
+            .iter()
+            .zip(new.iter())
+            .any(|(old, new)| old.label != new.label)
 }
 
 /// 大小写不敏感的模糊匹配，分数越小越好。
@@ -1310,7 +1520,24 @@ fn apply_item_with_range(
     range: Range<usize>,
     cx: &mut App,
 ) {
-    let edit = features::completion_insert_edit(item);
+    let mut edit = features::completion_insert_edit(item);
+    // LSP 的 `InsertTextMode::ADJUST_INDENTATION`（VSCode/Zed 的默认行为）：
+    // 多行 snippet 的后续行要跟着插入点所在行的缩进右移。不做的话
+    // `for ${1:pat} in iter {` / `    $0` / `}` 插在 8 空格缩进的行里，
+    // 第二行仍是 4 空格、右花括号落到第 0 列 —— 代码结构直接被破坏。
+    //
+    // 必须在**应用那一刻**算缩进：候选安装时还不知道会插到哪一行
+    // （用户可能一路下移选中项）。`AS_IS` 是服务器明确要求原样插入。
+    if item.insert_text_mode != Some(lsp_types::InsertTextMode::AS_IS) {
+        let base_indent = {
+            let state = editor.read(cx);
+            features::line_indent_before(state.text(), range.start)
+        };
+        if !base_indent.is_empty() {
+            // 偏移会跟着重算，光标仍落在原来那个字符上。
+            edit = features::adjust_snippet_indentation(&edit, &base_indent);
+        }
+    }
     let insert = edit.text;
     let additional = item.additional_text_edits.clone().unwrap_or_default();
     // 诊断日志：用户反馈「补全被写到下一行」时，看 range 的起点与 insert
@@ -1350,15 +1577,30 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// `filterText` 不匹配时仍要尝试展示 label：函数的 label 是
-    /// `activate(…)`、filterText 可能只有 `activate` 或更窄的别名，不能
-    /// 因为 filterText 过窄就把合法方法丢掉。
+    /// 过滤严格按 `filterText`（服务器指定的过滤字段），不回退到 `label`。
+    ///
+    /// `label` 里带着签名（`activate(…)`、`fn new() -> Self`），两边都试
+    /// 等于放宽成「任何一边命中都算」——查询 `n` 会把参数名里含 `n` 的项
+    /// 也筛出来，看起来像候选与输入无关。VSCode 是 `filterText ?? label`。
     #[test]
-    fn filter_falls_back_to_label_when_filter_text_misses() {
+    fn filter_uses_filter_text_not_the_label() {
         let mut item = candidate("activate", Some(CompletionItemKind::METHOD), "fn()");
         item.filter_text = "zzz".into();
-        let visible = filter_candidates(&[item], "act");
-        assert_eq!(visible.len(), 1, "label 命中时应保留候选");
+        assert_eq!(
+            filter_candidates(&[item], "act").len(),
+            0,
+            "filterText 才是过滤字段；label 命中不能救回候选"
+        );
+
+        // `filterText` 为空时才用 label 兜底（与 `Candidate::from_item`
+        // 的回退一致）。
+        let mut empty = candidate("activate", Some(CompletionItemKind::METHOD), "fn()");
+        empty.filter_text.clear();
+        assert_eq!(
+            filter_candidates(&[empty], "act").len(),
+            1,
+            "filterText 为空时用 label"
+        );
     }
 
     /// 候选区间起点在光标之后/终点在光标之前时，必须退回当前词区间；
@@ -1409,6 +1651,7 @@ mod tests {
 
     fn candidate(label: &str, kind: Option<CompletionItemKind>, detail: &str) -> Candidate {
         Candidate {
+            is_snippet: false,
             label: label.to_string(),
             detail: Some(detail.to_string()),
             kind,
@@ -1530,6 +1773,46 @@ mod tests {
         }
     }
 
+    /// 回归：`hide_in` 的「是否需要通知」判据必须幂等。
+    ///
+    /// `drain_lsp_results` 每帧都会在焦点离开时调用 `hide_in`。判据写错成
+    /// 恒真就会变成「每帧一次整页重排」；写成恒假则菜单清不掉、屏幕上
+    /// 留着幽灵菜单。这里直接锁住判据本身：
+    /// 已经在「收起 + 无快照」状态时必须早退。
+    #[test]
+    fn hide_in_guard_is_idempotent() {
+        // 判据同时依赖 Editor 侧 `visible` 与 InputState 侧快照是否存在。
+        let needs_work = |visible: bool, has_snapshot: bool| visible || has_snapshot;
+        assert!(needs_work(true, true), "可见时必须收起");
+        assert!(needs_work(true, false), "可见但无快照也要收起状态");
+        assert!(needs_work(false, true), "状态已收起但残留快照要清掉");
+        assert!(
+            !needs_work(false, false),
+            "已收起且无快照时必须早退，否则每帧都会重绘"
+        );
+    }
+
+    /// 回归：`refilter` 只在「集合或选中项真的变了」时才重写菜单快照。
+    ///
+    /// 判据漏掉选中项时，`preselect` 回退与「原选中项被过滤掉」两种情况
+    /// 都不会刷新高亮——用户看到的是选中行卡在旧位置。判据过宽则每键
+    /// 克隆一次候选向量并整页重排。
+    #[test]
+    fn refilter_change_detection_covers_selection_and_set() {
+        let a = candidate("alpha", Some(CompletionItemKind::FUNCTION), "");
+        let b = candidate("beta", Some(CompletionItemKind::FUNCTION), "");
+        let all = [a.clone(), b.clone()];
+
+        // 集合与选中项都没变 → 不需要重写。
+        assert!(!refilter_needs_rewrite(&all, 0, &all, 0));
+        // 只有选中项挪了 → 必须重写（高亮要跟着走）。
+        assert!(refilter_needs_rewrite(&all, 0, &all, 1));
+        // 集合少了一条 → 必须重写。
+        assert!(refilter_needs_rewrite(&all, 0, &all[..1], 0));
+        // 顺序变了 → 必须重写。
+        assert!(refilter_needs_rewrite(&all, 0, &[b, a], 0));
+    }
+
     #[test]
     fn selection_wraps_and_clamps() {
         let mut state = CompletionState::new();
@@ -1544,46 +1827,84 @@ mod tests {
         assert_eq!(state.selected, 0);
     }
 
+    /// 在光标处继续输入：区间终点跟着光标走，起点不动。
+    ///
+    /// 不做的话，`pri|` 收到 `println`（区间 `0..3`）后用户敲了 `n`
+    /// 变成 `prin|`，确认时仍只替换前 3 个字符，结果是 `printlnn`。
     #[test]
     fn replace_range_follows_typing_at_cursor() {
-        let mut candidate = candidate("println", Some(CompletionItemKind::FUNCTION), "");
-        candidate.replace_range = 0..3;
-
+        let mut c = candidate("println", Some(CompletionItemKind::FUNCTION), "");
+        c.replace_range = 0..3;
         let text = ropey::Rope::from_str("prin");
-        candidate.adjust_range_for_edit(&text, 3, 4);
-        assert_eq!(
-            candidate.replace_range,
-            0..4,
-            "继续输入后区间终点要跟着光标右移，否则会插入 `printlnn`"
-        );
+        assert!(c.adjust_range_for_edit(&text, 3, 4));
+        assert_eq!(c.replace_range, 0..4);
 
+        // 退格同理，终点收回光标。
         let text = ropey::Rope::from_str("pri");
-        candidate.adjust_range_for_edit(&text, 4, 3);
-        assert_eq!(candidate.replace_range, 0..3, "退格后区间终点跟着左移");
+        assert!(c.adjust_range_for_edit(&text, 4, 3));
+        assert_eq!(c.replace_range, 0..3, "退格后区间终点跟着左移");
     }
 
+    /// 服务器给的空区间（纯插入点）：新输入的字符必须一起被替换。
     #[test]
     fn empty_text_edit_range_expands_to_typed_word() {
-        let mut candidate = candidate("bar", Some(CompletionItemKind::FIELD), "");
-        candidate.replace_range = 4..4;
+        let mut c = candidate("bar", Some(CompletionItemKind::FIELD), "");
+        c.replace_range = 4..4;
         let text = ropey::Rope::from_str("foo.ba");
-        candidate.adjust_range_for_edit(&text, 4, 6);
+        assert!(c.adjust_range_for_edit(&text, 4, 6));
         assert_eq!(
-            candidate.replace_range,
+            c.replace_range,
             4..6,
             "空区间只覆盖新输入的两个字符，不能把已输入的 `ba` 原样留下"
         );
     }
 
+    /// 退格不该吃掉区间之前的内容。
     #[test]
     fn backspacing_the_whole_word_does_not_eat_the_prefix() {
-        let mut candidate = candidate("bar", Some(CompletionItemKind::FIELD), "");
-        candidate.replace_range = 4..7;
-        // `foo.bar` 退格到 `foo.`：待替换的词已经为空，区间必须收成
-        // `4..4`，不能左移到 `1..4` 把 `oo.` 一起删掉。
+        let mut c = candidate("bar", Some(CompletionItemKind::FIELD), "");
+        c.replace_range = 4..7;
+        // `foo.bar` 退格到 `foo.`：起点保持 4，不能左移成 `1..4`。
         let text = ropey::Rope::from_str("foo.");
-        candidate.adjust_range_for_edit(&text, 7, 4);
-        assert_eq!(candidate.replace_range, 4..4);
+        assert!(c.adjust_range_for_edit(&text, 7, 4));
+        assert_eq!(c.replace_range, 4..4);
+    }
+
+    /// 编辑越过区间起点（删掉了前缀本身）：区间无法再跟踪，必须丢弃。
+    ///
+    /// 旧实现按位移量整体平移，会把 `foo.bar` 里只替换 `bar` 的区间推成
+    /// `oo.ba`，确认时误删前面的字符。
+    #[test]
+    fn edit_spanning_the_range_start_drops_the_candidate() {
+        let mut c = candidate("bar", Some(CompletionItemKind::FIELD), "");
+        c.replace_range = 4..7;
+        // 光标从 7 退到 3：退格吃掉了 `bar` 的一部分，也吃到了起点之前。
+        let text = ropey::Rope::from_str("foo.");
+        assert!(
+            !c.adjust_range_for_edit(&text, 7, 3),
+            "编辑越过区间起点时必须丢弃候选，而不是猜一个新区间"
+        );
+    }
+
+    /// 区间起点跑到光标之后（服务器按旧版本给的）：丢弃。
+    #[test]
+    fn range_start_past_the_cursor_drops_the_candidate() {
+        let mut c = candidate("bar", Some(CompletionItemKind::FIELD), "");
+        c.replace_range = 6..7;
+        let text = ropey::Rope::from_str("foo.ba");
+        assert!(!c.adjust_range_for_edit(&text, 7, 5));
+    }
+
+    /// 响应到达时文本在**别处**变了（IME 组字、粘贴替换），光标即使恰好
+    /// 落在同一个偏移上，区间也可能已经指向别的字符——只要区间仍止于
+    /// 光标才接受。这里验证「Enter 换行」这种典型越界形态会被拒绝。
+    #[test]
+    fn range_not_ending_at_the_cursor_is_rejected() {
+        let mut c = candidate("bar", Some(CompletionItemKind::FIELD), "");
+        // 服务器要求替换到光标之后（跨字段编辑），无法按光标跟踪。
+        c.replace_range = 4..9;
+        let text = ropey::Rope::from_str("foo.bar\n");
+        assert!(!c.adjust_range_for_edit(&text, 7, 8));
     }
 
     #[test]

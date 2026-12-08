@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::{App, Context, Entity, IntoElement, Subscription, Window, div, px};
 
 use crate::components::input::InputState;
-use crate::lsp::features::{FlatSymbol, symbol_kind_marker};
+use crate::editor::lsp::features::{FlatSymbol, symbol_kind_marker};
 use crate::theme::ActiveTheme as _;
 
 use super::editor::DocumentSymbols;

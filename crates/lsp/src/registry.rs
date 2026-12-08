@@ -1,7 +1,7 @@
 //! 语言服务器的配置表：内置默认 + `settings.json` 覆盖。
 //!
-//! 内置表只放「主流且命令行接口稳定」的服务器，覆盖本项目
-//! [`crate::editor::syntax::languages::Language`] 里有 tree-sitter 语法的语言。
+//! 内置表只放「主流且命令行接口稳定」的服务器，覆盖本项目编辑器里有
+//! tree-sitter 语法的语言（app 侧的 `editor::syntax::languages::Language`）。
 //! 用户可在 `settings.json` 的 `lsp` 段按语言 id 覆盖，或整项禁用。
 
 use std::collections::{HashMap, HashSet};
@@ -153,14 +153,14 @@ fn command_exists(command: &str) -> bool {
 
 /// 跑一次 `<cmd> <version_arg>` 并要求退出码 0。
 ///
-/// 子进程的 `PATH` 与真实启动用同一份（[`crate::utils::path::local_spawn_path`]，
+/// 子进程的 `PATH` 与真实启动用同一份（[`support::path::local_spawn_path`]，
 /// 同 jsonrpc 的 `spawn_command_environment`）：这个探测要回答的是
 /// 「起进程能不能成」，两边搜的目录不一致时，探测说「没有」启动却起得来
 /// （或反之），chip 显示的与实际状态就对不上了。
 fn probe_exit_zero(command: &str, version_arg: &str) -> bool {
     let started = std::time::Instant::now();
     let mut cmd = std::process::Command::new(command);
-    if let Some(path) = crate::utils::path::local_spawn_path() {
+    if let Some(path) = support::path::local_spawn_path() {
         cmd.env("PATH", path);
     }
     cmd.arg(version_arg)
@@ -191,7 +191,7 @@ fn probe_exit_zero(command: &str, version_arg: &str) -> bool {
 /// 解析到一个可执行文件」，绝不真的起进程。搜索的 PATH 也与真实启动
 /// 同一份（见 [`probe_exit_zero`] 里为什么必须一致）。
 fn command_on_path(command: &str) -> bool {
-    let search = crate::utils::path::local_spawn_path()
+    let search = support::path::local_spawn_path()
         // 取不到主目录时 `local_spawn_path` 返回 None，启动那边也保持
         // 继承行为，这里同样退回继承 PATH。
         .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
@@ -221,7 +221,7 @@ fn executable_in_dir(dir: &std::path::Path, name: &str) -> bool {
 /// `settings.json` 里的 `lsp` 段。
 ///
 /// `servers` 的键是语言 id（`rust` / `typescript` / `python` …），
-/// 与 [`crate::editor::syntax::languages::Language::name`] 一致。
+/// 与 app 侧 `editor::syntax::languages::Language::name` 一致。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LspContent {
@@ -302,7 +302,7 @@ pub fn server_for_language(
 pub fn server_for_language_on(
     language: &str,
     settings: Option<&LspContent>,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
     override_disabled: bool,
 ) -> Option<ServerConfig> {
     server_for_language_inner(
@@ -331,7 +331,7 @@ pub fn server_for_language_on(
 pub fn server_for_language_strict(
     language: &str,
     settings: Option<&LspContent>,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
     override_disabled: bool,
 ) -> Option<ServerConfig> {
     server_for_language_inner(
@@ -405,7 +405,7 @@ pub fn launch_gate(
 /// 用户才知道该装什么。
 pub fn pick_from_candidates(
     candidates: &[(String, Vec<String>)],
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
 ) -> Option<ServerConfig> {
     for (command, args) in candidates {
         if command_available_on(command, ssh_config) {
@@ -431,7 +431,7 @@ pub fn pick_from_candidates(
 pub fn server_for_language_cached(
     language: &str,
     settings: Option<&LspContent>,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
     override_disabled: bool,
 ) -> Option<ServerConfig> {
     server_for_language_inner(
@@ -447,7 +447,7 @@ pub fn server_for_language_cached(
 fn server_for_language_inner(
     language: &str,
     settings: Option<&LspContent>,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
     override_disabled: bool,
     strict: bool,
     resolve: Resolve,
@@ -504,7 +504,7 @@ fn config_from(command: &str, args: &[&str]) -> ServerConfig {
 /// 命令在目标主机上是否可用（本机走 PATH，远端走 SSH）。
 ///
 /// 远端一侧直接复用启动时的同一个解析器
-/// [`crate::ssh::lsp_channel::resolve_remote_binary`]：挑候选与起进程若各探
+/// [`ssh::lsp_channel::resolve_remote_binary`]：挑候选与起进程若各探
 /// 各的，PATH 策略一改（换 shell、加候选级别）两处就会漂移——菜单显示
 /// 选中了 ruff、启动却按另一套探测失败。
 ///
@@ -533,10 +533,7 @@ enum Probe {
 /// **每一帧**发起一次网络请求，UI 会直接冻住。
 const UNREACHABLE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn command_available_on(
-    command: &str,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
-) -> bool {
+fn command_available_on(command: &str, ssh_config: Option<&ssh::SshConnectionConfig>) -> bool {
     // 本机路径没有「不知道」这一态：问一次就有答案，且答案便宜。
     if ssh_config.is_none() {
         return settle_probe(command, None) == Probe::Settled(true);
@@ -554,7 +551,7 @@ fn command_available_on(
 }
 
 /// 缓存键：本机与「哪台主机」共用一张表。
-fn probe_key(command: &str, ssh_config: Option<&crate::ssh::SshConnectionConfig>) -> String {
+fn probe_key(command: &str, ssh_config: Option<&ssh::SshConnectionConfig>) -> String {
     match ssh_config {
         Some(c) => format!("{}|{command}", c.connection_string()),
         None => format!("local|{command}"),
@@ -573,7 +570,7 @@ fn chain_probes_in_flight() -> &'static std::sync::Mutex<HashSet<String>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn chain_probe_key(language: &str, ssh_config: Option<&crate::ssh::SshConnectionConfig>) -> String {
+fn chain_probe_key(language: &str, ssh_config: Option<&ssh::SshConnectionConfig>) -> String {
     match ssh_config {
         Some(c) => format!("{}|{language}", c.connection_string()),
         None => format!("local|{language}"),
@@ -603,7 +600,7 @@ impl Drop for ChainProbeGuard {
 /// 任务结束才注销。
 pub fn begin_chain_probe(
     language: &str,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
 ) -> Option<ChainProbeGuard> {
     let key = chain_probe_key(language, ssh_config);
     let mut in_flight = chain_probes_in_flight()
@@ -627,7 +624,7 @@ fn cached_probe(key: &str) -> Option<Probe> {
 }
 
 /// 真的去问一次目标主机，并把结论落进缓存。
-fn settle_probe(command: &str, ssh_config: Option<&crate::ssh::SshConnectionConfig>) -> Probe {
+fn settle_probe(command: &str, ssh_config: Option<&ssh::SshConnectionConfig>) -> Probe {
     let probe = if command.starts_with('/') {
         // 绝对路径：本机看文件在不在；远端交给启动时的 `resolve_remote_binary`
         // （那里才做真实探测，这里没法替它答）。
@@ -635,8 +632,8 @@ fn settle_probe(command: &str, ssh_config: Option<&crate::ssh::SshConnectionConf
     } else {
         match ssh_config {
             Some(config) => {
-                use crate::ssh::lsp_channel::RemoteBinary;
-                match crate::ssh::lsp_channel::resolve_remote_binary_detailed(config, command) {
+                use ssh::lsp_channel::RemoteBinary;
+                match ssh::lsp_channel::resolve_remote_binary_detailed(config, command) {
                     RemoteBinary::Found(_) => Probe::Settled(true),
                     RemoteBinary::NotInstalled => Probe::Settled(false),
                     RemoteBinary::Unreachable => {
@@ -661,7 +658,7 @@ fn settle_probe(command: &str, ssh_config: Option<&crate::ssh::SshConnectionConf
     probe
 }
 
-fn record(command: &str, ssh_config: Option<&crate::ssh::SshConnectionConfig>, probe: Probe) {
+fn record(command: &str, ssh_config: Option<&ssh::SshConnectionConfig>, probe: Probe) {
     let key = probe_key(command, ssh_config);
     let mut guard = probe_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(key, probe);
@@ -680,7 +677,7 @@ fn record(command: &str, ssh_config: Option<&crate::ssh::SshConnectionConfig>, p
 /// 由后台补探填充（本机探测的子进程成本与远端往返同级）。
 fn command_availability_cached(
     command: &str,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
 ) -> Option<bool> {
     let key = probe_key(command, ssh_config);
     match cached_probe(&key) {
@@ -703,7 +700,7 @@ fn command_availability_cached(
 pub fn language_might_have_server_on(
     settings: &LspContent,
     language: &str,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
 ) -> bool {
     if let Some(cfg) = settings.servers.get(language) {
         // 用户的显式配置优先，且不需要探测：配了命令就是他要这个。
@@ -731,7 +728,7 @@ pub fn language_might_have_server_on(
 pub fn pending_chain_probe(
     language: &str,
     settings: &LspContent,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
 ) -> Vec<String> {
     // 用户显式配了命令就不经候选链（那条命令由启动路径自己探）。
     if settings.servers.contains_key(language) {
@@ -765,7 +762,7 @@ pub fn pending_chain_probe(
 pub fn chain_probe_cooldown(
     language: &str,
     settings: &LspContent,
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
+    ssh_config: Option<&ssh::SshConnectionConfig>,
 ) -> Option<std::time::Duration> {
     if ssh_config.is_none() || settings.servers.contains_key(language) {
         return None;
@@ -788,10 +785,7 @@ pub fn chain_probe_cooldown(
 /// 按候选顺序问，问到一个可用的就停——后面的候选保持「不知道」，
 /// 因为已经用不着：链子取第一个命中的。这样一台装了 pyright 的主机
 /// 只需一次往返，而不是四个。
-pub fn probe_commands_pending(
-    commands: &[String],
-    ssh_config: Option<&crate::ssh::SshConnectionConfig>,
-) {
+pub fn probe_commands_pending(commands: &[String], ssh_config: Option<&ssh::SshConnectionConfig>) {
     for command in commands {
         let probe = settle_probe(command, ssh_config);
         if probe == Probe::Settled(true) {
@@ -875,7 +869,7 @@ mod tests {
     /// 「表现」取决于哪个被 serde 先读到，很难从症状反推原因。
     #[test]
     fn default_settings_json_matches_default() {
-        const EMBEDDED: &str = include_str!("../../assets/default_settings.json");
+        const EMBEDDED: &str = include_str!("../../../assets/default_settings.json");
         let parsed: serde_json::Value =
             serde_json::from_str(EMBEDDED).expect("default_settings.json must be valid JSON");
         let lsp = parsed
@@ -886,17 +880,6 @@ mod tests {
             Some(LspContent::default().enabled),
             "default_settings.json lsp.enabled drifted from LspContent::default"
         );
-    }
-
-    /// 回归：空的用户文档合并后必须保持默认（关闭）状态。
-    #[test]
-    fn merging_empty_user_document_keeps_lsp_default() {
-        let mut merged = crate::settings::content::SettingsContent::default();
-        // 模拟「用户 settings.json 里没有 lsp 段」：serde 用 Default 填充。
-        let user: crate::settings::content::SettingsContent = serde_json::from_str("{}").unwrap();
-        assert!(!user.lsp.enabled, "empty user doc must default to disabled");
-        merged.merge_from(&user);
-        assert!(!merged.lsp.enabled, "merge must not flip the default");
     }
 
     #[test]
@@ -1124,8 +1107,8 @@ mod tests {
         assert!(v.servers.is_empty());
     }
 
-    fn remote_config(tag: &str) -> crate::ssh::SshConnectionConfig {
-        let mut config = crate::ssh::SshConnectionConfig::local();
+    fn remote_config(tag: &str) -> ssh::SshConnectionConfig {
+        let mut config = ssh::SshConnectionConfig::local();
         config.host = format!("registry-test-{tag}");
         config.username = format!("registry-user-{tag}");
         config

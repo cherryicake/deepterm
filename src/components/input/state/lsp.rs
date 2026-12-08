@@ -133,12 +133,12 @@ impl InputState {
     }
 
     /// 语言服务器实时状态（`None` = 该文件没有 LSP）。
-    pub fn lsp_status(&self) -> Option<&crate::lsp::status::LspStatus> {
+    pub fn lsp_status(&self) -> Option<&crate::editor::lsp::status::LspStatus> {
         self.lsp_status.as_ref()
     }
 
     /// 设置语言服务器状态。
-    pub fn set_lsp_status(&mut self, status: Option<crate::lsp::status::LspStatus>) {
+    pub fn set_lsp_status(&mut self, status: Option<crate::editor::lsp::status::LspStatus>) {
         self.lsp_status = status;
     }
 
@@ -158,7 +158,7 @@ impl InputState {
         if !self.lsp_progress.apply(token, value) {
             return false;
         }
-        use crate::lsp::status::LspStatus;
+        use crate::editor::lsp::status::LspStatus;
         let next = match self.lsp_progress.representative() {
             Some((title, message, percentage)) => Some(LspStatus::Working {
                 title,
@@ -190,7 +190,7 @@ impl InputState {
     /// 同样的诊断是常态），或本来就在 `Working` 且没有可覆盖的 `Ready`。
     /// 调用方据此跳过重绘。
     pub fn set_lsp_diagnostic_counts(&mut self, errors: usize, warnings: usize) -> bool {
-        use crate::lsp::status::LspStatus;
+        use crate::editor::lsp::status::LspStatus;
         let next = Some(LspStatus::Ready { errors, warnings });
         // 进度还在跑，且当前态不是 `Ready`（那是 `Working`/`Starting`）：
         // 只记数不切态，状态一字未动。
@@ -305,6 +305,14 @@ impl InputState {
         self.hover_pointer_inside
     }
 
+    /// 记录当前补全所在文件的语言 id（用于算词边界）。
+    ///
+    /// 由 `Editor` 在建会话/切 tab 时写入。`None` 表示未知，退回默认词字符
+    /// 集（只有字母数字与 `_`）。
+    pub fn set_completion_language_id(&mut self, language_id: Option<&str>) {
+        self.completion_language_id = language_id.map(str::to_string);
+    }
+
     /// 补全菜单的文本锚点（字节偏移）。
     ///
     /// 与 hover 同一套模型：**只存文本偏移，像素在绘制时算**（照抄 Zed）。
@@ -337,6 +345,22 @@ impl InputState {
         });
     }
 
+    /// 只改选中项，不重建候选快照。
+    ///
+    /// `set_completion_menu` 要把整个候选向量克隆给 `InputState`；上下移动
+    /// 选中项时内容一个字都没变，克隆纯属浪费（实测一次 160 条）。
+    /// 返回 `false` 表示没有快照可改（调用方应回退到完整设置）。
+    pub fn set_completion_selected(&mut self, selected: usize) -> bool {
+        let Some(menu) = self.completion_menu.as_mut() else {
+            return false;
+        };
+        if selected >= menu.candidates.len() {
+            return false;
+        }
+        menu.selected = selected;
+        true
+    }
+
     /// 当前补全菜单快照。
     pub fn completion_menu(&self) -> Option<&crate::editor::completion::CompletionMenu> {
         self.completion_menu.as_ref()
@@ -354,13 +378,31 @@ impl InputState {
         std::mem::take(&mut self.completion_accept_requested)
     }
 
+    /// 鼠标点中了补全菜单的某一项：选中并确认。
+    ///
+    /// 与键盘路径共用同一个「希望确认」信号：`Editor` 每帧检查它，走
+    /// 与 Enter 完全一致的校验/插入流程（VSCode、Zed 都是点击即确认）。
+    ///
+    /// 被点击的项**当下**就设为选中项：菜单里高亮的是 `selected`，若只
+    /// 记下 index 而不改选中态，确认逻辑读到的会是旧的 `selected`。
+    pub fn request_completion_accept_at(&mut self, index: usize) {
+        let Some(menu) = self.completion_menu.as_mut() else {
+            return;
+        };
+        if index >= menu.candidates.len() {
+            return;
+        }
+        menu.selected = index;
+        self.completion_accept_requested = true;
+    }
+
     /// 设置 LSP 折叠范围（供显示层合并进折叠状态）。
-    pub fn set_pending_folds(&mut self, folds: Vec<crate::lsp::features::FoldRange>) {
+    pub fn set_pending_folds(&mut self, folds: Vec<crate::editor::lsp::features::FoldRange>) {
         self.pending_folds = folds;
     }
 
     /// 取走 LSP 折叠范围。
-    pub fn take_pending_folds(&mut self) -> Option<Vec<crate::lsp::features::FoldRange>> {
+    pub fn take_pending_folds(&mut self) -> Option<Vec<crate::editor::lsp::features::FoldRange>> {
         if self.pending_folds.is_empty() {
             return None;
         }
@@ -370,7 +412,31 @@ impl InputState {
     /// 设置 LSP Inlay Hint（按 buffer 行号分组）。
     ///
     /// 同一行的 hint 按偏移排序：渲染时按「从左到右」拼接。
-    pub fn set_inlay_hints(&mut self, hints: Vec<crate::lsp::features::InlayHintData>) {
+    pub fn set_inlay_hints(&mut self, hints: Vec<crate::editor::lsp::features::InlayHintData>) {
+        // 结果与现有内容一致时**不抬版本**。
+        //
+        // 每次击键都会重发一次 inlayHint 请求，而服务器返回的往往与上一轮
+        // 完全相同（改动的是别的行）。无条件抬版本会让 `can_reuse_lines`
+        // 失效 → 整屏重新整形，用户看到的就是行内提示跟着击键一起抖。
+        // 对照 Winc 的 `Inlays::replace`：它先比 `old == fresh`，相同则
+        // 返回 `None`，调用方什么都不做。
+        // 两侧都按偏移排序后逐项比：现有集合来自 `HashMap`（顺序不确定），
+        // 服务器给的顺序也不保证。
+        let mut incoming = hints.clone();
+        incoming.sort_by_key(|h| h.offset);
+        let mut current: Vec<crate::editor::lsp::features::InlayHintData> = Vec::new();
+        for hint in self.inlay_hints.values().flatten() {
+            current.push(hint.clone());
+        }
+        current.sort_by_key(|h| h.offset);
+        let unchanged = current.len() == incoming.len()
+            && current
+                .iter()
+                .zip(incoming.iter())
+                .all(|(a, b)| a.offset == b.offset && a.text == b.text);
+        if unchanged {
+            return;
+        }
         self.inlay_hints.clear();
         self.inlay_hints_version = self.inlay_hints_version.wrapping_add(1);
         for hint in hints {
@@ -405,7 +471,7 @@ impl InputState {
     pub fn set_inlay_hints_if_current(
         &mut self,
         request_seq: u64,
-        hints: Vec<crate::lsp::features::InlayHintData>,
+        hints: Vec<crate::editor::lsp::features::InlayHintData>,
     ) -> bool {
         if request_seq != self.inlay_hint_request_seq {
             return false;
@@ -417,7 +483,7 @@ impl InputState {
     /// 按 buffer 行号索引的 Inlay Hint（渲染用）。
     pub fn inlay_hints_by_line(
         &self,
-    ) -> &std::collections::HashMap<usize, Vec<crate::lsp::features::InlayHintData>> {
+    ) -> &std::collections::HashMap<usize, Vec<crate::editor::lsp::features::InlayHintData>> {
         &self.inlay_hints
     }
 
@@ -436,11 +502,11 @@ impl InputState {
         let layout = self.last_layout.as_ref()?;
         let first = *layout.visible_buffer_lines.first()?;
         let last = *layout.visible_buffer_lines.last()?;
-        let start = crate::lsp::features::offset_to_position(
+        let start = crate::editor::lsp::features::offset_to_position(
             &self.text,
             self.text.line_start_offset(first),
         );
-        let end = crate::lsp::features::offset_to_position(
+        let end = crate::editor::lsp::features::offset_to_position(
             &self.text,
             self.text.line_content_end_offset(last),
         );
@@ -463,7 +529,7 @@ impl InputState {
     pub fn word_at_cursor(&self) -> String {
         use crate::components::input::rope_ext::RopeExt as _;
         let offset = self.cursor();
-        let range = crate::lsp::features::word_range_before(&self.text, offset);
+        let range = crate::editor::lsp::features::word_range_before(&self.text, offset);
         // 光标右侧也纳入：光标停在词首时 `word_range_before` 得到空区间。
         //
         // 按字符下标前进并吸附起点：`end += 1` 按字节走会停在多字节
@@ -503,7 +569,7 @@ impl InputState {
 
     /// 光标处的 LSP `Position`（发起 hover / 补全 / 跳转请求时用它）。
     pub fn lsp_cursor_position(&self) -> lsp_types::Position {
-        crate::lsp::features::offset_to_position(&self.text, self.cursor())
+        crate::editor::lsp::features::offset_to_position(&self.text, self.cursor())
     }
 
     /// 光标在内容坐标系里的像素位置（上一次布局的结果）。
@@ -577,7 +643,26 @@ impl InputState {
     /// 继续输入/退格不改变起点，响应仍然有效；敲了 `.`/空格/换到别的词，
     /// 起点变化，旧响应必须丢弃。
     pub fn completion_word_start(&self) -> usize {
-        crate::lsp::features::word_range_before(&self.text, self.cursor()).start
+        crate::editor::lsp::features::word_range_before_with(
+            &self.text,
+            self.cursor(),
+            self.completion_extra_word_chars(),
+        )
+        .start
+    }
+
+    /// 当前补全所在语言的「额外词字符」集（`./`、`-`、`:` 等）。
+    ///
+    /// 公开给 `completion.rs`：那边算 `stale`、过滤前缀、推断替换区间时
+    /// 必须用**同一套**词边界。两边不一致会出现这种怪事——
+    /// `completion_word_start` 认为词起点在 `foo.` 之后、而 `refilter`
+    /// 认为在 `ba` 处，于是每个字符都被判定成「换了上下文」，菜单反复
+    /// 重建。
+    pub fn completion_extra_word_chars(&self) -> &'static [char] {
+        match self.completion_language_id.as_deref() {
+            Some(language) => crate::editor::lsp::features::extra_word_chars_for(language),
+            None => crate::editor::lsp::features::DEFAULT_EXTRA_WORD_CHARS,
+        }
     }
 
     /// 取走后台 hover 结果（取走即清空，避免重复弹出同一张卡片）。
@@ -726,7 +811,7 @@ impl InputState {
     ) -> bool {
         // 先把附加编辑换算成字节区间（基于当前文本），并从后往前排序。
         let additional_bytes =
-            crate::lsp::features::to_byte_edits(self.text(), additional.to_vec());
+            crate::editor::lsp::features::to_byte_edits(self.text(), additional.to_vec());
 
         // 逐条应用（已按起点降序）。任一区间失效就整体放弃，避免留下
         // 「导入加了但名字没插」的半成品。
@@ -924,7 +1009,7 @@ impl InputState {
     /// 否则服务器每推一次范围就把用户的操作重置回去。
     pub fn apply_lsp_folds(
         &mut self,
-        folds: Vec<crate::lsp::features::FoldRange>,
+        folds: Vec<crate::editor::lsp::features::FoldRange>,
         cx: &mut Context<Self>,
     ) {
         if !self.mode.is_folding() || folds.is_empty() {

@@ -2133,7 +2133,7 @@ impl TextElement {
 
             // 本行 hint：全局字节偏移 → 行内列。文本失同步时 hint 可能越界，
             // 越界的直接丢弃（否则会切在字符中间 panic）。
-            let mut line_hints: Vec<(usize, &crate::lsp::features::InlayHintData)> = state
+            let mut line_hints: Vec<(usize, &crate::editor::lsp::features::InlayHintData)> = state
                 .inlay_hints_by_line()
                 .get(&buffer_line)
                 .map(|hints| {
@@ -2192,14 +2192,15 @@ impl TextElement {
 
                 // hint 落在软换行边界时归到下一段；最后一段包含行尾锚点。
                 let is_last_wrap = wrap_ix + 1 == wrap_count;
-                let seg_hints: Vec<(usize, &crate::lsp::features::InlayHintData)> = line_hints
-                    .iter()
-                    .filter(|(at, _)| {
-                        *at >= range.start
-                            && (*at < range.end || (is_last_wrap && *at == range.end))
-                    })
-                    .copied()
-                    .collect();
+                let seg_hints: Vec<(usize, &crate::editor::lsp::features::InlayHintData)> =
+                    line_hints
+                        .iter()
+                        .filter(|(at, _)| {
+                            *at >= range.start
+                                && (*at < range.end || (is_last_wrap && *at == range.end))
+                        })
+                        .copied()
+                        .collect();
 
                 let (shaped_line, segment) = shape_line_with_hints(
                     &line_text, range, runs, run_offset, &seg_hints, font_size, hint_color, window,
@@ -4270,9 +4271,14 @@ impl TextElement {
         };
 
         // 补全菜单优先：它在打字时出现，比 hover 更需要即时可见。
+        let state_handle = self.state.downgrade();
         if let Some((anchor, mut content)) = self.state.update(cx, |state, cx| {
             let offset = state.completion_anchor()?;
-            let content = crate::editor::completion::render_completion_menu_from_state(state, cx)?;
+            let content = crate::editor::completion::render_completion_menu_with_input(
+                state,
+                &state_handle,
+                cx,
+            )?;
             Some((offset, content))
         }) && let Some((origin, anchor_y, size)) = self.place_at_anchor(
             anchor,
@@ -4726,7 +4732,7 @@ fn shape_line_with_hints(
     range: &Range<usize>,
     runs: &[TextRun],
     run_offset: usize,
-    seg_hints: &[(usize, &crate::lsp::features::InlayHintData)],
+    seg_hints: &[(usize, &crate::editor::lsp::features::InlayHintData)],
     font_size: Pixels,
     hint_color: Hsla,
     window: &mut Window,

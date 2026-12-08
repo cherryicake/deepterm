@@ -9,7 +9,7 @@
 //! 扫不动。
 //!
 //! 刷新用一个轮询任务（250ms）而不是事件：日志的写入方在后台线程
-//! （见 `crate::lsp::log` 的说明），gpui 的事件派发到不了那里，反过来的话
+//! （见 `crate::editor::lsp::log` 的说明），gpui 的事件派发到不了那里，反过来的话
 //! 要把每条报文都 `cx.update` 一次——那才是真正的热点路径。
 
 use std::time::Duration;
@@ -21,8 +21,8 @@ use gpui::{
 };
 
 use crate::components::button::{Icon, Sizable, Size};
-use crate::lsp::log::{self, Direction, LogMessage, MessageKind};
-use crate::lsp::project::{ServerKey, ServerState};
+use crate::editor::lsp::log::{self, Direction, LogMessage, MessageKind};
+use crate::editor::lsp::project::{ServerKey, ServerState};
 use crate::theme::ActiveTheme as _;
 
 /// 轮询间隔：报文是流式的，250ms 的滞后肉眼看不出来，又不会变成每帧重绘。

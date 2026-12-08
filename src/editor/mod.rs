@@ -14,6 +14,7 @@ pub mod git_status;
 pub mod goto_line;
 pub mod hover;
 pub mod image_viewer;
+pub mod lsp;
 pub mod lsp_lamp;
 pub mod lsp_log_view;
 pub mod lsp_menu;

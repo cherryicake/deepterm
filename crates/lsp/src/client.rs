@@ -1,10 +1,10 @@
 //! LSP 客户端：`initialize` 握手 + 文档同步 + `textDocument/*` 请求。
 //!
-//! 每个服务器进程一个实例，由 [`crate::lsp::project::LspManager`] 按
+//! 每个服务器进程一个实例，由 [`crate::project::LspManager`] 按
 //! 「项目根 + 语言」复用。客户端本身不含 UI 状态，可以被多个标签共享。
 //!
 //! 返回值统一是 `lsp_types` 的类型；`params` 直接传 `&Value`，
-//! 新增一个方法不需要动 [`crate::lsp::jsonrpc`]。
+//! 新增一个方法不需要动 [`crate::jsonrpc`]。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,8 +25,8 @@ use lsp_types::{
     WorkspaceEdit,
 };
 
-use crate::lsp::jsonrpc::Connection;
-use crate::lsp::log::LogSink;
+use crate::jsonrpc::Connection;
+use crate::log::LogSink;
 
 /// 错误是否属于「服务器暂时不接受查询」，值得重试。
 ///
@@ -48,6 +48,131 @@ fn is_transient_lsp_error(e: &anyhow::Error) -> bool {
             || text.contains("-32801")
             || text.contains("-32802")
     })
+}
+
+/// 发起补全请求的触发方式。
+///
+/// 对照 LSP 的 `CompletionTriggerKind`：区分它很重要——服务器对
+/// `TRIGGER_FOR_INCOMPLETE` 只做增量补全，对 `INVOKED` 才做完整枚举。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionTrigger {
+    /// 用户手动触发（`ctrl-space`），或普通输入字符。
+    Invoked,
+    /// 输入了服务器声明的触发字符（`.` / `:` / `@` …）。
+    TriggerCharacter(String),
+    /// 上一轮 `isIncomplete=true` 且用户继续输入：请求更完整的结果。
+    ///
+    /// 规范（3.17）明确：客户端应在 `isIncomplete` 之后用 kind=3 重发，
+    /// **不要**带 `triggerCharacter`。不这么做的话服务器会以为每次都是
+    /// 全新调用，增量信息就浪费了。
+    ForIncomplete,
+}
+
+impl CompletionTrigger {
+    /// 把「触发字符」的旧口径（`Option<String>`）映射成触发方式。
+    ///
+    /// 有字符 = 服务器声明的触发字符；无字符 = 普通调用或手动触发。
+    pub fn from_option(trigger_character: Option<String>) -> Self {
+        match trigger_character {
+            Some(ch) => Self::TriggerCharacter(ch),
+            None => Self::Invoked,
+        }
+    }
+}
+
+/// `CompletionList.itemDefaults`。
+///
+/// lsp-types 0.95 的 `CompletionList` 没有这个字段（3.17 才进规范），
+/// 但服务器会发：声明了默认值之后，**每个 item 都会省略对应字段**。
+/// 不合并默认值就会把 `textEdit` 当成缺失，退回「按词边界猜替换区间」，
+/// 于是插入位置与 VSCode 不一致。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionItemDefaults {
+    /// 默认替换区间。
+    #[serde(default)]
+    pub edit_range: Option<serde_json::Value>,
+    #[serde(default)]
+    pub insert_text_format: Option<lsp_types::InsertTextFormat>,
+    #[serde(default)]
+    pub insert_text_mode: Option<lsp_types::InsertTextMode>,
+    #[serde(default)]
+    pub commit_characters: Option<Vec<String>>,
+    /// 原样透传给 `completionItem/resolve`（部分服务器要求带回）。
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+}
+
+impl CompletionItemDefaults {
+    /// 把默认值合并进一条候选**缺失的字段**。
+    ///
+    /// 只填空缺：服务器显式给了的字段永远优先。
+    pub fn apply(&self, item: &mut lsp_types::CompletionItem) {
+        if item.text_edit.is_none()
+            && let Some(range) = self.edit_range.as_ref()
+        {
+            // 两种形态：`Range`（`{start, end}`）或 `{insert, replace}`。
+            //
+            // **必须先判 `insert`/`replace`**：`serde` 对 `Range` 是
+            // 「缺字段用默认值」，对象里没有 `start`/`end` 时它会解析
+            // **成功**并得到 `0:0..0:0`，于是 InsertAndReplace 形态会被
+            // 误当成一个空 Edit 区间——替换点跑到文档开头。
+            let text = item
+                .insert_text
+                .clone()
+                .unwrap_or_else(|| item.label.clone());
+            let edit = if range.get("insert").is_some() || range.get("replace").is_some() {
+                // `InsertReplaceEdit` 的 `new_text` 是**必填**字段，而
+                // `itemDefaults.editRange` 里根本没有它（规范如此），
+                // 所以先反序列化一个只含两个区间的中间结构。
+                serde_json::from_value::<RawInsertReplaceRange>(range.clone()).map(|parsed| {
+                    lsp_types::CompletionTextEdit::InsertAndReplace(lsp_types::InsertReplaceEdit {
+                        new_text: text,
+                        insert: parsed.insert,
+                        replace: parsed.replace,
+                    })
+                })
+            } else {
+                serde_json::from_value::<lsp_types::Range>(range.clone()).map(|parsed| {
+                    lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                        range: parsed,
+                        new_text: text,
+                    })
+                })
+            };
+            if let Ok(edit) = edit {
+                item.text_edit = Some(edit);
+            }
+        }
+        if item.insert_text_format.is_none() {
+            item.insert_text_format = self.insert_text_format;
+        }
+        if item.insert_text_mode.is_none() {
+            item.insert_text_mode = self.insert_text_mode;
+        }
+        if item.commit_characters.is_none() {
+            item.commit_characters = self.commit_characters.clone();
+        }
+        if item.data.is_none() {
+            item.data = self.data.clone();
+        }
+    }
+}
+
+/// `itemDefaults.editRange` 的 `{insert, replace}` 形态（没有 `newText`）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawInsertReplaceRange {
+    insert: lsp_types::Range,
+    replace: lsp_types::Range,
+}
+
+/// `textDocument/completion` 的完整结果。
+#[derive(Debug, Clone, Default)]
+pub struct CompletionResponseWithDefaults {
+    pub items: Vec<lsp_types::CompletionItem>,
+    pub is_incomplete: bool,
+    pub defaults: Option<CompletionItemDefaults>,
 }
 
 /// 一个已在服务器侧打开的文档。
@@ -171,7 +296,7 @@ impl LspClient {
 
     /// [`Self::start`] 的带报文日志版本。
     ///
-    /// 生产路径走这里（[`crate::lsp::project::LspManager`] 知道服务器 key）。
+    /// 生产路径走这里（[`crate::project::LspManager`] 知道服务器 key）。
     /// 日志必须在 `Connection::spawn` **之前**就挂上：`initialize` 握手本身
     /// 就是最值得看的那几帧（服务器迟迟不答 initialize，用户看到的现象只是
     /// 状态栏停在「启动中」）。
@@ -309,7 +434,7 @@ impl LspClient {
     ///
     /// 返回的句柄**drop 即退订**：标签关闭时务必让它离开作用域（诊断监听
     /// 任务结束时自然 drop），否则订阅者会泄漏。
-    pub fn notifications(&self) -> crate::lsp::jsonrpc::NotificationSub {
+    pub fn notifications(&self) -> crate::jsonrpc::NotificationSub {
         self.conn.subscribe()
     }
 
@@ -320,12 +445,12 @@ impl LspClient {
     /// 同一个 URI 被多个 `LspSession` 持有时（同一文件出现在两个标签页组），
     /// 只有第一次需要发 `didOpen`，后续持有者用共享版本号发 `didChange` 对齐
     /// 文本即可（见 [`crate::lsp::session::LspSession::on_connected`]）。
-    pub(crate) fn acquire_document(&self, uri: &Url) -> (Arc<AtomicI32>, bool) {
+    pub fn acquire_document(&self, uri: &Url) -> (Arc<AtomicI32>, bool) {
         self.documents.acquire(uri)
     }
 
     /// 释放一次文档持有。`true` 表示最后一个持有者离开，应发 `didClose`。
-    pub(crate) fn release_document(&self, uri: &Url) -> bool {
+    pub fn release_document(&self, uri: &Url) -> bool {
         self.documents.release(uri)
     }
 
@@ -479,19 +604,28 @@ impl LspClient {
         &self,
         uri: &Url,
         position: Position,
-        trigger_character: Option<String>,
-    ) -> Result<(Vec<CompletionItem>, bool)> {
+        trigger: CompletionTrigger,
+    ) -> Result<CompletionResponseWithDefaults> {
+        let (trigger_kind, trigger_character) = match trigger {
+            CompletionTrigger::Invoked => (lsp_types::CompletionTriggerKind::INVOKED, None),
+            CompletionTrigger::TriggerCharacter(ch) => (
+                lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER,
+                Some(ch),
+            ),
+            // 3.17：上一轮 `isIncomplete=true` 且用户继续输入时用它，
+            // 服务器据此判断「只需在已有结果上增量」。
+            CompletionTrigger::ForIncomplete => (
+                lsp_types::CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS,
+                None,
+            ),
+        };
         let params = CompletionParams {
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri: uri.clone() },
                 position,
             },
             context: Some(lsp_types::CompletionContext {
-                trigger_kind: if trigger_character.is_some() {
-                    lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER
-                } else {
-                    lsp_types::CompletionTriggerKind::INVOKED
-                },
+                trigger_kind,
                 trigger_character,
             }),
             work_done_progress_params: WorkDoneProgressParams::default(),
@@ -506,15 +640,44 @@ impl LspClient {
             .await?;
 
         if result.is_null() {
-            return Ok((Vec::new(), false));
+            return Ok(CompletionResponseWithDefaults::default());
         }
-        // 两种合法形态：数组，或 `{isIncomplete, items}`。
-        if let Ok(list) = serde_json::from_value::<lsp_types::CompletionList>(result.clone()) {
+        // 两种合法形态：数组，或 `{isIncomplete, items, itemDefaults}`。
+        if result.is_object() {
+            // `itemDefaults` 在 lsp-types 0.95 里**没有对应字段**
+            // （`CompletionList` 只有 `is_incomplete`/`items`），所以先从
+            // 原始 JSON 摘出来再反序列化列表本体。
+            let defaults = result
+                .get("itemDefaults")
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
             // 0.95 的 `is_incomplete` 是 `bool`（不是 `Option<bool>`）。
-            return Ok((list.items, list.is_incomplete));
+            let list: lsp_types::CompletionList = match serde_json::from_value(result.clone()) {
+                Ok(list) => list,
+                // 服务器在 List 里塞了 lsp-types 不认识的字段形态时，
+                // 退回只取 items，别把整份结果丢掉。
+                Err(e) => {
+                    log::debug!("lsp: completion list 反序列化失败，退回数组形态: {e}");
+                    let items: Vec<CompletionItem> =
+                        serde_json::from_value(result).unwrap_or_default();
+                    return Ok(CompletionResponseWithDefaults {
+                        items,
+                        is_incomplete: false,
+                        defaults,
+                    });
+                }
+            };
+            return Ok(CompletionResponseWithDefaults {
+                items: list.items,
+                is_incomplete: list.is_incomplete,
+                defaults,
+            });
         }
         let items: Vec<CompletionItem> = serde_json::from_value(result)?;
-        Ok((items, false))
+        Ok(CompletionResponseWithDefaults {
+            items,
+            is_incomplete: false,
+            defaults: None,
+        })
     }
 
     /// `completionItem/resolve`：补全选中后再拉取详情（文档、额外文本编辑）。
@@ -1044,7 +1207,7 @@ impl LspClient {
     /// `textDocument/semanticTokens/full`：语义高亮 token 的扁平整数数组。
     ///
     /// 返回原始数组（每 5 个整数一个 token），由
-    /// [`crate::lsp::features`] 解码成高亮区间。
+    /// [`crate::features`] 解码成高亮区间。
     pub async fn semantic_tokens(&self, uri: &Url) -> Result<lsp_types::SemanticTokens> {
         let params = SemanticTokensParams {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
@@ -1095,8 +1258,8 @@ impl LspClient {
     /// 1. 远端找不到服务器命令 → 要去那台机器上装，或配置里给绝对路径；
     /// 2. SSH 连不上 / 认证失败 → 连接问题，与 LSP 无关；
     /// 3. 握手超时 → 服务器起来了但不答，多半是 PATH 或工作区根不对。
-    pub(crate) async fn start_remote(
-        config: &crate::ssh::SshConnectionConfig,
+    pub async fn start_remote(
+        config: &ssh::SshConnectionConfig,
         program: &str,
         args: &[String],
         root: PathBuf,
@@ -1105,26 +1268,21 @@ impl LspClient {
         // 先把命令解析成远端绝对路径：`channel.exec` 走的是**非登录** shell，
         // PATH 与用户终端里看到的不一样（rustup 的 ~/.cargo/bin 通常不在其中）。
         // 不解析的话按名字 exec 会以 127 失败，而用户手敲同一条命令完全正常。
-        let resolved = crate::ssh::lsp_channel::resolve_remote_binary(config, program)?;
+        let resolved = ssh::lsp_channel::resolve_remote_binary(config, program)?;
 
-        let process = crate::ssh::lsp_channel::RemoteLspProcess::connect(
-            config,
-            &resolved.to_string_lossy(),
-            args,
-        )
-        .await
-        .map_err(|e| {
-            // 连不上 / 起不来 channel 属于「问不到这台机器」，不是「这台机器
-            // 没装服务器」——启动路径靠这个区分决定要不要拉黑（见
-            // `crate::lsp::project::ServerTable::finish_retryable`）。
-            e.context(crate::ssh::lsp_channel::RemoteUnreachable::new(
-                config, program,
-            ))
-        })?;
+        let process =
+            ssh::lsp_channel::RemoteLspProcess::connect(config, &resolved.to_string_lossy(), args)
+                .await
+                .map_err(|e| {
+                    // 连不上 / 起不来 channel 属于「问不到这台机器」，不是「这台机器
+                    // 没装服务器」——启动路径靠这个区分决定要不要拉黑（见
+                    // `crate::project::ServerTable::finish_retryable`）。
+                    e.context(ssh::lsp_channel::RemoteUnreachable::new(config, program))
+                })?;
 
         // 连接建好后服务器其实已经在远端跑起来了；若握手失败，`Connection` 的
         // `Drop` 会负责断开，不会留下孤儿 channel。
-        let conn = crate::lsp::jsonrpc::Connection::spawn_over_channel(process, logger)?;
+        let conn = crate::jsonrpc::Connection::spawn_over_channel(process, logger)?;
         Self::handshake(conn, root).await
     }
 }
@@ -1234,6 +1392,19 @@ fn client_capabilities() -> ClientCapabilities {
                     tag_support: Some(lsp_types::TagSupport {
                         value_set: vec![lsp_types::CompletionItemTag::DEPRECATED],
                     }),
+                    // 3.16：`textEdit` 的 `InsertAndReplace` 形态。
+                    // 声明之后服务器可以给出**不同的**插入/替换区间
+                    // （在 `foo.ba|` 上插入 `ba`、替换 `bar`）。不声明的话
+                    // 服务器只会给单一区间，成员补全的替换范围就会偏。
+                    insert_replace_support: Some(true),
+                    // 3.16：`InsertTextMode`。我们实现 `ADJUST_INDENTATION`
+                    // （多行补全跟着插入点缩进）与 `AS_IS`。
+                    insert_text_mode_support: Some(lsp_types::InsertTextModeSupport {
+                        value_set: vec![
+                            lsp_types::InsertTextMode::AS_IS,
+                            lsp_types::InsertTextMode::ADJUST_INDENTATION,
+                        ],
+                    }),
                     resolve_support: Some(lsp_types::CompletionItemCapabilityResolveSupport {
                         properties: vec![
                             "documentation".to_string(),
@@ -1243,7 +1414,21 @@ fn client_capabilities() -> ClientCapabilities {
                     }),
                     ..Default::default()
                 }),
-                completion_list: None,
+                // 3.17：声明能处理 `CompletionList.itemDefaults` 的哪些键。
+                // 不声明的话服务器**不会**用默认值压缩结果（它会逐项展开），
+                // 但有些服务器仍然发 —— 那是未定义行为，我们两者都兼容。
+                // 声明之后响应体积显著变小，超时/截断的风险也随之下降。
+                completion_list: Some(lsp_types::CompletionListCapability {
+                    item_defaults: Some(vec![
+                        "commitCharacters".to_string(),
+                        "editRange".to_string(),
+                        "insertTextFormat".to_string(),
+                        "insertTextMode".to_string(),
+                        "data".to_string(),
+                    ]),
+                }),
+                // 客户端默认的 `InsertTextMode`：多行补全要跟着插入点缩进。
+                insert_text_mode: Some(lsp_types::InsertTextMode::ADJUST_INDENTATION),
                 context_support: Some(true),
                 ..Default::default()
             }),
@@ -1466,6 +1651,173 @@ mod tests {
             "must advertise exactly UTF-16; adding UTF-8 would let the server \
              pick byte-column semantics our conversions do not implement"
         );
+    }
+
+    /// 3.16/3.17 的补全能力必须声明：`insertReplaceSupport`、
+    /// `insertTextModeSupport` 与 `completionList.itemDefaults`。
+    ///
+    /// 不声明 `itemDefaults` 时服务器会逐项展开（体积大但行为一致），
+    /// 而**有服务器仍然发**默认值 —— 那时必须自己能合并，否则 `textEdit`
+    /// 被当成缺失，替换区间退回按词猜。
+    #[test]
+    fn declares_completion_text_edit_and_defaults_capabilities() {
+        let caps = client_capabilities();
+        let completion = caps
+            .text_document
+            .as_ref()
+            .and_then(|t| t.completion.as_ref())
+            .expect("completion capabilities");
+        let item = completion
+            .completion_item
+            .as_ref()
+            .expect("completion_item capabilities");
+
+        assert_eq!(
+            item.insert_replace_support,
+            Some(true),
+            "不声明就只能拿到单一区间，成员补全的替换范围会偏"
+        );
+        assert!(
+            item.insert_text_mode_support.is_some(),
+            "声明才能在服务器端表明我们实现 ADJUST_INDENTATION"
+        );
+        assert_eq!(
+            completion.insert_text_mode,
+            Some(lsp_types::InsertTextMode::ADJUST_INDENTATION),
+            "客户端默认也是 ADJUST_INDENTATION（多行片段跟着插入点缩进）"
+        );
+
+        let defaults = completion
+            .completion_list
+            .as_ref()
+            .and_then(|list| list.item_defaults.as_ref())
+            .expect("completionList.itemDefaults 必须声明");
+        for key in [
+            "editRange",
+            "insertTextFormat",
+            "insertTextMode",
+            "commitCharacters",
+            "data",
+        ] {
+            assert!(
+                defaults.iter().any(|k| k == key),
+                "itemDefaults 必须声明 {key}（实际 {defaults:?}）"
+            );
+        }
+    }
+
+    /// `itemDefaults.editRange`（Range 形态）要补进缺 `textEdit` 的候选。
+    #[test]
+    fn item_defaults_fill_missing_text_edit_range() {
+        let defaults: CompletionItemDefaults = serde_json::from_value(serde_json::json!({
+            "editRange": { "start": { "line": 0, "character": 0 },
+                           "end":   { "line": 0, "character": 3 } },
+            "insertTextFormat": 2,
+            "commitCharacters": ["."]
+        }))
+        .expect("itemDefaults parses");
+
+        let mut item = lsp_types::CompletionItem {
+            label: "println".into(),
+            ..Default::default()
+        };
+        defaults.apply(&mut item);
+
+        match item
+            .text_edit
+            .as_ref()
+            .expect("默认 editRange 要补成 textEdit")
+        {
+            lsp_types::CompletionTextEdit::Edit(edit) => {
+                assert_eq!(edit.range.start.character, 0);
+                assert_eq!(edit.range.end.character, 3);
+                assert_eq!(
+                    edit.new_text, "println",
+                    "没给 insertText 时用 label 作为新文本"
+                );
+            }
+            other => panic!("期望 Edit 形态，实际 {other:?}"),
+        }
+        assert_eq!(
+            item.insert_text_format,
+            Some(lsp_types::InsertTextFormat::SNIPPET)
+        );
+        assert_eq!(
+            item.commit_characters.as_deref(),
+            Some(&[".".to_string()][..])
+        );
+    }
+
+    /// `itemDefaults.editRange`（`{insert, replace}` 形态）要映射成
+    /// `InsertAndReplace`；服务器显式给的字段绝不覆盖。
+    #[test]
+    fn item_defaults_fill_insert_replace_and_never_override() {
+        let defaults: CompletionItemDefaults = serde_json::from_value(serde_json::json!({
+            "editRange": {
+                "insert":  { "start": { "line": 0, "character": 8 },
+                             "end":   { "line": 0, "character": 8 } },
+                "replace": { "start": { "line": 0, "character": 4 },
+                             "end":   { "line": 0, "character": 8 } }
+            }
+        }))
+        .expect("itemDefaults parses");
+
+        let mut item = lsp_types::CompletionItem {
+            label: "bar".into(),
+            insert_text: Some("bar()".into()),
+            ..Default::default()
+        };
+        defaults.apply(&mut item);
+        match item
+            .text_edit
+            .as_ref()
+            .expect("默认 editRange 要补成 textEdit")
+        {
+            lsp_types::CompletionTextEdit::InsertAndReplace(edit) => {
+                assert_eq!(edit.new_text, "bar()");
+                assert_eq!(edit.replace.start.character, 4);
+            }
+            other => panic!("期望 InsertAndReplace 形态，实际 {other:?}"),
+        }
+
+        // 服务器显式给了 textEdit：默认值不能覆盖它。
+        let explicit = lsp_types::CompletionItem {
+            label: "baz".into(),
+            text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(1, 0),
+                    lsp_types::Position::new(1, 2),
+                ),
+                new_text: "baz".into(),
+            })),
+            ..Default::default()
+        };
+        let mut item2 = explicit.clone();
+        defaults.apply(&mut item2);
+        assert_eq!(item2.text_edit, explicit.text_edit);
+    }
+
+    /// List 形态里的 `itemDefaults` 要能被摘出来（lsp-types 0.95 没有
+    /// 对应字段，只能读原始 JSON）。
+    #[test]
+    fn completion_list_defaults_are_parsed_from_raw_json() {
+        let raw = serde_json::json!({
+            "isIncomplete": true,
+            "itemDefaults": {
+                "editRange": { "start": { "line": 0, "character": 0 },
+                               "end":   { "line": 0, "character": 1 } }
+            },
+            "items": [ { "label": "abc" } ]
+        });
+        let defaults: CompletionItemDefaults =
+            serde_json::from_value(raw.get("itemDefaults").unwrap().clone())
+                .expect("itemDefaults parses");
+        assert!(defaults.edit_range.is_some());
+        // 列表本体照旧能反序列化。
+        let list: lsp_types::CompletionList =
+            serde_json::from_value(raw).expect("list with itemDefaults parses");
+        assert!(list.is_incomplete);
+        assert_eq!(list.items.len(), 1);
     }
 
     /// 补全能力里声明 `resolveSupport`（选中后再拉详情）与文档格式。

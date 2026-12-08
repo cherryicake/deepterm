@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::store::Settings;
-pub use crate::lsp::registry::LspContent;
+pub use crate::editor::lsp::registry::LspContent;
 
 /// 一份完整的设置文档（默认值与用户覆盖共用此类型）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct SettingsContent {
     pub editor: EditorContent,
     pub terminal: TerminalContent,
     pub vim: VimContent,
-    /// 语言服务器配置。缺省时走 [`crate::lsp::registry`] 的内置默认表。
+    /// 语言服务器配置。缺省时走 [`crate::editor::lsp::registry`] 的内置默认表。
     pub lsp: LspContent,
 }
 

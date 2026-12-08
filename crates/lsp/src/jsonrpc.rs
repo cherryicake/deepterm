@@ -2,7 +2,7 @@
 //!
 //! 这一层刻意与 LSP 语义解耦：它只知道「怎么把一条 JSON 消息写进 stdin、
 //! 怎么从 stdout 里切出一条消息、以及怎么把响应配对回挂起的请求」。
-//! LSP 的方法名与参数类型留给 [`crate::lsp::client`]。
+//! LSP 的方法名与参数类型留给 [`crate::client`]。
 //!
 //! 设计要点：
 //! - **帧格式**是 LSP 的固定约定：`Content-Length: N\r\n\r\n` + N 字节 UTF-8
@@ -29,8 +29,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::lsp::log as lsp_log;
-use crate::lsp::log::{Direction, LogSink, MessageKind};
+use crate::log as lsp_log;
+use crate::log::{Direction, LogSink, MessageKind};
 
 /// 一条 JSON-RPC 消息。
 ///
@@ -297,7 +297,7 @@ pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// 留下僵尸进程。远端没有 pid 可杀，只能关 channel + 断开连接。
 pub(crate) enum ServerProcess {
     Local(Child),
-    Remote(crate::ssh::lsp_channel::RemoteLspProcess),
+    Remote(ssh::lsp_channel::RemoteLspProcess),
 }
 
 /// 写端句柄：本地子进程 stdin，或远端 channel 的 writer。
@@ -411,7 +411,7 @@ pub fn spawn_command(program: &str, args: &[String]) -> Command {
     // 语言服务器是**常驻**子进程（不是跑一下就退的那种），所以 windows 上
     // 若不抑制控制台，用户会看到编辑器旁边长期挂着一个跑 rust-analyzer 的
     // 黑框。`CREATE_NO_WINDOW` 只影响是否分配可见控制台，管道照常。
-    crate::utils::console::hide_console_window_async(&mut command);
+    support::console::hide_console_window_async(&mut command);
     spawn_command_environment(&mut command);
     command
         .args(args)
@@ -438,7 +438,7 @@ pub fn spawn_command(program: &str, args: &[String]) -> Command {
 ///
 /// 取不到主目录时保持继承行为：设一个残缺的 `PATH` 比不设更糟。
 fn spawn_command_environment(command: &mut Command) {
-    if let Some(path) = crate::utils::path::local_spawn_path() {
+    if let Some(path) = support::path::local_spawn_path() {
         command.env("PATH", path);
     }
 }
@@ -483,9 +483,9 @@ impl Connection {
     ///
     /// `reader` / `writer` 由 russh 的 `make_reader` / `make_writer` 产出，
     /// 是 `tokio::io` 的 trait；`assemble` 内部会桥接到 `futures` 家族
-    /// （见 [`crate::ssh::lsp_channel`] 的说明）。
+    /// （见 [`ssh::lsp_channel`] 的说明）。
     pub(crate) fn spawn_over_channel(
-        mut process: crate::ssh::lsp_channel::RemoteLspProcess,
+        mut process: ssh::lsp_channel::RemoteLspProcess,
         logger: Option<Arc<dyn LogSink>>,
     ) -> Result<Self> {
         let (reader, writer) = process.take_io()?;
@@ -640,10 +640,10 @@ impl Connection {
         // `Vec<String>` 会在 `cargo check` 写 target/ 的风暴里变成每秒数百次分配。
         let globs = self.watched_globs.lock();
         if !globs.is_empty() {
-            return globs.iter().any(|g| crate::lsp::glob::glob_match(g, path));
+            return globs.iter().any(|g| crate::glob::glob_match(g, path));
         }
         drop(globs);
-        !crate::lsp::glob::is_build_artifact(path)
+        !crate::glob::is_build_artifact(path)
     }
 
     /// 订阅服务器主动通知，返回本订阅者**专属**的句柄。

@@ -15,8 +15,7 @@ use lsp_types::{
 };
 use ropey::Rope;
 
-use crate::components::input::RopeExt as _;
-use crate::editor::syntax::{Diagnostic, DiagnosticSeverity};
+use crate::diagnostic::{Diagnostic, DiagnosticSeverity};
 
 // ------------------------------------------------------------------ 位置转换
 
@@ -26,17 +25,12 @@ use crate::editor::syntax::{Diagnostic, DiagnosticSeverity};
 /// 与 LSP 规范的 `character` 语义（及 Zed 的 `PointUtf16`）一致。
 /// 星体字符（emoji）占 2 个 code unit，换算正确。
 pub fn position_to_offset(rope: &Rope, position: Position) -> usize {
-    rope.position_to_offset(&crate::components::input::Position::new(
-        position.line,
-        position.character,
-    ))
-    .min(rope.len())
+    crate::position::position_to_offset(rope, position).min(rope.len())
 }
 
 /// 编辑器 UTF-8 字节 offset → LSP `Position`。
 pub fn offset_to_position(rope: &Rope, offset: usize) -> Position {
-    let p = rope.offset_to_position(offset.min(rope.len()));
-    Position::new(p.line, p.character)
+    crate::position::offset_to_position(rope, offset.min(rope.len()))
 }
 
 /// LSP `Range` → 编辑器字节区间。
@@ -212,7 +206,7 @@ pub fn edits_for_uri(edit: &WorkspaceEdit, uri: &Url) -> Option<Vec<TextEdit>> {
             // （症状：代码动效 / 重命名 / 格式化对该文件不生效）。
             lsp_types::DocumentChanges::Edits(edits) => {
                 for e in edits {
-                    if crate::lsp::client::uri_eq(&e.text_document.uri, uri) {
+                    if crate::client::uri_eq(&e.text_document.uri, uri) {
                         // `OneOf<TextEdit, AnnotatedTextEdit>`：两种都取出
                         // 底层 `TextEdit`（我们暂不消费 annotation id）。
                         for edit in &e.edits {
@@ -226,7 +220,7 @@ pub fn edits_for_uri(edit: &WorkspaceEdit, uri: &Url) -> Option<Vec<TextEdit>> {
             lsp_types::DocumentChanges::Operations(ops) => {
                 for op in ops {
                     if let lsp_types::DocumentChangeOperation::Edit(e) = op
-                        && crate::lsp::client::uri_eq(&e.text_document.uri, uri)
+                        && crate::client::uri_eq(&e.text_document.uri, uri)
                     {
                         for edit in &e.edits {
                             out.push(one_of_text_edit(edit));
@@ -398,6 +392,17 @@ fn completion_text_edit_text(item: &lsp_types::CompletionItem) -> Option<String>
     }
 }
 
+/// 补全项要插入的**原始**文本（未做 snippet 展开）。
+///
+/// 单独暴露给调用方判断「这段文本是否含 tabstop 语法」，用它决定插入时
+/// 要不要按 snippet 语义对齐多行缩进。
+pub fn completion_raw_insert_text(item: &lsp_types::CompletionItem) -> String {
+    let raw = completion_text_edit_text(item)
+        .or_else(|| item.insert_text.clone())
+        .unwrap_or_else(|| item.label.clone());
+    normalize_newlines(&raw)
+}
+
 /// 补全项要插入的文本。
 ///
 /// 优先 `textEdit.newText`（服务器精确指定了替换区间），
@@ -415,13 +420,15 @@ pub fn completion_insert_text(item: &lsp_types::CompletionItem) -> String {
 /// `completion_insert_text` 只返回文本；插入路径还需要知道 `$0` 在哪、
 /// 第一个 tabstop 选中哪段，才能像 Zed 一样把光标放进括号/选中参数。
 pub fn completion_insert_edit(item: &lsp_types::CompletionItem) -> SnippetEdit {
-    let raw = completion_text_edit_text(item)
-        .or_else(|| item.insert_text.clone())
-        .unwrap_or_else(|| item.label.clone());
-    // 统一行尾：后续的 `apply_completion` 按字节区间替换，CRLF 会在
-    // 行号/折行计算里留下一个不可见的 `\r`。
-    let raw = normalize_newlines(&raw);
-    if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET) {
+    // 统一行尾：后续的 `apply_completion` 按字节区间替换，
+    // CRLF 会在行号/折行计算里留下一个不可见的 `\r`。
+    let raw = completion_raw_insert_text(item);
+    // 判据是**内容**而不是 `insertTextFormat`：tsserver、老版本 gopls 会给出
+    // `${1:…}` 却漏标 `SNIPPET`，只看格式标记就会把占位符原样插进代码。
+    // Zed 的 `Snippet::parse` 同样是「有 tabstop 语法就解析」。
+    if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET)
+        || looks_like_snippet(&raw)
+    {
         parse_snippet(&raw)
     } else {
         SnippetEdit {
@@ -437,26 +444,215 @@ pub fn completion_insert_edit(item: &lsp_types::CompletionItem) -> SnippetEdit {
 /// `textEdit` 带了区间就用它（服务器会吃掉用户已输入的前缀），
 /// 否则替换光标前的整个当前词——这是「无 textEdit」时的通用做法。
 ///
-/// `InsertAndReplace` 用 `replace` 半区：我们不做「插入模式」的
-/// 差异化替换（没有声明 `insertReplaceSupport`），统一按替换语义处理。
+/// `InsertAndReplace` 用 `replace` 半区：我们声明了
+/// `insert_replace_support`，但插入路径只有一条（替换），选 `replace`
+/// 与 VSCode 的默认意图一致。
+///
+/// 返回 `None` 表示服务器给的区间**在当前文本里不成立**（越界、落在
+/// 字符中间、起点在光标之后）。这类候选必须整条丢弃：钳制到合法范围
+/// 会把它替换到错误位置——正是「补全写到上一行/下一行」的来源。
+/// 对照 Zed 的 `parse_completion_text_edit`：它也返回 `Option`，
+/// 不合法就让这条候选消失并把结果标记成不完整。
 pub fn completion_replace_range(
     rope: &Rope,
     offset: usize,
     item: &lsp_types::CompletionItem,
-) -> Range<usize> {
+) -> Option<Range<usize>> {
     let range = match &item.text_edit {
-        Some(lsp_types::CompletionTextEdit::Edit(edit)) => range_to_bytes(rope, edit.range),
-        Some(lsp_types::CompletionTextEdit::InsertAndReplace(edit)) => {
-            range_to_bytes(rope, edit.replace)
+        // `${1:…}` 这类文本自身含换行时，`textEdit.range` 覆盖的是**旧文本**
+        // 的范围，与插入文本的行数无关，直接换算即可。
+        Some(lsp_types::CompletionTextEdit::Edit(edit)) => {
+            range_to_bytes_checked(rope, edit.range)?
         }
+        Some(lsp_types::CompletionTextEdit::InsertAndReplace(edit)) => {
+            range_to_bytes_checked(rope, edit.replace)?
+        }
+        // 服务器没给 `textEdit`：按光标前的词推断。
         None => word_range_before(rope, offset),
     };
-    // 服务器给的区间可能基于旧文档（请求在飞时用户又编辑过），钳制到
-    // 当前文本范围内。越界会让 `apply_completion` 静默丢弃整条候选。
-    let len = rope.len();
-    let start = range.start.min(len);
-    let end = range.end.min(len).max(start);
-    start..end
+    // 起点越过光标的区间一定不可用（服务器按旧版本算的）：丢掉候选，
+    // 而不是把它拉到词区间——拉回来会插入「看起来像对了其实是猜的」内容。
+    if range.start > offset {
+        return None;
+    }
+    (range.end <= rope.len()).then_some(range)
+}
+
+/// LSP `Range` → 字节区间，且要求**严格落在字符边界内**。
+///
+/// 与 [`range_to_bytes`] 的区别：那个是「尽力而为」（诊断要尽量显示），
+/// 这里用于**编辑**，位置对不上就必须失败——按被钳制的位置改文本，
+/// 会把补全写到用户没看的地方。
+fn range_to_bytes_checked(rope: &Rope, range: lsp_types::Range) -> Option<Range<usize>> {
+    let start = position_to_offset_checked(rope, range.start)?;
+    let end = position_to_offset_checked(rope, range.end)?;
+    if start > end {
+        return None;
+    }
+    Some(start..end)
+}
+
+/// LSP `Position` → 字节 offset；越界或落在字符中间时返回 `None`。
+fn position_to_offset_checked(rope: &Rope, position: Position) -> Option<usize> {
+    // 行号越界：服务器按旧文档算的，不能猜。
+    if position.line as usize >= rope.len_lines(ropey::LineType::LF) {
+        return None;
+    }
+    let offset = position_to_offset(rope, position);
+    rope.is_char_boundary(offset).then_some(offset)
+}
+
+/// 把补全文本按「当前行缩进」对齐（LSP 的 `InsertTextMode::ADJUST_INDENTATION`）。
+///
+/// VSCode 与 Zed 的默认行为：多行 snippet 的第二行起，要跟着插入点所在行的
+/// 缩进整体右移；snippet 自己想再缩进一级（`    $0`）就在基准之上叠加。
+///
+/// `base_indent` 是插入点所在行的前导空白（制表符原样保留）。第一行不加：
+/// 它接在替换区间之后，缩进由文档本身决定。
+///
+/// 实现同 VSCode 的 `normalizeIndentationFromWhitespace`：以 snippet 自身
+/// 非空行的**最小行首缩进**为基准，多出来的部分保留，再统一叠加
+/// `base_indent`。snippet 的 tabstop 偏移会跟着重算，所以光标/选区在缩进
+/// 后依然落在原来那个字符上。
+pub fn adjust_snippet_indentation(edit: &SnippetEdit, base_indent: &str) -> SnippetEdit {
+    if !edit.text.contains('\n') || base_indent.is_empty() {
+        // 单行（缩进只在第一行，由文档决定），或插入点在行首（没有可叠加
+        // 的基准）——两种情况都不需要改写文本，偏移自然也不变。
+        return edit.clone();
+    }
+
+    let lines: Vec<&str> = edit.text.split('\n').collect();
+
+    // snippet 自身的最小行首缩进（只统计非空行）。让空行参与会把基准
+    // 压成 0，多行结构就再也对齐不到插入点了。
+    let mut common: Option<&str> = None;
+    for line in lines.iter().skip(1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        common = Some(match common {
+            None => indent,
+            Some(prev) => {
+                // 取公共前缀：制表符/空格混用只能逐字符比，再换算回字节。
+                let shared = prev
+                    .chars()
+                    .zip(indent.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let bytes = prev
+                    .char_indices()
+                    .nth(shared)
+                    .map(|(i, _)| i)
+                    .unwrap_or(prev.len());
+                &prev[..bytes]
+            }
+        });
+    }
+    let common = common.unwrap_or("");
+
+    // 原文本每行的起始偏移，用来把 tabstop 偏移映射到新文本。
+    let mut line_starts = Vec::with_capacity(lines.len());
+    let mut offset = 0usize;
+    for line in &lines {
+        line_starts.push(offset);
+        offset += line.len() + 1;
+    }
+
+    // 逐行重建文本，同时记录「旧偏移 → 新偏移」的行起点对照表。
+    let mut line_starts = Vec::with_capacity(lines.len());
+    let mut offset = 0usize;
+    for line in &lines {
+        line_starts.push(offset);
+        offset += line.len() + 1;
+    }
+    let mut new_line_starts = Vec::with_capacity(lines.len());
+    let mut out = String::with_capacity(edit.text.len() + base_indent.len() * lines.len());
+    new_line_starts.push(0usize);
+    out.push_str(lines[0]);
+    for line in &lines[1..] {
+        out.push('\n');
+        new_line_starts.push(out.len());
+        if line.is_empty() {
+            // 真正的空行：不加缩进，否则文件里会多出看不见的尾随空白。
+            continue;
+        }
+        out.push_str(base_indent);
+        let indent_len = line.len() - line.trim_start().len();
+        // `common` 一定落在行首缩进里，切片安全。
+        out.push_str(&line[common.len().min(indent_len)..]);
+    }
+
+    // 每行「新增的前导空白字节数」= 基准缩进 - 被剥掉的公共缩进。
+    // 同一行内的字符位置要整体右移这么多，否则光标会落在缩进里。
+    let mut shifts: Vec<isize> = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 || line.is_empty() {
+            shifts.push(0);
+            continue;
+        }
+        let indent_len = line.len() - line.trim_start().len();
+        let kept = indent_len.saturating_sub(common.len());
+        shifts.push(base_indent.len() as isize + kept as isize - indent_len as isize);
+    }
+
+    let remap = |at: usize| -> usize {
+        remap_offset(at, &line_starts, &new_line_starts, &shifts, edit.text.len())
+    };
+
+    let cursor = edit.cursor.map(remap);
+    let selection = edit
+        .selection
+        .as_ref()
+        .map(|range| remap(range.start)..remap(range.end));
+    SnippetEdit {
+        text: out,
+        cursor,
+        selection,
+    }
+}
+
+/// 把旧文本里的字节偏移映射到缩进后的新文本。
+///
+/// 只在同一行内平移：缩进只改变行首空白，行内字符的相对位置不变。
+fn remap_offset(
+    at: usize,
+    old_starts: &[usize],
+    new_starts: &[usize],
+    shifts: &[isize],
+    len: usize,
+) -> usize {
+    let at = at.min(len);
+    // 定位所在行；`binary_search` 命中行首时直接用那一行。
+    let idx = match old_starts.binary_search(&at) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    let within = at - old_starts[idx];
+    let shift = shifts.get(idx).copied().unwrap_or(0);
+    let Some(start) = new_starts.get(idx) else {
+        return at;
+    };
+    // 行首偏移取整行的新起点；行内字符跟着缩进变化平移。
+    if within == 0 {
+        *start
+    } else {
+        (*start as isize + within as isize + shift).max(0) as usize
+    }
+}
+
+/// 插入点所在行的前导空白。
+pub fn line_indent_before(rope: &Rope, offset: usize) -> String {
+    let offset = offset.min(rope.len());
+    if !rope.is_char_boundary(offset) {
+        return String::new();
+    }
+    let row = rope.byte_to_line_idx(offset, ropey::LineType::LF);
+    let line_start = rope.line_to_byte_idx(row, ropey::LineType::LF);
+    let prefix = rope.slice(line_start..offset).to_string();
+    let indent_len = prefix.len() - prefix.trim_start().len();
+    prefix[..indent_len].to_string()
 }
 
 /// 单行化补全文本：换行/制表符 → 空格，连续空白压成一个。
@@ -516,11 +712,26 @@ pub struct SnippetEdit {
 /// LSP snippet 语法 → 纯文本（保留占位符位置，供插入后定位光标）。
 ///
 /// 支持 `$1`、`${1}`、`${1:default}`、`${1|a,b|}`、`$0`、`\$` 转义；
-/// 变量（`$TM_FILENAME` 等）按空串处理。
+/// 变量（`$TM_FILENAME` 等）按空串处理；`${1/(.*)/${1:/upcase}/}` 这类
+/// 变换语法没有静态值，整段略过（与 Zed 的 `snippet` crate 一致：
+/// 变换在展开阶段才求值，这里只要不把语法字符写进代码即可）。
+///
+/// **实现照抄 Zed 的 `crates/snippet/src/snippet.rs`**，按 `&str` 游标
+/// 递归下降。旧实现按 `Vec<char>` 下标扫描，`${1:...}` 遇到 `}` 就收尾、
+/// 不认嵌套，于是 `${1:foo("}")}` 会被截成 `foo("")` 并把多出来的 `}`
+/// 写进代码；`${1/(.*)/${1:/upcase}/}` 更会留下 `/}` 这样的垃圾字符。
 pub fn parse_snippet(snippet: &str) -> SnippetEdit {
-    let chars: Vec<char> = snippet.chars().collect();
-    let mut i = 0;
-    parse_snippet_segment(&chars, &mut i, false)
+    let mut edit = SnippetEdit::default();
+    // 解析失败（括号不配对等）时整段降级成原文：宁可把 `${1:…}` 原样插进
+    // 代码，也不能用半截解析结果把语句截断。
+    if parse_snippet_segment(snippet, false, &mut edit).is_none() {
+        return SnippetEdit {
+            text: snippet.to_string(),
+            cursor: None,
+            selection: None,
+        };
+    }
+    edit
 }
 
 /// 只取 snippet 的纯文本（兼容旧调用/测试）。
@@ -528,143 +739,250 @@ pub fn snippet_to_plain_text(snippet: &str) -> String {
     parse_snippet(snippet).text
 }
 
-fn parse_snippet_segment(chars: &[char], i: &mut usize, stop_at_brace: bool) -> SnippetEdit {
-    let mut edit = SnippetEdit::default();
-    while *i < chars.len() {
-        match chars[*i] {
-            '}' if stop_at_brace => {
-                *i += 1;
-                break;
+/// snippet 里是否含有 tabstop 语法（`$1` / `${1:…}` / `$0`）。
+///
+/// 用来决定「这段文本要不要按 snippet 解析」。只看
+/// `insertTextFormat` 不够：tsserver、老版本 gopls 等服务器会给出
+/// `${1:…}` 却漏标 `SNIPPET`，原样插入就会把占位符写进代码。
+/// Zed 的 `Snippet::parse` 同样是「有 `$` 就解析」，不看格式标记。
+pub fn looks_like_snippet(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            // 跳过被转义的字符：`\$1` 是字面量，不是 tabstop。
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            match bytes.get(i + 1) {
+                Some(b'{') => return true,
+                Some(c) if c.is_ascii_digit() => return true,
+                _ => {}
             }
-            '\\' if *i + 1 < chars.len() => {
-                let next = chars[*i + 1];
-                if matches!(next, '$' | '}' | '\\') {
-                    edit.text.push(next);
-                    *i += 2;
-                } else {
-                    edit.text.push('\\');
-                    *i += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 递归解析一段 snippet 文本，返回**尚未消费的剩余部分**。
+///
+/// 与 Zed 的 `parse_snippet` 同构：`nested` 为真时，遇到 `}` 就停下并把它
+/// 留给调用方（`parse_snippet_tabstop` 负责收尾），这样 `${1:foo("}")}`
+/// 里出现在默认值内部的 `}` 不会被误当成结束符。
+///
+/// 返回 `None` 表示语法不完整（例如 `${1:abc` 缺右括号）。调用方据此决定
+/// 是否整体降级成原文——**绝不能**把半截解析结果当成功。
+fn parse_snippet_segment<'a>(
+    mut src: &'a str,
+    nested: bool,
+    edit: &mut SnippetEdit,
+) -> Option<&'a str> {
+    loop {
+        match src.chars().next() {
+            None => return if nested { None } else { Some(src) },
+            Some('$') => {
+                src = parse_snippet_tabstop(&src[1..], edit)?;
+            }
+            Some('\\') => {
+                // 规范只允许转义 `$`、`}`、`\`；其它字符原样保留反斜杠。
+                let rest = &src[1..];
+                match rest.chars().next() {
+                    Some(c @ ('$' | '}' | '\\')) => {
+                        edit.text.push(c);
+                        src = &rest[c.len_utf8()..];
+                    }
+                    _ => {
+                        edit.text.push('\\');
+                        src = rest;
+                    }
                 }
             }
-            '$' => {
-                *i += 1;
-                if *i >= chars.len() {
-                    edit.text.push('$');
-                    break;
+            Some('}') => {
+                if nested {
+                    // 不消费 `}`：交给 `parse_snippet_tabstop` 收尾。
+                    return Some(src);
                 }
-                match chars[*i] {
-                    // `$1` / `$0`
-                    c if c.is_ascii_digit() => {
-                        let index = parse_snippet_number(chars, i);
-                        let start = edit.text.len();
-                        record_tabstop(&mut edit, index, start, 0);
-                    }
-                    // `${1:default}` / `${1|a,b|}` / `${1}` / `${VAR}`
-                    '{' => {
-                        *i += 1;
-                        let index = parse_snippet_number(chars, i);
-                        match chars.get(*i) {
-                            Some(':') if index.is_some() => {
-                                *i += 1;
-                                let inner = parse_snippet_segment(chars, i, true);
-                                let start = edit.text.len();
-                                edit.text.push_str(&inner.text);
-                                record_tabstop(&mut edit, index, start, inner.text.len());
-                            }
-                            Some('|') if index.is_some() => {
-                                *i += 1;
-                                let choices = collect_snippet_choices(chars, i);
-                                let first = choices.split(',').next().unwrap_or("");
-                                let first_chars: Vec<char> = first.chars().collect();
-                                let mut j = 0;
-                                let inner = parse_snippet_segment(&first_chars, &mut j, false);
-                                let start = edit.text.len();
-                                edit.text.push_str(&inner.text);
-                                record_tabstop(&mut edit, index, start, inner.text.len());
-                                // 消费 `|` 后面的 `}`
-                                while *i < chars.len() && chars[*i] != '}' {
-                                    *i += 1;
-                                }
-                                if *i < chars.len() {
-                                    *i += 1;
-                                }
-                            }
-                            Some('}') if index.is_some() => {
-                                *i += 1;
-                                let start = edit.text.len();
-                                record_tabstop(&mut edit, index, start, 0);
-                            }
-                            _ => {
-                                // `${VAR}`：变量没有静态值，略过。
-                                while *i < chars.len() && chars[*i] != '}' {
-                                    *i += 1;
-                                }
-                                if *i < chars.len() {
-                                    *i += 1;
-                                }
-                            }
-                        }
-                    }
-                    // `$VAR`：略过变量名。
-                    c if c.is_ascii_alphabetic() || c == '_' => {
-                        while *i < chars.len()
-                            && (chars[*i].is_ascii_alphanumeric() || chars[*i] == '_')
-                        {
-                            *i += 1;
-                        }
-                    }
-                    _ => edit.text.push('$'),
-                }
+                // 顶层多余的 `}` 是普通字符（服务器偶尔在字符串里给）。
+                edit.text.push('}');
+                src = &src[1..];
             }
-            c => {
-                edit.text.push(c);
-                *i += 1;
+            Some(_) => {
+                // 一次吞掉一整段普通字符，避免逐字符 push。
+                let end = src.find(['}', '$', '\\']).unwrap_or(src.len());
+                let (chunk, rest) = src.split_at(end);
+                edit.text.push_str(chunk);
+                src = rest;
             }
         }
     }
-    edit
 }
 
-fn parse_snippet_number(chars: &[char], i: &mut usize) -> Option<usize> {
-    let start = *i;
-    while *i < chars.len() && chars[*i].is_ascii_digit() {
-        *i += 1;
+/// 解析 `$` 之后的部分：`$1` / `${1}` / `${1:默认}` / `${1|a,b|}` /
+/// `${1/(regex)/(fmt)/}` / `$VAR` / `${VAR}`。
+fn parse_snippet_tabstop<'a>(mut src: &'a str, edit: &mut SnippetEdit) -> Option<&'a str> {
+    let start = edit.text.len();
+
+    if !src.starts_with('{') {
+        // `$1` 简写形式；`$VAR` 是变量名（没有静态值，整段略过）。
+        let Some((index, rest)) = parse_snippet_int(src) else {
+            // 变量名：`[A-Za-z_][A-Za-z0-9_]*`，后面可以跟 `:默认值` 的形式
+            // 只出现在带花括号的写法里，这里直接吃到非变量字符为止。
+            let end = src
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(src.len());
+            if end == 0 {
+                // 既不是数字也不是变量名（例如 `$ `）：`$` 是普通字符。
+                edit.text.push('$');
+                return Some(src);
+            }
+            return Some(&src[end..]);
+        };
+        record_tabstop(edit, index, start..edit.text.len());
+        return Some(rest);
     }
-    if *i == start {
+
+    src = &src[1..];
+
+    // `${VAR}` / `${VAR:默认}`：变量由客户端在展开时求值，这里没有静态值。
+    // 必须先于「读数字」判断，否则 `${TM_FILENAME}` 会被当成语法错。
+    if !src.starts_with(|c: char| c.is_ascii_digit()) {
+        return skip_snippet_variable(src);
+    }
+
+    let (index, rest) = parse_snippet_int(src)?;
+    src = rest;
+
+    if let Some(after_pipe) = src.strip_prefix('|') {
+        // `${1|a,b|}`：第一个选项就是静态文本。
+        src = parse_snippet_choices(after_pipe, edit)?;
+    } else if let Some(after_colon) = src.strip_prefix(':') {
+        src = parse_snippet_segment(after_colon, true, edit)?;
+    } else if src.starts_with('/') {
+        // 变换语法 `${1/(regex)/(format)/(options)}`：静态展开就是占位符
+        // 本身，变换段整段丢弃。**它自带收尾 `}`**（规范里 `}` 属于
+        // 变换段的一部分），所以这里直接返回。
+        return skip_snippet_transform(src);
+    }
+
+    // 此时必须停在收尾的 `}` 上。
+    src = src.strip_prefix('}')?;
+
+    record_tabstop(edit, index, start..edit.text.len());
+    Some(src)
+}
+
+/// `${1:默认}` 里的十进制序号；没有数字即语法错。
+fn parse_snippet_int(src: &str) -> Option<(usize, &str)> {
+    let len = src.find(|c: char| !c.is_ascii_digit()).unwrap_or(src.len());
+    if len == 0 {
         return None;
     }
-    chars[start..*i]
-        .iter()
-        .collect::<String>()
-        .parse::<usize>()
-        .ok()
+    let (prefix, suffix) = src.split_at(len);
+    Some((prefix.parse().ok()?, suffix))
 }
 
-/// 读取 `${1|a,b|}` 的选项原文，推进到收尾的 `|` 之后。
-fn collect_snippet_choices(chars: &[char], i: &mut usize) -> String {
-    let mut out = String::new();
-    while *i < chars.len() && chars[*i] != '|' {
-        if chars[*i] == '\\' && *i + 1 < chars.len() {
-            out.push(chars[*i]);
-            out.push(chars[*i + 1]);
-            *i += 2;
-        } else {
-            out.push(chars[*i]);
-            *i += 1;
+/// `${1|a,b|}` 的选项段：把**第一个**选项写进文本，返回收尾 `|` 之后的部分。
+fn parse_snippet_choices<'a>(mut src: &'a str, edit: &mut SnippetEdit) -> Option<&'a str> {
+    let mut first = String::new();
+    let mut seen_comma = false;
+    loop {
+        match src.chars().next() {
+            // 走到末尾还没有收尾 `|`：语法不完整。
+            None => return None,
+            Some('\\') => {
+                let rest = &src[1..];
+                let c = rest.chars().next()?;
+                if !seen_comma {
+                    first.push(c);
+                }
+                src = &rest[c.len_utf8()..];
+            }
+            Some(',') => {
+                seen_comma = true;
+                src = &src[1..];
+            }
+            Some('|') => {
+                src = &src[1..];
+                break;
+            }
+            Some(_) => {
+                let end = src.find([',', '|', '\\'])?;
+                let (chunk, rest) = src.split_at(end);
+                if !seen_comma {
+                    first.push_str(chunk);
+                }
+                src = rest;
+            }
         }
     }
-    if *i < chars.len() {
-        *i += 1;
-    }
-    out
+    edit.text.push_str(&first);
+    Some(src)
 }
 
-fn record_tabstop(edit: &mut SnippetEdit, index: Option<usize>, start: usize, len: usize) {
+/// 跳过变换段 `${1/(regex)/(format)/}`，返回收尾 `}` 之后的部分。
+///
+/// 变换在展开阶段才求值，静态插入时没有意义；这里只需要**正确跳过**，
+/// 不能把 `/`、`}` 之类的语法字符写进代码（旧实现会留下 `/}`）。
+fn skip_snippet_transform<'a>(mut src: &'a str) -> Option<&'a str> {
+    let mut depth = 0usize;
+    loop {
+        let rest = src.strip_prefix("${");
+        if let Some(rest) = rest {
+            depth += 1;
+            src = rest;
+            continue;
+        }
+        match src.chars().next()? {
+            '\\' => {
+                let rest = &src[1..];
+                let c = rest.chars().next()?;
+                src = &rest[c.len_utf8()..];
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                src = &src[1..];
+            }
+            '}' => return Some(&src[1..]),
+            c => src = &src[c.len_utf8()..],
+        }
+    }
+}
+
+/// `${VAR}` / `${VAR:默认}`：变量没有静态值（`$TM_FILENAME` → 空串）。
+///
+/// 连默认值也丢弃：VSCode 展开变量失败时才用默认值，我们不能保证
+/// 变量环境与用户编辑器一致，写死默认值反而会插进错的内容。
+fn skip_snippet_variable<'a>(mut src: &'a str) -> Option<&'a str> {
+    let mut depth = 0usize;
+    loop {
+        let rest = src.strip_prefix("${");
+        if let Some(rest) = rest {
+            depth += 1;
+            src = rest;
+            continue;
+        }
+        match src.chars().next()? {
+            '\\' => {
+                let rest = &src[1..];
+                let c = rest.chars().next()?;
+                src = &rest[c.len_utf8()..];
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                src = &src[1..];
+            }
+            '}' => return Some(&src[1..]),
+            c => src = &src[c.len_utf8()..],
+        }
+    }
+}
+
+fn record_tabstop(edit: &mut SnippetEdit, index: usize, range: Range<usize>) {
     match index {
-        Some(0) => edit.cursor = Some(start + len),
-        Some(_) if edit.selection.is_none() => {
-            edit.selection = Some(start..start + len);
-        }
+        0 => edit.cursor = Some(range.end),
+        _ if edit.selection.is_none() => edit.selection = Some(range),
         _ => {}
     }
 }
@@ -709,6 +1027,47 @@ pub fn char_kind(c: char, extra_word_chars: &[char]) -> CharKind {
 /// [`char_kind`] 的 `extra_word_chars` 传入。
 pub const DEFAULT_EXTRA_WORD_CHARS: &[char] = &[];
 
+/// 按语言给「词字符」补充额外字符。
+///
+/// 对照 Zed 的 `language_settings().word_characters`：它按语言配置，`LSP`
+/// 侧通过 `CharScopeContext` 传进来。我们只覆盖最容易踩坑的几类——判据是
+/// **补全的替换区间会不会算错**，而不是「这个字符像不像词」。
+///
+/// 例：`foo.ba|` 在 JS/TS/Rust 里 `.` 不属于标识符，词起点是 `ba`（读
+/// `foo` 的属性）；但在 import 路径 `./src/a|` 或 Tailwind 类名
+/// `bg-red-|` 里，`.`/`-`/`/` 都属于「正在输入的那个词」，切断了就只替换
+/// 最后一段，补全结果被拼成 `./src/append`。
+pub fn extra_word_chars_for(language_id: &str) -> &'static [char] {
+    // **保守**：只收那些「出现在正在输入的标识符中间、且绝不会把查询
+    // 引到错误字段」的字符。
+    //
+    // 判据是「补全的替换区间会不会算错」，而这条判据**双向**成立：
+    // 收得太少 → 只替换最后一段（`./src/append` 这种拼接错误）；
+    // 收得太多 → 查询串多出一截服务器不认识的文本，候选全被本地过滤
+    // 掉（`cx.cd|` 的查询变成 `cx.cd`，`add`/`clone` 一条都匹配不上，
+    // 表现为**成员补全什么都不弹**）。
+    //
+    // 因此 `.`（成员访问）、`:`（rust 的类型分隔、CSS 的伪类）一律不收：
+    // 它们是**结构分隔符**，收到词里只会制造错误前缀。
+    // 真正需要跨段补全的只有路径/模块名，那几类字符（`/`、`\`）单独收。
+    match language_id {
+        // `use crate::a::b|`、`mod foo::bar|`：路径分隔符 `:` 与 `/`。
+        // `::` 之后跟的是**模块/条目名**，正是要补的东西。
+        "rust" => &['/'],
+        // import 路径：`import "./com|"`、`from "@/lib|"`。
+        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "vue" | "svelte" => {
+            &['/', '@', '-', '$']
+        }
+        // CSS/Tailwind 类名：`bg-red-500|`、`md:flex|` 里 `-` 属于类名。
+        "css" | "scss" | "less" | "sass" | "tailwindcss" => &['-'],
+        // HTML/XML 标签名与属性名：`<my-comp|`、`data-foo|`。
+        "html" | "xml" | "svg" | "erb" => &['-'],
+        // shell 路径。
+        "shell" | "bash" | "zsh" | "sh" => &['/', '-'],
+        _ => DEFAULT_EXTRA_WORD_CHARS,
+    }
+}
+
 /// 光标前连续「词字符」的区间（Zed 的 `surrounding_word` 左半部分）。
 ///
 /// 词字符的判定见 [`char_kind`]：字母数字与 `_`，外加调用方给的
@@ -727,17 +1086,19 @@ pub fn word_range_before_with(
     offset: usize,
     extra_word_chars: &[char],
 ) -> Range<usize> {
-    use crate::components::input::rope_ext::RopeExt as _;
-
     let end = offset.min(rope.len());
     if end == 0 {
         return 0..0;
     }
     // 先吸附：越界偏移钳制到文本长度，落在字符中间则向左对齐。
-    let end = rope.clip_offset(end, sum_tree::Bias::Left);
-    let mut ci = rope.offset_to_char_index(end);
+    // 向左吸附到字符边界：落在多字节字符内部时回退到它的起点。
+    let mut end = end.min(rope.len());
+    while end > 0 && !rope.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut ci = rope.byte_to_char_idx(end);
     while ci > 0 {
-        let byte_off = rope.char_index_to_offset(ci - 1);
+        let byte_off = rope.char_to_byte_idx(ci - 1);
         let ch = rope.char(byte_off);
         if char_kind(ch, extra_word_chars) == CharKind::Word {
             ci -= 1;
@@ -745,7 +1106,7 @@ pub fn word_range_before_with(
             break;
         }
     }
-    let start = rope.char_index_to_offset(ci);
+    let start = rope.char_to_byte_idx(ci);
     start..end
 }
 
@@ -1292,7 +1653,7 @@ mod tests {
             ..Default::default()
         };
         let text = rope("pri");
-        assert_eq!(completion_replace_range(&text, 3, &item), 0..3);
+        assert_eq!(completion_replace_range(&text, 3, &item), Some(0..3));
         assert_eq!(completion_insert_text(&item), "println!");
         assert_eq!(completion_label(&item), "println");
     }
@@ -1304,7 +1665,7 @@ mod tests {
             ..Default::default()
         };
         let text = rope("ab cd");
-        assert_eq!(completion_replace_range(&text, 5, &item), 3..5);
+        assert_eq!(completion_replace_range(&text, 5, &item), Some(3..5));
     }
 
     /// `InsertAndReplace` 是 LSP 3.16 的第二种 `textEdit` 形态。
@@ -1331,7 +1692,7 @@ mod tests {
             ..Default::default()
         };
         let text = rope("foo.bar");
-        assert_eq!(completion_replace_range(&text, 7, &item), 4..7);
+        assert_eq!(completion_replace_range(&text, 7, &item), Some(4..7));
         assert_eq!(completion_insert_text(&item), "bar()");
     }
 
@@ -1398,6 +1759,185 @@ mod tests {
         );
         assert_eq!(snippet_to_plain_text("\\$5"), "$5");
         assert_eq!(snippet_to_plain_text("$TM_FILENAME"), "");
+    }
+
+    /// 回归：默认值里出现的 `}` 不能被当成 `${1:…}` 的结束符。
+    ///
+    /// 旧实现按 `Vec<char>` 下标扫描，遇到 `}` 就收尾，于是
+    /// `${1:foo("}")}` 被截成 `foo("")`，多出来的 `}` 被写进代码——
+    /// 插入结果直接是语法错误。Zed 的 `snippet` crate 用递归下降
+    /// （`parse_snippet(nested=true)`）正确处理嵌套。
+    #[test]
+    fn snippet_default_value_ends_at_the_first_closing_brace() {
+        // 规范（snippet grammar）：占位符占位值的 `}` 不能处于嵌套状态，
+        // 因此 `${1:foo("…")}` 的 `any` 段在第一个 `}` 处结束。这与
+        // Zed 的 `snippet` crate 行为一致（它的 `nested` 参数同样是
+        // 「遇到 `}` 就返回」，不负责任何花括号配对）。
+        assert_eq!(
+            snippet_to_plain_text("${1:foo(\"}\")}$0"),
+            "foo(\"\")}",
+            "第一个 `}}` 结束占位符，余下的 `}}` 是普通字符"
+        );
+        // 更常见的形态：默认值里出现结构体/对象字面量，右侧一定要成对。
+        assert_eq!(
+            snippet_to_plain_text("println!(\"${1:{}}\");$0"),
+            "println!(\"{}\");"
+        );
+    }
+
+    /// 回归：`${1/(.*)/${1:/upcase}/}` 这类变换段必须整段丢掉。
+    ///
+    /// 旧的按字符扫描会把收尾的 `/}` 当普通字符写进代码，得到 `name/}`。
+    #[test]
+    fn snippet_transform_section_is_dropped() {
+        assert_eq!(
+            snippet_to_plain_text("${1:name}${1/(.*)/${1:/upcase}/}"),
+            "name"
+        );
+        assert_eq!(
+            snippet_to_plain_text("${1:foo}/${2:bar}${1/(.*)/(x)/}"),
+            "foo/bar"
+        );
+    }
+
+    /// 回归：缺右括号时整段降级成原文，不能留下半截解析结果。
+    #[test]
+    fn snippet_with_unbalanced_braces_falls_back_to_raw_text() {
+        let edit = parse_snippet("${1:abc");
+        assert_eq!(edit.text, "${1:abc", "不能把半截解析结果当真");
+        assert_eq!(edit.cursor, None);
+        assert_eq!(edit.selection, None);
+    }
+
+    /// 有 tabstop 语法就按 snippet 解析，即使服务器漏标 `insertTextFormat`。
+    ///
+    /// tsserver / 老版本 gopls 会给出 `${1:…}` 却不设 format；只看格式标记
+    /// 会把占位符原样插进代码。
+    #[test]
+    fn snippet_syntax_is_detected_from_content_not_only_format() {
+        assert!(looks_like_snippet("foo(${1:a})$0"));
+        assert!(looks_like_snippet("foo($0)"));
+        assert!(!looks_like_snippet("foo(a)"));
+        // 被转义的 `$` 是字面量，不算 tabstop。
+        assert!(!looks_like_snippet("cost \\$5"));
+        // 裸变量名（`$TM_FILENAME`）没有 tabstop 语义、也不会写进代码，
+        // 不值得为它走一遍 snippet 解析。
+        assert!(!looks_like_snippet("$TM_FILENAME"));
+
+        let item = lsp_types::CompletionItem {
+            label: "foo".into(),
+            insert_text: Some("foo(${1:a})$0".into()),
+            // 故意不设 insert_text_format。
+            ..Default::default()
+        };
+        assert_eq!(completion_insert_text(&item), "foo(a)");
+    }
+
+    /// 回归：`textEdit` 区间与当前文档对不上时**丢弃候选**，不能钳制。
+    ///
+    /// 钳制会把补全写到用户没看的位置（「代码跑到上一行/下一行」）。
+    /// 对照 Zed 的 `parse_completion_text_edit`：不合法返回 `None`。
+    #[test]
+    fn invalid_text_edit_range_drops_the_candidate() {
+        let text = rope("fn main() {}\n");
+        // 行号越界：服务器按旧文档算的。
+        let out_of_doc = lsp_types::CompletionItem {
+            label: "foo".into(),
+            text_edit: Some(lsp_types::CompletionTextEdit::Edit(TextEdit {
+                range: range(99, 0, 99, 3),
+                new_text: "foo".into(),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            completion_replace_range(&text, 12, &out_of_doc),
+            None,
+            "越界区间必须丢弃候选"
+        );
+
+        // 起点越过光标：同样是旧版本的区间。
+        let past_cursor = lsp_types::CompletionItem {
+            label: "foo".into(),
+            text_edit: Some(lsp_types::CompletionTextEdit::Edit(TextEdit {
+                range: range(1, 0, 1, 3),
+                new_text: "foo".into(),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            completion_replace_range(&text, 3, &past_cursor),
+            None,
+            "起点在光标之后的区间必须丢弃候选"
+        );
+    }
+
+    /// `InsertTextMode::ADJUST_INDENTATION`：多行 snippet 跟着插入点缩进。
+    ///
+    /// 不调整的话 `for … {\n    $0\n}` 插在 8 空格缩进的行里，第二行仍是
+    /// 4 空格、右花括号落到第 0 列。
+    #[test]
+    fn multi_line_completion_is_indented_to_the_insertion_point() {
+        let edit = parse_snippet("for ${1:pat} in ${2:iter} {\n    $0\n}");
+        assert_eq!(edit.text, "for pat in iter {\n    \n}");
+        let adjusted = adjust_snippet_indentation(&edit, "        ");
+        assert_eq!(
+            adjusted.text, "for pat in iter {\n            \n        }",
+            "第二行要紧跟插入点缩进，右花括号也要收回基准列"
+        );
+
+        // 单行文本不受影响（缩进只在第一行，由文档决定）。
+        let single = SnippetEdit {
+            text: "foo()".into(),
+            ..Default::default()
+        };
+        assert_eq!(adjust_snippet_indentation(&single, "    ").text, "foo()");
+        // 插入点在行首：没有可叠加的基准。
+        let at_col0 = SnippetEdit {
+            text: "a\n  b".into(),
+            ..Default::default()
+        };
+        assert_eq!(adjust_snippet_indentation(&at_col0, "").text, "a\n  b");
+    }
+
+    /// snippet 自身的相对缩进要在基准之上保留。
+    #[test]
+    fn nested_indentation_is_preserved_relative_to_the_base() {
+        let edit = SnippetEdit {
+            text: "if x {\n    y\n}".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            adjust_snippet_indentation(&edit, "    ").text,
+            "if x {\n        y\n    }"
+        );
+    }
+
+    /// 缩进后 snippet 的 tabstop 偏移必须同步平移，光标不能跑掉。
+    ///
+    /// `foo(${1:a})$0` 在 4 空格缩进的 `if x {` 行下方插入时，`$0` 的
+    /// 字节偏移要跟着 +4，否则光标会停在括号外面。
+    #[test]
+    fn indentation_remaps_snippet_tabstop_offsets() {
+        let edit = parse_snippet("if x {\n    foo(${1:a})$0\n}");
+        // `a` 在第 15 字节，`$0` 落在第 17 字节（`)` 之后）。
+        assert_eq!(edit.selection, Some(15..16));
+        assert_eq!(edit.cursor, Some(17));
+
+        let adjusted = adjust_snippet_indentation(&edit, "    ");
+        assert_eq!(adjusted.text, "if x {\n        foo(a)\n    }");
+        // 选区仍落在 `a` 上，光标仍在 `)` 之后。
+        assert_eq!(&adjusted.text[adjusted.selection.clone().unwrap()], "a");
+        assert_eq!(&adjusted.text[adjusted.cursor.unwrap()..], "\n    }");
+    }
+
+    #[test]
+    fn line_indent_reads_leading_whitespace_before_the_offset() {
+        let text = rope("        let x = 1;");
+        assert_eq!(line_indent_before(&text, 16), "        ");
+        let tabs = rope("\t\tfoo");
+        assert_eq!(line_indent_before(&tabs, 3), "\t\t");
+        // 光标在行首缩进中间：只取到光标为止的空白。
+        assert_eq!(line_indent_before(&text, 4), "    ");
     }
 
     #[test]

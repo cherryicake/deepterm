@@ -1,0 +1,30 @@
+[package]
+name = "lsp"
+description = "语言服务器客户端：进程、JSON-RPC 传输、能力协商与协议转换。无 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+async-lock.workspace = true
+async-process.workspace = true
+futures.workspace = true
+log.workspace = true
+lsp-types.workspace = true
+parking_lot.workspace = true
+ssh.workspace = true
+support.workspace = true
+ropey.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# 协议层用例用 `python3` 脚本当替身服务器，存活探测走 `libc::kill`。
+dirs.workspace = true
+libc.workspace = true

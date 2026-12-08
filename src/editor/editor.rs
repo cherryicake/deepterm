@@ -351,7 +351,7 @@ struct EditorFile {
     ///
     /// `None` 也可能是「该语言没有服务器」或「默认关闭且还没手动起」——
     /// 失败一律降级为普通编辑器。
-    lsp: Option<crate::lsp::session::LspSession>,
+    lsp: Option<crate::editor::lsp::session::LspSession>,
 }
 
 impl EditorFile {
@@ -594,7 +594,7 @@ impl FileTreeKey {
 }
 
 /// 按 tab id 索引的 LSP 会话表：切标签页组/文件树时随编辑器状态换手。
-type LspSessionMap = HashMap<SharedString, crate::lsp::session::LspSession>;
+type LspSessionMap = HashMap<SharedString, crate::editor::lsp::session::LspSession>;
 
 /// 每个文件树的编辑器状态
 pub struct FileTreeEditorState {
@@ -777,7 +777,7 @@ pub struct Editor {
     /// 放在 Editor 上而不是 `thread_local!`：多个编辑器（多窗口、多工作区）
     /// 交替重绘时共享一份「上一条」会让文案每帧来回变化，去重形同不存在——
     /// 而它防的正是渲染路径逐帧打日志（实测一次会话 6.9 万行，把有用线索冲掉）。
-    last_chip_log: std::cell::RefCell<Option<(String, crate::lsp::status::LspStatus)>>,
+    last_chip_log: std::cell::RefCell<Option<(String, crate::editor::lsp::status::LspStatus)>>,
     /// 上一次记进日志的补全菜单可见性（同上，`drain_lsp_results` 用）。
     last_completion_visible_log: std::cell::Cell<bool>,
     /// 远端标签：项目根还在后台探测、因此暂时接不上 LSP 的那些。
@@ -883,7 +883,7 @@ impl Editor {
     /// 1. **文件树根**——侧栏当前打开的目录（= 终端 cwd），也就是用户眼里的
     ///    「工作区」，最贴近 VS Code 那档语义，所以排第一；
     /// 2. **项目根标记**（`.git`/`Cargo.toml`/`package.json` …，见
-    ///    [`crate::lsp::project::project_root`]）——文件树根够不到时的兜底。
+    ///    [`crate::editor::lsp::project::project_root`]）——文件树根够不到时的兜底。
     ///    编辑器与 LSP 已经用同一套口径找服务器根，拿它当图片根不会与用户
     ///    心智冲突。
     ///
@@ -908,7 +908,7 @@ impl Editor {
         // 顺序即优先级：先用户眼里的「工作区」（文件树根），再项目根标记。
         push(workspace.map(std::path::Path::to_path_buf));
         if let Some(dir) = &doc_dir {
-            push(Some(crate::lsp::project::project_root(dir)));
+            push(Some(crate::editor::lsp::project::project_root(dir)));
         }
         roots
     }
@@ -1425,7 +1425,7 @@ impl Editor {
         &mut self,
         file_info: &EditorOpenFileInfo,
         editor_state: Entity<InputState>,
-        lsp_session: Option<crate::lsp::session::LspSession>,
+        lsp_session: Option<crate::editor::lsp::session::LspSession>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1658,7 +1658,7 @@ impl Editor {
             .active_lsp_session()
             .and_then(|s| s.ssh_config().cloned());
         if event.is_from_backend(backend.as_ref())
-            && let Some(path) = crate::lsp::client::path_to_uri(&event.path).ok()
+            && let Some(path) = crate::editor::lsp::client::path_to_uri(&event.path).ok()
             && let Some(session) = self.active_lsp_session()
             && let Some(client) = session.client().cloned()
             // **路径过滤**：服务器只关心它注册过的 glob（服务器没注册过时
@@ -3143,7 +3143,7 @@ impl Editor {
                 }
             }
 
-            let uris = crate::lsp::features::affected_uris(&edit);
+            let uris = crate::editor::lsp::features::affected_uris(&edit);
             let mut disk_jobs: Vec<(
                 std::path::PathBuf,
                 String,
@@ -3157,7 +3157,7 @@ impl Editor {
             };
             entity.update(cx, |this, cx| {
                 for uri in uris {
-                    let Some(edits) = crate::lsp::features::edits_for_uri(&edit, &uri) else {
+                    let Some(edits) = crate::editor::lsp::features::edits_for_uri(&edit, &uri) else {
                         continue;
                     };
                     if edits.is_empty() {
@@ -3165,14 +3165,14 @@ impl Editor {
                     }
                     // 发起请求的那个编辑器即使标签已被关闭，也还能安全应用
                     // 编辑（InputState 实体仍然存活）。
-                    if crate::lsp::client::uri_eq(&uri, &origin_uri) {
+                    if crate::editor::lsp::client::uri_eq(&uri, &origin_uri) {
                         editor.update(cx, |state, cx| {
-                            crate::lsp::session::apply_text_edits(state, edits, cx);
+                            crate::editor::lsp::session::apply_text_edits(state, edits, cx);
                         });
                         open_files += 1;
                         continue;
                     }
-                    let Some(path) = crate::lsp::client::uri_to_path(&uri) else {
+                    let Some(path) = crate::editor::lsp::client::uri_to_path(&uri) else {
                         log::warn!("lsp: rename target is not a file uri: {uri}");
                         continue;
                     };
@@ -3188,7 +3188,7 @@ impl Editor {
                         }
                         let state = file.editor_state.clone();
                         state.update(cx, |state, cx| {
-                            crate::lsp::session::apply_text_edits(state, edits, cx);
+                            crate::editor::lsp::session::apply_text_edits(state, edits, cx);
                         });
                         open_files += 1;
                     } else {
@@ -3225,9 +3225,9 @@ impl Editor {
                         }
                         let rope = ropey::Rope::from(loaded.text.as_str());
                         let byte_edits =
-                            crate::lsp::features::to_byte_edits(&rope, edits);
+                            crate::editor::lsp::features::to_byte_edits(&rope, edits);
                         let new_text =
-                            crate::lsp::features::apply_byte_edits(&loaded.text, &byte_edits);
+                            crate::editor::lsp::features::apply_byte_edits(&loaded.text, &byte_edits);
                         if new_text == loaded.text {
                             applied += 1;
                             continue;
@@ -3275,7 +3275,7 @@ impl Editor {
         cx: &App,
     ) -> Option<(
         Entity<InputState>,
-        std::sync::Arc<crate::lsp::client::LspClient>,
+        std::sync::Arc<crate::editor::lsp::client::LspClient>,
         lsp_types::Url,
     )> {
         let editor = self.active_text_editor(cx)?;
@@ -3346,7 +3346,7 @@ impl Editor {
             let Ok(Some(response)) = result else {
                 return;
             };
-            let Some(location) = crate::lsp::features::first_location(&response) else {
+            let Some(location) = crate::editor::lsp::features::first_location(&response) else {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
@@ -3489,7 +3489,7 @@ impl Editor {
         let active = origin.or_else(|| self.lsp_jump_origin());
         let same_file = active
             .as_ref()
-            .map(|o| crate::lsp::client::uri_eq(&o.uri, &location.uri))
+            .map(|o| crate::editor::lsp::client::uri_eq(&o.uri, &location.uri))
             .unwrap_or(false);
 
         match lsp_location_action(location, same_file) {
@@ -3609,8 +3609,8 @@ impl Editor {
             } else {
                 let text = state.text();
                 Some(lsp_types::Range::new(
-                    crate::lsp::features::offset_to_position(text, range.start),
-                    crate::lsp::features::offset_to_position(text, range.end),
+                    crate::editor::lsp::features::offset_to_position(text, range.start),
+                    crate::editor::lsp::features::offset_to_position(text, range.end),
                 ))
             }
         };
@@ -3637,7 +3637,7 @@ impl Editor {
                 return;
             };
             cx.update_entity(&editor, |state, cx| {
-                crate::lsp::session::apply_text_edits(state, edits, cx);
+                crate::editor::lsp::session::apply_text_edits(state, edits, cx);
             });
         })
         .detach();
@@ -3660,7 +3660,11 @@ impl Editor {
             return;
         };
         let client = self.active_lsp_client(cx);
-        self.completion.trigger(&editor, client, uri, cx);
+        let pending_sync = self
+            .active_lsp_session_mut()
+            .and_then(|s| s.take_pending_change());
+        self.completion
+            .trigger(&editor, client, uri, pending_sync, cx);
         cx.notify();
     }
 
@@ -4064,7 +4068,8 @@ impl Editor {
                 return;
             };
             cx.update_entity(&editor, |state, cx| {
-                let ranges = crate::lsp::features::to_highlight_ranges(state.text(), highlights);
+                let ranges =
+                    crate::editor::lsp::features::to_highlight_ranges(state.text(), highlights);
                 state.set_lsp_highlights(Some(ranges));
                 cx.notify();
             });
@@ -4183,7 +4188,7 @@ impl Editor {
                     }
                     match reply {
                         Ok(Some(help)) => {
-                            let contents = crate::lsp::features::signature_text(&help);
+                            let contents = crate::editor::lsp::features::signature_text(&help);
                             if contents.trim().is_empty() {
                                 return None;
                             }
@@ -4241,8 +4246,11 @@ impl Editor {
             let text = state.text();
             let row = text.byte_to_line_idx(state.cursor().min(text.len()), ropey::LineType::LF);
             lsp_types::Range::new(
-                crate::lsp::features::offset_to_position(text, text.line_start_offset(row)),
-                crate::lsp::features::offset_to_position(text, text.line_content_end_offset(row)),
+                crate::editor::lsp::features::offset_to_position(text, text.line_start_offset(row)),
+                crate::editor::lsp::features::offset_to_position(
+                    text,
+                    text.line_content_end_offset(row),
+                ),
             )
         };
 
@@ -4305,12 +4313,12 @@ impl Editor {
             let Some(edits) = action
                 .edit
                 .as_ref()
-                .and_then(|e| crate::lsp::features::edits_for_uri(e, &uri))
+                .and_then(|e| crate::editor::lsp::features::edits_for_uri(e, &uri))
             else {
                 return;
             };
             cx.update_entity(&editor, |state, cx| {
-                crate::lsp::session::apply_text_edits(state, edits, cx);
+                crate::editor::lsp::session::apply_text_edits(state, edits, cx);
             });
         })
         .detach();
@@ -4359,7 +4367,7 @@ impl Editor {
                 if state.text_version != text_version {
                     return;
                 }
-                let data = crate::lsp::features::to_inlay_hints(state.text(), hints);
+                let data = crate::editor::lsp::features::to_inlay_hints(state.text(), hints);
                 if !state.set_inlay_hints_if_current(request_seq, data) {
                     return;
                 }
@@ -4490,8 +4498,10 @@ impl Editor {
         if let Some(panel) = self.symbols_panel.clone() {
             let response = editor.update(cx, |state, _| state.take_pending_symbols());
             if let Some(response) = response {
-                let symbols =
-                    crate::lsp::features::flatten_symbols(editor.read(cx).text(), &response);
+                let symbols = crate::editor::lsp::features::flatten_symbols(
+                    editor.read(cx).text(),
+                    &response,
+                );
                 panel.update(cx, |p, _| p.set_symbols(symbols));
             }
         }
@@ -4715,7 +4725,7 @@ impl Editor {
     /// 让这台主机（本机或远端）的候选链在后台探完，探完再重画一次状态栏。
     ///
     /// UI 侧读的全是 `registry` 的缓存，且**绝不做 I/O**（见
-    /// [`crate::lsp::LspManager::configured_command_on`]）——远端探测是一次
+    /// [`crate::editor::lsp::LspManager::configured_command_on`]）——远端探测是一次
     /// 同步 SSH 往返，本机探测是一次子进程冷启动（冷机器上实测 5s+），而
     /// chip 每帧都要问一次服务器名，放在渲染路径上就等于把这些成本按帧交。
     /// 代价是第一次打开文件时「还不知道」，chip 只能退回语言名/「未启动」。
@@ -4735,7 +4745,7 @@ impl Editor {
         allow_cooldown_retry: bool,
         cx: &mut Context<Self>,
     ) {
-        let pending = crate::lsp::LspManager::pending_chain_probe(cx, language, ssh_config);
+        let pending = crate::editor::lsp::LspManager::pending_chain_probe(cx, language, ssh_config);
         // 探测任务要活到后台线程结束，先把配置拷成自己的。
         let ssh = ssh_config.cloned();
         if pending.is_empty() {
@@ -4745,12 +4755,13 @@ impl Editor {
                 return;
             }
             let Some(delay) =
-                crate::lsp::LspManager::chain_probe_cooldown(cx, language, ssh.as_ref())
+                crate::editor::lsp::LspManager::chain_probe_cooldown(cx, language, ssh.as_ref())
             else {
                 return;
             };
             // 守卫在这里就占住：冷却期里只允许存在一个重试定时器。
-            let Some(guard) = crate::lsp::registry::begin_chain_probe(language, ssh.as_ref())
+            let Some(guard) =
+                crate::editor::lsp::registry::begin_chain_probe(language, ssh.as_ref())
             else {
                 return;
             };
@@ -4773,7 +4784,8 @@ impl Editor {
         // 同一 (主机, 语言) 只允许一个探测任务在飞：连开 N 个远端文件不该
         // 叠出 N 个把同一串超时各撞一遍的任务。守卫随任务移动，任务结束
         // （或被取消）时自动注销。
-        let Some(guard) = crate::lsp::registry::begin_chain_probe(language, ssh.as_ref()) else {
+        let Some(guard) = crate::editor::lsp::registry::begin_chain_probe(language, ssh.as_ref())
+        else {
             return;
         };
         log::debug!("lsp: warming probe cache for {language}: {pending:?}");
@@ -4781,7 +4793,7 @@ impl Editor {
             // 守卫活到任务结束：提前 drop 会让并发的另一次调用立刻再起一个。
             let _guard = guard;
             cx.background_spawn(async move {
-                crate::lsp::registry::probe_commands_pending(&pending, ssh.as_ref());
+                crate::editor::lsp::registry::probe_commands_pending(&pending, ssh.as_ref());
             })
             .await;
             if let Some(entity) = this.upgrade() {
@@ -4805,18 +4817,18 @@ impl Editor {
     ///    15s 的同步 SSH 往返，而这两个调用方（菜单快照、按 key 找标签）都
     ///    跑在 UI 线程上。根没探到也意味着这个标签的 `start_lsp_for_tab`
     ///    还挂在 `pending_root_attach` 里、没有会话可操作，跳过它是安全的。
-    /// 3. 其余走 [`crate::lsp::project::root_for`]：本地是一次 `Path::exists`
+    /// 3. 其余走 [`crate::editor::lsp::project::root_for`]：本地是一次 `Path::exists`
     ///    遍历，远端是缓存命中（`remote_root_is_known` 已保证）。
     fn tab_server_root(&self, file: &EditorFile) -> Option<PathBuf> {
         if let Some(root) = file.lsp.as_ref().and_then(|s| s.server_root()) {
             return Some(root.to_path_buf());
         }
         if let Some(ssh) = file.ssh_config.as_ref()
-            && !crate::lsp::project::remote_root_is_known(ssh, &file.path)
+            && !crate::editor::lsp::project::remote_root_is_known(ssh, &file.path)
         {
             return None;
         }
-        Some(crate::lsp::project::root_for(
+        Some(crate::editor::lsp::project::root_for(
             Path::new(&file.path),
             file.ssh_config.as_ref(),
         ))
@@ -4838,14 +4850,14 @@ impl Editor {
                 let state = file.editor_state.read(cx);
                 (
                     state.language().map(|l| l.to_string()).unwrap_or_default(),
-                    state.lsp_status() == Some(&crate::lsp::status::LspStatus::NotStarted),
+                    state.lsp_status() == Some(&crate::editor::lsp::status::LspStatus::NotStarted),
                 )
             };
             if language.is_empty() || !is_placeholder {
                 continue;
             }
             // 还有候选没探完时 `true`（保持占位）；全部探明且都没有才 `false`。
-            if crate::lsp::LspManager::language_has_server_on(
+            if crate::editor::lsp::LspManager::language_has_server_on(
                 cx,
                 &language,
                 file.ssh_config.as_ref(),
@@ -4865,7 +4877,7 @@ impl Editor {
     /// 服务器还没起时**合成一个 `Stopped` 快照**而不是返回 `None`：默认关闭
     /// 下用户点状态栏 chip 的唯一目的就是「把它开起来」，此时没有快照就没菜单，
     /// 用户会被一个看得见却点不动的 chip 卡住。
-    fn active_lsp_snapshot(&self, cx: &App) -> Option<crate::lsp::project::ServerSnapshot> {
+    fn active_lsp_snapshot(&self, cx: &App) -> Option<crate::editor::lsp::project::ServerSnapshot> {
         let tab_id = self.active_file_id.clone()?;
         let file = self.open_files.iter().find(|f| f.id == tab_id)?;
         // 语言以**会话**为准（服务器是按它起的），没有会话时退回标签自己的
@@ -4898,13 +4910,13 @@ impl Editor {
             );
             return None;
         };
-        let key = crate::lsp::project::ServerKey {
+        let key = crate::editor::lsp::project::ServerKey {
             root,
             language,
             // 远端标签要按主机区分服务器：两台机器的同名项目根是两个进程。
             ssh_config: file.ssh_config.clone(),
         };
-        if let Some(found) = crate::lsp::LspManager::snapshots(cx)
+        if let Some(found) = crate::editor::lsp::LspManager::snapshots(cx)
             .into_iter()
             .find(|s| s.key == key)
         {
@@ -4912,15 +4924,15 @@ impl Editor {
         }
         // 表里没有：这门语言还没起过（默认关闭 / 用户停过）。菜单照样要能开，
         // 于是补一份最小快照——状态取 `Stopped`，菜单据此显示「Start Server」。
-        Some(crate::lsp::project::ServerSnapshot {
+        Some(crate::editor::lsp::project::ServerSnapshot {
             // 命令名按目标主机挑：菜单上显示的必须是那台机器上实际会起的那个。
-            command: crate::lsp::LspManager::configured_command_on(
+            command: crate::editor::lsp::LspManager::configured_command_on(
                 cx,
                 &key.language,
                 key.ssh_config.as_ref(),
             )
             .unwrap_or_else(|| key.language.clone()),
-            state: crate::lsp::project::ServerState::Stopped,
+            state: crate::editor::lsp::project::ServerState::Stopped,
             key,
             pid: None,
             version: None,
@@ -4930,7 +4942,7 @@ impl Editor {
     /// 打开某个服务器的报文日志面板（View Logs）。
     pub(crate) fn open_lsp_log_view(
         &mut self,
-        key: &crate::lsp::project::ServerKey,
+        key: &crate::editor::lsp::project::ServerKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4938,7 +4950,7 @@ impl Editor {
 
         // 一次查表拿标题与状态：菜单点开的那个 key 一定在表里，但服务器可能
         // 刚被停掉，那时 state 会是 Stopped，面板顶栏照样说得清。
-        let snapshot = crate::lsp::LspManager::snapshots(cx)
+        let snapshot = crate::editor::lsp::LspManager::snapshots(cx)
             .into_iter()
             .find(|s| &s.key == key);
         let title = snapshot
@@ -4947,7 +4959,7 @@ impl Editor {
             .unwrap_or_else(|| key.language.clone());
         let state = snapshot
             .map(|s| s.state)
-            .unwrap_or(crate::lsp::project::ServerState::Stopped);
+            .unwrap_or(crate::editor::lsp::project::ServerState::Stopped);
 
         let view = cx.new(|cx| LspLogView::new(key.clone(), title, state, cx));
         // 轮询在这里起而不是在 `LspLogView::new` 里：那会儿还没有实体句柄。
@@ -4970,7 +4982,11 @@ impl Editor {
     /// 的根优先，远端根还没探到的标签直接跳过（它们此刻还没有会话，见
     /// [`Self::tab_server_root`]）。口径与 `active_lsp_snapshot`、服务器表键
     /// 同源——否则这里判定的归属与菜单操作的 key 会错开。
-    fn tabs_for_server_key(&self, key: &crate::lsp::project::ServerKey, cx: &App) -> Vec<String> {
+    fn tabs_for_server_key(
+        &self,
+        key: &crate::editor::lsp::project::ServerKey,
+        cx: &App,
+    ) -> Vec<String> {
         self.open_files
             .iter()
             .filter(|f| {
@@ -4980,8 +4996,8 @@ impl Editor {
                 // 才探测写回的，标签与 key 各自可能在「探测前/后」两个版本上，
                 // 整份比较会把同一台主机的标签全部判成不属于这个 key——
                 // 服务器起来了但一个标签都接不回来。
-                if crate::lsp::project::host_identity(f.ssh_config.as_ref())
-                    != crate::lsp::project::host_identity(key.ssh_config.as_ref())
+                if crate::editor::lsp::project::host_identity(f.ssh_config.as_ref())
+                    != crate::editor::lsp::project::host_identity(key.ssh_config.as_ref())
                 {
                     return false;
                 }
@@ -5005,7 +5021,7 @@ impl Editor {
     /// 这里只摘掉编辑器手里的 client 并发 `didClose`，不再重复关进程。
     fn stop_sessions_for_key(
         &mut self,
-        key: &crate::lsp::project::ServerKey,
+        key: &crate::editor::lsp::project::ServerKey,
         cx: &mut Context<Self>,
     ) {
         for tab_id in self.tabs_for_server_key(key, cx) {
@@ -5026,7 +5042,7 @@ impl Editor {
     /// 把属于某个 key 的所有标签状态置为「已停止」。
     fn mark_server_stopped(
         &mut self,
-        key: &crate::lsp::project::ServerKey,
+        key: &crate::editor::lsp::project::ServerKey,
         cx: &mut Context<Self>,
     ) {
         for tab_id in self.tabs_for_server_key(key, cx) {
@@ -5034,7 +5050,7 @@ impl Editor {
                 continue;
             };
             self.open_files[idx].editor_state.update(cx, |state, _| {
-                state.set_lsp_status(Some(crate::lsp::status::LspStatus::Stopped));
+                state.set_lsp_status(Some(crate::editor::lsp::status::LspStatus::Stopped));
             });
         }
     }
@@ -5050,10 +5066,10 @@ impl Editor {
     /// 这条路径——它调 `stop_server_for_key`，日志要留着排障。
     pub(crate) fn stop_lsp_server_for_key(
         &mut self,
-        key: &crate::lsp::project::ServerKey,
+        key: &crate::editor::lsp::project::ServerKey,
         cx: &mut Context<Self>,
     ) {
-        crate::lsp::LspManager::stop_server_for_key_and_purge_logs(cx, key);
+        crate::editor::lsp::LspManager::stop_server_for_key_and_purge_logs(cx, key);
         self.stop_sessions_for_key(key, cx);
         self.mark_server_stopped(key, cx);
         log::info!(
@@ -5075,12 +5091,12 @@ impl Editor {
     /// 语言级的显式禁用不受影响（那是对某门语言的明确选择）。
     pub(crate) fn start_lsp_server_for_key(
         &mut self,
-        key: &crate::lsp::project::ServerKey,
+        key: &crate::editor::lsp::project::ServerKey,
         cx: &mut Context<Self>,
     ) {
-        crate::lsp::LspManager::resume_server_for_key(cx, key);
+        crate::editor::lsp::LspManager::resume_server_for_key(cx, key);
         // 先把进程拉起来；结果走 channel，握手完成前不阻塞 UI。
-        crate::lsp::LspManager::server_for_key_with_override(cx, key, true);
+        crate::editor::lsp::LspManager::server_for_key_with_override(cx, key, true);
         // 有关联标签就顺便接上会话（didOpen 要全文）。
         for tab_id in self.tabs_for_server_key(key, cx) {
             self.start_lsp_for_tab(&tab_id, cx);
@@ -5105,14 +5121,14 @@ impl Editor {
     /// 用户显式操作，不该被默认关闭挡回去。
     pub(crate) fn restart_lsp_server_for_key(
         &mut self,
-        key: &crate::lsp::project::ServerKey,
+        key: &crate::editor::lsp::project::ServerKey,
         cx: &mut Context<Self>,
     ) {
-        crate::lsp::LspManager::stop_server_for_key(cx, key);
+        crate::editor::lsp::LspManager::stop_server_for_key(cx, key);
         self.stop_sessions_for_key(key, cx);
-        crate::lsp::LspManager::resume_server_for_key(cx, key);
+        crate::editor::lsp::LspManager::resume_server_for_key(cx, key);
         // 先把进程拉起来（绕过全局开关）；下面再给每个标签接会话。
-        crate::lsp::LspManager::server_for_key_with_override(cx, key, true);
+        crate::editor::lsp::LspManager::server_for_key_with_override(cx, key, true);
         // 新会话走完整握手；旧会话在 Drop 时补发 didClose。
         for tab_id in self.tabs_for_server_key(key, cx) {
             self.start_lsp_for_tab(&tab_id, cx);
@@ -5129,17 +5145,24 @@ impl Editor {
     fn active_lsp_client(
         &self,
         _cx: &App,
-    ) -> Option<std::sync::Arc<crate::lsp::client::LspClient>> {
+    ) -> Option<std::sync::Arc<crate::editor::lsp::client::LspClient>> {
         let id = self.active_file_id.clone()?;
         let file = self.open_files.iter().find(|f| f.id == id)?;
         file.lsp.as_ref()?.client().cloned()
     }
 
     /// 当前活动 tab 的 LSP 会话。
-    fn active_lsp_session(&self) -> Option<&crate::lsp::session::LspSession> {
+    fn active_lsp_session(&self) -> Option<&crate::editor::lsp::session::LspSession> {
         let id = self.active_file_id.clone()?;
         let file = self.open_files.iter().find(|f| f.id == id)?;
         file.lsp.as_ref()
+    }
+
+    /// 可变版：需要在发请求前取走待同步的文本变更（`take_pending_change`）。
+    fn active_lsp_session_mut(&mut self) -> Option<&mut crate::editor::lsp::session::LspSession> {
+        let id = self.active_file_id.clone()?;
+        let file = self.open_files.iter_mut().find(|f| f.id == id)?;
+        file.lsp.as_mut()
     }
 
     /// Status bar position text: `81% 141:28` / `Top 1:1` / `Bot 174:28`.
@@ -5189,7 +5212,7 @@ impl Editor {
         let lsp_server_name = if language_id.is_empty() {
             None
         } else {
-            crate::lsp::LspManager::configured_command_on(
+            crate::editor::lsp::LspManager::configured_command_on(
                 cx,
                 &language_id,
                 file.ssh_config.as_ref(),
@@ -5571,7 +5594,7 @@ impl Editor {
         }
         let editor_state = file.editor_state.clone();
         editor_state.update(cx, |state, cx| {
-            let offset = crate::lsp::features::position_to_offset(state.text(), position);
+            let offset = crate::editor::lsp::features::position_to_offset(state.text(), position);
             let offset = offset.min(state.text().len());
             state.selected_range = (offset..offset).into();
             state.scroll_to_center(offset, cx);
@@ -6833,10 +6856,10 @@ impl Editor {
 
                             let in_identifier = prev_char
                                 .map(|c| {
-                                    crate::lsp::features::char_kind(
+                                    crate::editor::lsp::features::char_kind(
                                         c,
-                                        crate::lsp::features::DEFAULT_EXTRA_WORD_CHARS,
-                                    ) == crate::lsp::features::CharKind::Word
+                                        crate::editor::lsp::features::DEFAULT_EXTRA_WORD_CHARS,
+                                    ) == crate::editor::lsp::features::CharKind::Word
                                 })
                                 .unwrap_or(false);
 
@@ -6849,10 +6872,19 @@ impl Editor {
                                 // （`isIncomplete=false`）且仍是同一个词时，
                                 // 继续输入只需本地过滤。每键都请求会让在飞
                                 // 响应互相作废，表现就是菜单闪烁/迟迟不出现。
+                                //
+                                // **退格不重发**：光标左移说明用户在删字，
+                                // 服务器在更短的前缀下的结果集是当前结果的
+                                // 超集，本地过滤就够了。VSCode 同样不在退格
+                                // 时发请求（`quickSuggestions` 只跟正向输入）。
+                                // 旧口径把退格也算「输入」，于是每个退格都
+                                // 多一次完整往返。
+                                let is_deleting = editor.read(cx).cursor() < this.completion.anchor();
                                 let needs_request = trigger_character.is_some()
-                                    || !this.completion.is_visible()
-                                    || this.completion.incomplete()
-                                    || this.completion.is_stale();
+                                    || (!is_deleting
+                                        && (!this.completion.is_visible()
+                                            || this.completion.incomplete()
+                                            || this.completion.is_stale()));
                                 if needs_request {
                                     let uri =
                                         this.active_lsp_session().map(|s| s.uri().clone());
@@ -6865,11 +6897,17 @@ impl Editor {
                                         uri.is_some()
                                     );
                                     if let Some(uri) = uri {
+                                        // 待发的 didChange 一起带上：请求发出前
+                                        // 必须先让服务器看到当前文本。
+                                        let pending_sync = this
+                                            .active_lsp_session_mut()
+                                            .and_then(|s| s.take_pending_change());
                                         this.completion.trigger_auto(
                                             &editor,
                                             client,
                                             uri,
                                             trigger_character,
+                                            pending_sync,
                                             cx,
                                         );
                                     }
@@ -6884,17 +6922,29 @@ impl Editor {
                 // 里的 `validate` 只在 Editor 重新渲染时跑，而光标移动通常
                 // 只让 InputState 重绘，不保证 Editor 也重绘——菜单会视觉上
                 // 「粘」在原地，此时按 Enter 还会按新光标位置确认旧候选。
+                //
+                // **这里只能在自己真的改了 Editor 级状态时 notify。**
+                //
+                // 曾经的实现在本回调末尾无条件 `cx.notify()`，于是每次击键都
+                // 额外把整个 `Editor` 标记为脏：`Editor::render` 856 行全部重跑
+                // （tab 栏、状态栏、所有面板、`drain_lsp_results`、三个 LSP
+                // 位置闸门）。用户看到的就是「敲一个字整页闪一下」。
+                //
+                // 失效传播是**向上**的（`window.rs:2252` 的 `mark_view_dirty`
+                // 会沿 `view_path_reversed` 标记所有祖先），而 `Editor` 是
+                // `InputState` 的祖先，所以这里每多一次 notify，代价都比
+                // `InputState` 自己的那次高一个数量级。`InputState` 已经把
+                // 文字重绘过了，Editor 外壳没有新信息可画。
                 if this.active_file_id.as_deref() == Some(sync_tab_id.as_str())
                     && this.completion.is_visible()
                 {
                     let cursor = state_entity.read(cx).cursor();
                     if this.completion.anchor() != cursor {
+                        // `hide_in` 自己负责 notify（它会清掉 `InputState`
+                        // 上的快照，必须重绘一次），这里不再重复。
                         this.completion.hide_in(&state_entity, cx);
-                        cx.notify();
                     }
                 }
-
-                cx.notify();
             }),
         );
         }
@@ -7065,7 +7115,7 @@ impl Editor {
         // 已经带着根来的（`jump_root`）不在这条路上：既不用探，也就不会挂起。
         if jump_root.is_none()
             && let Some(ssh) = ssh_config.as_ref()
-            && !crate::lsp::project::remote_root_is_known(ssh, &self.open_files[idx].path)
+            && !crate::editor::lsp::project::remote_root_is_known(ssh, &self.open_files[idx].path)
         {
             // 已经有一次探测在飞：等它落地后由那边的回调重走本函数。
             // **不能落到下面的 `connect`**——那里的 `key_for_file` 会在
@@ -7080,7 +7130,10 @@ impl Editor {
             log::debug!("lsp(remote): deferring attach for {tab} until project root is known");
             cx.spawn(async move |this, cx| {
                 cx.background_spawn(async move {
-                    crate::lsp::project::remote_project_root(&ssh_for_probe, &path_for_probe);
+                    crate::editor::lsp::project::remote_project_root(
+                        &ssh_for_probe,
+                        &path_for_probe,
+                    );
                 })
                 .await;
                 let Some(entity) = this.upgrade() else {
@@ -7094,14 +7147,16 @@ impl Editor {
             .detach();
             return;
         }
-        // 记下路径：跨文件跳转时用它判断「是不是同一个文件」。
+        // 记下路径与语言：跨文件跳转时用前者判断「是不是同一个文件」，
+        // 补全算词边界时用后者（`./`、`-`、`:` 在不同语言里含义不同）。
         self.open_files[idx].editor_state.update(cx, |state, _| {
-            state.set_lsp_file_path(path.display().to_string())
+            state.set_lsp_file_path(path.display().to_string());
+            state.set_completion_language_id(Some(&language));
         });
         let editor = self.open_files[idx].editor_state.downgrade();
 
         let Some(mut session) =
-            crate::lsp::session::LspSession::new(&path, &language, editor, ssh_config)
+            crate::editor::lsp::session::LspSession::new(&path, &language, editor, ssh_config)
         else {
             return;
         };
@@ -7124,7 +7179,7 @@ impl Editor {
             // 分界靠「目标主机上有没有一个能跑起来的候选」：远端标签要问
             // 那台机器，否则本机装了 pyright、远端什么都没装时也会显示
             // 「未启动」，用户点了启动只会失败。
-            let has_server = crate::lsp::LspManager::language_has_server_on(
+            let has_server = crate::editor::lsp::LspManager::language_has_server_on(
                 cx,
                 &language,
                 tab_ssh_config.as_ref(),
@@ -7132,7 +7187,7 @@ impl Editor {
             log::info!("lsp: no server for {language} ({path:?}), has_server={has_server}");
             if has_server {
                 self.open_files[idx].editor_state.update(cx, |state, _| {
-                    state.set_lsp_status(Some(crate::lsp::status::LspStatus::NotStarted));
+                    state.set_lsp_status(Some(crate::editor::lsp::status::LspStatus::NotStarted));
                 });
             }
             return;
@@ -7140,7 +7195,7 @@ impl Editor {
         log::debug!("lsp: connecting {language} for {path:?}");
         // 状态栏：进程已 spawn，正在握手。
         self.open_files[idx].editor_state.update(cx, |state, _| {
-            state.set_lsp_status(Some(crate::lsp::status::LspStatus::Starting));
+            state.set_lsp_status(Some(crate::editor::lsp::status::LspStatus::Starting));
         });
         // 失败原因要按**目标主机**挑命令名（见下面）。远端标签的 ssh_config
         // 从会话里取——会话是唯一同时拿着路径与主机配置的地方。
@@ -7168,7 +7223,7 @@ impl Editor {
                     //
                     // 按目标主机挑命令名：远端启动失败时报的必须是那台机器上
                     // 实际尝试的那个（候选链挑中的），而不是本机装的那个。
-                    let reason = match crate::lsp::LspManager::configured_command_on(
+                    let reason = match crate::editor::lsp::LspManager::configured_command_on(
                         cx,
                         &language_for_status,
                         status_ssh_config.as_ref(),
@@ -7177,8 +7232,9 @@ impl Editor {
                         None => format!("{language_for_status} 服务器启动失败"),
                     };
                     this.open_files[idx].editor_state.update(cx, |state, _| {
-                        state
-                            .set_lsp_status(Some(crate::lsp::status::LspStatus::Failed { reason }));
+                        state.set_lsp_status(Some(crate::editor::lsp::status::LspStatus::Failed {
+                            reason,
+                        }));
                     });
                     cx.notify();
                 });
@@ -7206,7 +7262,7 @@ impl Editor {
                 // 握手完成 → 就绪。若服务器随后开始索引，它会用
                 // `$/progress` 把状态推成 Working。
                 editor.update(cx, |state, _| {
-                    state.set_lsp_status(Some(crate::lsp::status::LspStatus::Ready {
+                    state.set_lsp_status(Some(crate::editor::lsp::status::LspStatus::Ready {
                         errors: 0,
                         warnings: 0,
                     }));
@@ -8724,10 +8780,10 @@ fn atomic_write_local(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// 而 `Failed` 要显示原因。两者混在一个 `match` 里，只有渲染时才跑得到，
 /// 测不了。
 pub(crate) fn lsp_chip_content(
-    status: &crate::lsp::status::LspStatus,
+    status: &crate::editor::lsp::status::LspStatus,
     server_name: Option<&str>,
 ) -> (String, LspChipTone) {
-    use crate::lsp::status::LspStatus;
+    use crate::editor::lsp::status::LspStatus;
 
     match status {
         // 就绪 / 已停止 / 未启动都显示服务器名：状态由灯色表达，文字位留给名字。
@@ -8775,8 +8831,8 @@ pub(crate) fn lsp_chip_content(
 /// 「Python 的 LSP 没起来」。
 ///
 /// `Failed` / `NotStarted` 依然不点灯：那时压根没有可挂的进程。
-pub(crate) fn lsp_chip_shows_lamp(status: &crate::lsp::status::LspStatus) -> bool {
-    use crate::lsp::status::LspStatus;
+pub(crate) fn lsp_chip_shows_lamp(status: &crate::editor::lsp::status::LspStatus) -> bool {
+    use crate::editor::lsp::status::LspStatus;
     matches!(status, LspStatus::Ready { .. } | LspStatus::Stopped)
 }
 
@@ -8818,10 +8874,10 @@ pub(crate) enum LspChipTone {
 /// `server_name`：当前语言的服务器命令名（如 `rust-analyzer`），只有就绪态
 /// 会用到；该语言没有可用服务器时为 `None`，退化成原来的"就绪"。
 fn render_lsp_status_chip(
-    status: &crate::lsp::status::LspStatus,
+    status: &crate::editor::lsp::status::LspStatus,
     server_name: Option<&str>,
     theme: &crate::theme::UiTheme,
-    last_log: &std::cell::RefCell<Option<(String, crate::lsp::status::LspStatus)>>,
+    last_log: &std::cell::RefCell<Option<(String, crate::editor::lsp::status::LspStatus)>>,
 ) -> gpui::AnyElement {
     let (label, tone) = lsp_chip_content(status, server_name);
     // 状态栏是「用户唯一能看到 LSP 状态的地方」，它不变化就没有任何线索。
@@ -9046,7 +9102,7 @@ pub(crate) fn lsp_location_action(
     if same_file {
         return LspJumpAction::JumpInPlace { position };
     }
-    match crate::lsp::client::uri_to_path(&location.uri) {
+    match crate::editor::lsp::client::uri_to_path(&location.uri) {
         Some(path) => LspJumpAction::OpenFile { path, position },
         None => LspJumpAction::Ignore,
     }
@@ -9792,9 +9848,13 @@ mod tests {
                 .find(|f| &f.id == tab_id)
                 .expect("fixture tab must exist");
             let state = file.editor_state.downgrade();
-            let mut session =
-                crate::lsp::session::LspSession::new(Path::new(&file.path), "rust", state, None)
-                    .expect("session");
+            let mut session = crate::editor::lsp::session::LspSession::new(
+                Path::new(&file.path),
+                "rust",
+                state,
+                None,
+            )
+            .expect("session");
             if active {
                 session.mark_active_for_test();
             }
@@ -9889,7 +9949,7 @@ mod tests {
         install_lsp_session(&editor, &info.id, false, cx);
         editor.update(cx, |editor, cx| {
             editor.open_files[0].editor_state.update(cx, |state, _| {
-                state.set_lsp_status(Some(crate::lsp::status::LspStatus::Ready {
+                state.set_lsp_status(Some(crate::editor::lsp::status::LspStatus::Ready {
                     errors: 2,
                     warnings: 1,
                 }));
@@ -10728,7 +10788,7 @@ mod tests {
     #[gpui::test]
     fn preview_does_not_turn_an_existing_pinned_tab_into_a_preview(cx: &mut gpui::TestAppContext) {
         let (editor, _input, cx) = completion_key_fixture(cx, false);
-        cx.update(|_, cx| crate::lsp::project::LspManager::init(cx));
+        cx.update(|_, cx| crate::editor::lsp::LspManager::init(cx));
         editor.update(cx, |editor, cx| editor.clear(cx));
         let root =
             std::env::temp_dir().join(format!("deepterm-preview-pinned-{}", uuid::Uuid::new_v4()));
@@ -11368,7 +11428,7 @@ mod tests {
     fn opening_md_from_subdir_loads_same_dir_images(cx: &mut gpui::TestAppContext) {
         let (_editor, _input, cx) = completion_key_fixture(cx, false);
         // `open_file` 会顺带接语言服务器，需要这个全局。
-        cx.update(|_window, cx| crate::lsp::project::LspManager::init(cx));
+        cx.update(|_window, cx| crate::editor::lsp::LspManager::init(cx));
         // 子目录布局：<tmp>/docs/<uniq>/note.md + 同目录 icon.png。
         // 必须落在系统临时目录：写进仓库的 `docs/` 会在测试崩溃时留下垃圾。
         let root = std::env::temp_dir()
@@ -11412,7 +11472,7 @@ mod tests {
     #[gpui::test]
     fn opening_md_always_uses_live_editor(cx: &mut gpui::TestAppContext) {
         let (_editor, _input, cx) = completion_key_fixture(cx, false);
-        cx.update(|_window, cx| crate::lsp::project::LspManager::init(cx));
+        cx.update(|_window, cx| crate::editor::lsp::LspManager::init(cx));
 
         let dir = std::env::temp_dir().join(format!(
             "deepterm-md-live-{}-{:?}",

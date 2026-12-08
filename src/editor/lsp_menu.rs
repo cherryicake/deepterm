@@ -32,8 +32,8 @@ use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 
 use crate::components::menu::MenuItemElement;
 use crate::editor::editor::Editor;
+use crate::editor::lsp::project::{ServerSnapshot, ServerState};
 use crate::editor::lsp_lamp;
-use crate::lsp::project::{ServerSnapshot, ServerState};
 use crate::theme::ActiveTheme as _;
 
 /// 菜单上的三个动作。

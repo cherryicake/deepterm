@@ -896,7 +896,7 @@ pub(crate) mod tests {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let ctx = ImageContext {
             doc_dir: Some(repo.to_path_buf()),
-            roots: vec![crate::lsp::project::project_root(repo)],
+            roots: vec![crate::editor::lsp::project::project_root(repo)],
         };
         // 仓库根文档 → 同目录 assets/
         assert_eq!(
@@ -910,7 +910,7 @@ pub(crate) mod tests {
         assert!(showcase.is_file(), "夹具文档应存在");
         let showcase_ctx = ImageContext {
             doc_dir: showcase.parent().map(std::path::Path::to_path_buf),
-            roots: vec![crate::lsp::project::project_root(&showcase)],
+            roots: vec![crate::editor::lsp::project::project_root(&showcase)],
         };
         assert_eq!(
             resolve("assets/icon.png", &showcase_ctx).and_then(local_path),
@@ -921,7 +921,9 @@ pub(crate) mod tests {
         // docs/ 下的文档 → 仓库根 assets/（文档目录里没有 assets/）
         let docs_ctx = ImageContext {
             doc_dir: Some(repo.join("docs")),
-            roots: vec![crate::lsp::project::project_root(&repo.join("docs"))],
+            roots: vec![crate::editor::lsp::project::project_root(
+                &repo.join("docs"),
+            )],
         };
         assert_eq!(
             resolve("assets/icon.png", &docs_ctx).and_then(local_path),

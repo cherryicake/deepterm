@@ -63,6 +63,24 @@ pub struct Diagnostic {
     pub source: Option<String>,
 }
 
+impl From<lsp::Diagnostic> for Diagnostic {
+    /// 协议 crate 产出的是纯数据形态（不带 UI 方法），这里转成编辑器用的
+    /// 类型。两者的 `range` / `severity` / `message` / `source` 逐字段同构。
+    fn from(d: lsp::Diagnostic) -> Self {
+        Self {
+            range: d.range,
+            severity: match d.severity {
+                lsp::DiagnosticSeverity::Hint => DiagnosticSeverity::Hint,
+                lsp::DiagnosticSeverity::Info => DiagnosticSeverity::Info,
+                lsp::DiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+                lsp::DiagnosticSeverity::Error => DiagnosticSeverity::Error,
+            },
+            message: d.message,
+            source: d.source,
+        }
+    }
+}
+
 impl Diagnostic {
     pub fn new(
         range: Range<usize>,
@@ -394,6 +412,33 @@ pub use simple::SimpleHighlighter as SyntaxHighlighter;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 协议层的级别与编辑器级别必须一一对应。
+    ///
+    /// 两份定义是**有意**分开的（协议 crate 不能依赖 gpui），于是编译器
+    /// 看不到这里的 `match` 有遗漏：任何一边新增变体，转换会静默落到别的
+    /// 分支上，诊断颜色随之出错。这条用例把四个变体逐一锁死。
+    #[test]
+    fn protocol_severity_maps_one_to_one() {
+        use lsp::DiagnosticSeverity as Wire;
+
+        for (wire, local) in [
+            (Wire::Hint, DiagnosticSeverity::Hint),
+            (Wire::Info, DiagnosticSeverity::Info),
+            (Wire::Warning, DiagnosticSeverity::Warning),
+            (Wire::Error, DiagnosticSeverity::Error),
+        ] {
+            let converted = Diagnostic::from(lsp::Diagnostic::new(0..1, wire, "m"));
+            assert_eq!(converted.severity, local, "{wire:?} 必须映射到 {local:?}");
+        }
+
+        // 排序一致：级别枚举在 UI 上按严重度排列。
+        assert!(Wire::Hint < Wire::Info && Wire::Info < Wire::Warning);
+        assert!(
+            DiagnosticSeverity::Hint < DiagnosticSeverity::Info
+                && DiagnosticSeverity::Info < DiagnosticSeverity::Warning
+        );
+    }
 
     fn rope(s: &str) -> Rope {
         Rope::from(s)

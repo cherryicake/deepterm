@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use gpui::TestAppContext;
 
-use crate::lsp::project::{LspManager, ServerKey, ServerState, remote_project_root};
+use crate::editor::lsp::LspManager;
+use crate::editor::lsp::project::{ServerKey, ServerState, remote_project_root};
 // 测试主机配置与 `remote_integration_tests` 共用同一份（含端口环境变量）。
-use crate::lsp::remote_integration_tests::remote_config;
+use super::remote_integration_tests::remote_config;
 use crate::ssh::SshConnectionConfig;
 
 /// 起一个只装 LSP 管理器与设置存储的最小 App。
@@ -35,7 +36,7 @@ fn host_of(key: &ServerKey) -> String {
 
 /// 这个 key 的握手报文（可能为空 = 连进程都没起来）。
 fn dump_log(key: &ServerKey) -> String {
-    let messages = crate::lsp::log::messages(key);
+    let messages = crate::editor::lsp::log::messages(key);
     if messages.is_empty() {
         return "  （无报文：进程没有启动，多半是候选链在这台主机上选不出命令）".to_string();
     }
@@ -73,9 +74,9 @@ const DIAGNOSTIC_BUDGET: Duration = Duration::from_secs(120);
 ///
 /// 报文全量附在返回串里：真机故障千奇百怪，重跑一遍去猜不如一次看清。
 fn wait_until_ready(
-    rx: async_channel::Receiver<Option<std::sync::Arc<crate::lsp::client::LspClient>>>,
+    rx: async_channel::Receiver<Option<std::sync::Arc<crate::editor::lsp::client::LspClient>>>,
     key: &ServerKey,
-) -> Result<std::sync::Arc<crate::lsp::client::LspClient>, String> {
+) -> Result<std::sync::Arc<crate::editor::lsp::client::LspClient>, String> {
     let deadline = std::time::Instant::now() + READY_BUDGET;
     loop {
         match rx.try_recv() {
@@ -367,12 +368,12 @@ fn remote_python_candidate_chain_picks_what_the_host_has(_cx: &mut TestAppContex
         eprintln!("skipping: DEEPTERM_LSP_REMOTE_HOST not set");
         return;
     };
-    let settings = crate::lsp::registry::LspContent {
+    let settings = crate::editor::lsp::registry::LspContent {
         // 开关必须开：`server_for_language_on` 的第一道 gate 就是它。
         enabled: true,
         servers: Default::default(),
     };
-    let picked = crate::lsp::registry::server_for_language_on(
+    let picked = crate::editor::lsp::registry::server_for_language_on(
         "python",
         Some(&settings),
         Some(&config),
@@ -386,7 +387,7 @@ fn remote_python_candidate_chain_picks_what_the_host_has(_cx: &mut TestAppContex
         picked.command
     );
     assert!(
-        crate::lsp::registry::builtin_candidates()
+        crate::editor::lsp::registry::builtin_candidates()
             .get("python")
             .is_some_and(|list| list.iter().any(|(c, _)| *c == picked.command)),
         "`{}` must be a known python candidate",
@@ -394,7 +395,7 @@ fn remote_python_candidate_chain_picks_what_the_host_has(_cx: &mut TestAppContex
     );
 
     // 候选顺序：pyright 系（带 `--stdio`）在前，ruff 垫底（只做 lint）。
-    let order: Vec<&str> = crate::lsp::registry::builtin_candidates()
+    let order: Vec<&str> = crate::editor::lsp::registry::builtin_candidates()
         .get("python")
         .map(|list| list.iter().map(|(c, _)| *c).collect())
         .unwrap_or_default();
@@ -412,18 +413,18 @@ fn candidate_probe_is_cached_per_host(_cx: &mut TestAppContext) {
         eprintln!("skipping: DEEPTERM_LSP_REMOTE_HOST not set");
         return;
     };
-    let settings = crate::lsp::registry::LspContent {
+    let settings = crate::editor::lsp::registry::LspContent {
         enabled: true,
         servers: Default::default(),
     };
     // 同一台主机问两次：答案必须一致（第二次走缓存）。
-    let first = crate::lsp::registry::server_for_language_on(
+    let first = crate::editor::lsp::registry::server_for_language_on(
         "python",
         Some(&settings),
         Some(&config),
         false,
     );
-    let second = crate::lsp::registry::server_for_language_on(
+    let second = crate::editor::lsp::registry::server_for_language_on(
         "python",
         Some(&settings),
         Some(&config),
@@ -436,7 +437,7 @@ fn candidate_probe_is_cached_per_host(_cx: &mut TestAppContext) {
     // （这样失败信息能指名道姓地说「找不到 pyright-langserver」）。
     let unreachable =
         SshConnectionConfig::new("127.0.0.1", "nobody", crate::ssh::AuthMethod::Agent).with_port(1);
-    let degraded = crate::lsp::registry::server_for_language_on(
+    let degraded = crate::editor::lsp::registry::server_for_language_on(
         "python",
         Some(&settings),
         Some(&unreachable),
@@ -462,13 +463,13 @@ fn not_started_placeholder_follows_the_target_host(_cx: &mut TestAppContext) {
         eprintln!("skipping: DEEPTERM_LSP_REMOTE_HOST not set");
         return;
     };
-    let settings = crate::lsp::registry::LspContent {
+    let settings = crate::editor::lsp::registry::LspContent {
         enabled: true,
         servers: Default::default(),
     };
     // 远端有 ruff → Python 该占位。
     assert!(
-        crate::lsp::registry::server_for_language_strict(
+        crate::editor::lsp::registry::server_for_language_strict(
             "python",
             Some(&settings),
             Some(&config),
@@ -482,7 +483,7 @@ fn not_started_placeholder_follows_the_target_host(_cx: &mut TestAppContext) {
     let unreachable =
         SshConnectionConfig::new("127.0.0.1", "nobody", crate::ssh::AuthMethod::Agent).with_port(1);
     assert!(
-        crate::lsp::registry::server_for_language_strict(
+        crate::editor::lsp::registry::server_for_language_strict(
             "python",
             Some(&settings),
             Some(&unreachable),
@@ -493,7 +494,7 @@ fn not_started_placeholder_follows_the_target_host(_cx: &mut TestAppContext) {
     );
     // 一门没有内置候选的语言：无论哪台主机都不占位。
     assert!(
-        crate::lsp::registry::server_for_language_strict(
+        crate::editor::lsp::registry::server_for_language_strict(
             "brainfuck",
             Some(&settings),
             Some(&config),
@@ -595,7 +596,7 @@ fn after_menu_start_another_file_in_the_project_gets_diagnostics(cx: &mut TestAp
     // 1) 用户点开 chip、按「Start」（与 `start_lsp_server_for_key` 同序）。
     //    后面的每一步都吃这一步的产物，所以前置已经出问题就整段跳过——
     //    但**收尾不跳过**。
-    let mut started: Option<std::sync::Arc<crate::lsp::client::LspClient>> = None;
+    let mut started: Option<std::sync::Arc<crate::editor::lsp::client::LspClient>> = None;
     if problems.is_empty() {
         let rx = cx.update(|cx| {
             LspManager::resume_server_for_key(cx, &key);
@@ -681,7 +682,7 @@ fn after_menu_start_another_file_in_the_project_gets_diagnostics(cx: &mut TestAp
         .detach();
         let deadline = std::time::Instant::now() + DIAGNOSTIC_BUDGET;
         while std::time::Instant::now() < deadline {
-            if crate::lsp::remote_integration_tests::any_diagnostics_for(&sub, &uri) {
+            if super::remote_integration_tests::any_diagnostics_for(&sub, &uri) {
                 got = true;
                 break;
             }
@@ -721,8 +722,8 @@ fn after_menu_start_another_file_in_the_project_gets_diagnostics(cx: &mut TestAp
 ///
 /// 起新进程的表现正是这次要修的：两个服务器各持一份文档，诊断与补全互相打脸。
 fn assert_shared_process(
-    started: &std::sync::Arc<crate::lsp::client::LspClient>,
-    second: &std::sync::Arc<crate::lsp::client::LspClient>,
+    started: &std::sync::Arc<crate::editor::lsp::client::LspClient>,
+    second: &std::sync::Arc<crate::editor::lsp::client::LspClient>,
     problems: &mut Vec<String>,
 ) {
     if !std::sync::Arc::ptr_eq(started, second) {

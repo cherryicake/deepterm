@@ -640,7 +640,7 @@ pub struct InputState {
     /// 放 `InputState` 而不是 `Editor`：状态栏渲染时从 `file.editor_state`
     /// 读，而进度通知的监听任务也只持有 `Entity<InputState>`。
     /// `None` = 这个 tab 不该有 LSP（没有语言、没有可用服务器、或已被禁用）。
-    lsp_status: Option<crate::lsp::status::LspStatus>,
+    lsp_status: Option<crate::editor::lsp::status::LspStatus>,
     /// 当前 hover 请求代号；见 [`Self::hover_request_generation`]。
     hover_request_generation: u64,
     /// 当前 hover 请求的目标字符偏移；见 [`Self::hover_offset`]。
@@ -651,6 +651,12 @@ pub struct InputState {
     /// 就不再发请求）。响应是否过期由 `completion_session` 判断：输入过程
     /// 中每敲一个字符都会抬代号，但同一轮的响应仍然有效，不能因此丢弃。
     completion_request_generation: u64,
+    /// 补全所在文件的语言 id（`rust` / `typescript` …）。
+    ///
+    /// 只用于算「词边界」：`./`、`-`、`:` 这类字符在某些语言里属于正在
+    /// 输入的标识符。词起点算错会同时影响本地过滤前缀、`stale` 判定与
+    /// 无 `textEdit` 时推断的替换区间。
+    pub(crate) completion_language_id: Option<String>,
     /// 补全「会话」代号：显式收起（Esc/确认/切 tab/失焦/粘贴/撤销）时抬升。
     ///
     /// 与 `completion_request_generation` 分开的原因：连续输入会不断发起
@@ -659,7 +665,7 @@ pub struct InputState {
     /// 这次补全时变化，配合「同一个词」判定，晚到的响应仍可安全使用。
     completion_session: u64,
     /// 进行中的 `$/progress` 令牌表（服务器可同时开多个）。
-    lsp_progress: crate::lsp::status::ProgressTracker,
+    lsp_progress: crate::editor::lsp::status::ProgressTracker,
     /// 已应用诊断对应的文档版本（`publishDiagnostics.version`）。
     ///
     /// 用来丢弃**过期**的诊断推送：服务器可能先发出针对 v5 的分析、再发出
@@ -732,7 +738,7 @@ pub struct InputState {
     /// LSP 文档高亮（`documentHighlight`）的结果；优先于本地同词高亮。
     lsp_highlights: Option<Vec<Range<usize>>>,
     /// LSP Inlay Hint，按 buffer 行号分组（渲染时按可见行查找）。
-    inlay_hints: std::collections::HashMap<usize, Vec<crate::lsp::features::InlayHintData>>,
+    inlay_hints: std::collections::HashMap<usize, Vec<crate::editor::lsp::features::InlayHintData>>,
     /// Inlay Hint 内容版本：每次设置/清空时自增，布局缓存据此失效。
     inlay_hints_version: u64,
     /// Inlay Hint 请求序号：只允许最新一次请求的响应落地。
@@ -741,7 +747,7 @@ pub struct InputState {
     /// 视口会「看起来没有 hint」，而请求去重键已经前进，不会自动重发。
     inlay_hint_request_seq: u64,
     /// LSP 折叠范围的落地槽。
-    pending_folds: Vec<crate::lsp::features::FoldRange>,
+    pending_folds: Vec<crate::editor::lsp::features::FoldRange>,
     /// 补全菜单的文本锚点（字节偏移）。
     ///
     /// 与 `hover_popover` 同一套模型：存偏移、绘制时算像素。
@@ -755,6 +761,26 @@ pub struct InputState {
     completion_accept_requested: bool,
 
     _subscriptions: Vec<Subscription>,
+}
+
+/// 单个偏移在编辑后的新位置；`None` 表示它落在被替换区间内、已无对应位置。
+///
+/// - `offset <= range.start` → 编辑在它之后，不动；
+/// - `offset >= range.end`   → 整体平移 `new_len - range.len()`；
+/// - 区间内 → `None`（锚点所在文本已被替换）。
+fn shift_offset_for_edit(
+    offset: usize,
+    range: &std::ops::Range<usize>,
+    new_len: usize,
+) -> Option<usize> {
+    if offset <= range.start {
+        return Some(offset);
+    }
+    if offset < range.end {
+        return None;
+    }
+    let shifted = offset as isize + (new_len as isize - range.len() as isize);
+    (shifted >= 0).then_some(shifted as usize)
 }
 
 impl EventEmitter<InputEvent> for InputState {}
@@ -868,8 +894,9 @@ impl InputState {
             hover_request_generation: 0,
             hover_offset: None,
             completion_request_generation: 0,
+            completion_language_id: None,
             completion_session: 0,
-            lsp_progress: crate::lsp::status::ProgressTracker::default(),
+            lsp_progress: crate::editor::lsp::status::ProgressTracker::default(),
             hover_popover: None,
             pending_hover: None,
             hover_pointer_inside: false,
@@ -1279,12 +1306,74 @@ impl InputState {
     ///   出的语法树应用到新文本上。
     fn bump_text_version(&mut self) {
         self.text_version = self.text_version.wrapping_add(1);
-        // 旧 hint 的字节偏移全部失效：继续按旧位置绘制会错位到别的字符上。
-        // 先清空，等下一次可见区请求返回；期间宁可少画，不能画错。
-        if !self.inlay_hints.is_empty() {
-            self.inlay_hints.clear();
-            self.inlay_hints_version = self.inlay_hints_version.wrapping_add(1);
+        // 旧 hint 的字节偏移不再对应当前文本。
+        //
+        // **不直接清空**：清空会让每次击键都「所有 hint 消失 → 一次 LSP
+        // 往返后重新出现」，即使那次编辑发生在屏幕外、与可见 hint 毫无
+        // 关系 —— 用户看到的就是行内提示不停跳动。
+        //
+        // 改为按本次编辑**迁移**偏移：编辑区间之后的 hint 整体平移，
+        // 之前的原样保留，落在区间内的（锚点被覆盖）丢弃。
+        // 具体迁移由 [`Self::shift_inlay_hints_for_edit`] 负责：只有编辑路径
+        // 知道被替换的区间与新文本长度。
+    }
+
+    /// 文本编辑发生后，把已有 inlay hint 的偏移迁移到新文本。
+    ///
+    /// `range` 是被替换的旧区间，`new_len` 是新文本的字节长度。
+    ///
+    /// 规则（与 Zed 的 `Anchor` 语义同向，但只需单点偏移）：
+    /// - `offset <= range.start` → 不动（编辑在它之后）；
+    /// - `offset >= range.end`   → 平移 `new_len - range.len()`；
+    /// - 落在 `[range.start, range.end)` 内 → **丢弃**：锚点所在的那段文本
+    ///   已被替换，hint 属于旧内容，保留只会显示在错误的字符上。
+    fn shift_inlay_hints_for_edit(&mut self, range: std::ops::Range<usize>, new_len: usize) {
+        if self.inlay_hints.is_empty() {
+            return;
         }
+        let mut changed = false;
+        for hints in self.inlay_hints.values_mut() {
+            let before = hints.len();
+            hints.retain_mut(
+                |hint| match shift_offset_for_edit(hint.offset, &range, new_len) {
+                    Some(offset) => {
+                        hint.offset = offset;
+                        true
+                    }
+                    None => false,
+                },
+            );
+            changed |= hints.len() != before;
+        }
+        // 空行组直接删掉，渲染时省一次查找。
+        self.inlay_hints.retain(|_, hints| !hints.is_empty());
+        if !changed {
+            return;
+        }
+        // **必须按新偏移重新分行**：`inlay_hints` 以 buffer 行号为键，
+        // 而插入/删除换行会让同一个 hint 落到另一行。只平移偏移不重分行，
+        // 渲染时按行号取到的就是别人那一行的 hint（表现为提示跑到别的行）。
+        let mut regrouped: std::collections::HashMap<
+            usize,
+            Vec<crate::editor::lsp::features::InlayHintData>,
+        > = std::collections::HashMap::new();
+        for (_, hints) in self.inlay_hints.drain() {
+            for mut hint in hints {
+                hint.offset = hint.offset.min(self.text.len());
+                let row = self.text.byte_to_line_idx(hint.offset, ropey::LineType::LF);
+                regrouped.entry(row).or_default().push(hint);
+            }
+        }
+        for hints in regrouped.values_mut() {
+            hints.sort_by_key(|h| h.offset);
+        }
+        self.inlay_hints = regrouped;
+        // **不抬 `inlay_hints_version`**：行的整形结果只取决于「文本 + 提示
+        // 所在行」，而偏移迁移不改变任何一行的提示**集合**（只是让它们跟着
+        // 文本移动）。抬版本会让 `can_reuse_lines` 直接失效，每次击键整屏
+        // 重新 `shape_line` —— 那正是行内提示「跳动」的另一半来源。
+        //
+        // 提示集合真正变化走 `set_inlay_hints`，那里才抬版本。
     }
 
     /// Set the text of the input field without requiring a window.
@@ -4651,6 +4740,11 @@ impl InputState {
         self.display_map
             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
 
+        // 先迁移 inlay hint 的偏移，再推进版本号：hint 属于「当前文本的
+        // 某个位置」，编辑之后那个位置已经变了，但绝大多数 hint 仍然落在
+        // 未受影响的区域。整批清空会让它们全部闪一下再回来。
+        self.shift_inlay_hints_for_edit(range.clone(), new_text.len());
+
         // Bump the version *before* dispatching the background parse. The task
         // captures the current version and, on completion, drops its result if
         // the version moved on (the user kept typing). Dispatching first and
@@ -4896,6 +4990,9 @@ impl EntityInputHandler for InputState {
         self.adjust_git_diff_for_edit(&range, new_text);
         self.display_map
             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
+
+        // IME 组字同样是文档编辑：偏移要先跟着迁移（见上一条注释）。
+        self.shift_inlay_hints_for_edit(range.clone(), new_text.len());
 
         // IME 组字同样是文档编辑：每次组字更新都要推进版本号，否则脏检查闸门、
         // 同词高亮缓存、后台解析的 stale 判定全会把它当成「文本没变」。

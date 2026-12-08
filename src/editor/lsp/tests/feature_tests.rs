@@ -11,8 +11,8 @@ use anyhow::Result;
 
 use lsp_types::Url;
 
-use crate::lsp::client::LspClient;
-use crate::lsp::features;
+use crate::editor::lsp::client::{CompletionTrigger, LspClient};
+use crate::editor::lsp::features;
 
 /// 重发一个请求直到它不再返回瞬时态错误。
 ///
@@ -131,13 +131,14 @@ fn rust_analyzer_function_snippet_completion() {
         let mut items = Vec::new();
         let deadline = std::time::Instant::now() + budget;
         while std::time::Instant::now() < deadline {
-            let (got, _) = retry_until_ready(
+            let response = retry_until_ready(
                 &client,
-                || client.completion(&uri, pos, None),
+                || client.completion(&uri, pos, CompletionTrigger::Invoked),
                 "completion (function snippet)",
                 budget,
             )
             .await;
+            let got = response.items;
             if got.iter().any(|item| item.label.starts_with("foo")) {
                 items = got;
                 break;
@@ -225,13 +226,14 @@ fn rust_analyzer_feature_requests() {
         let mut items = Vec::new();
         let deadline = std::time::Instant::now() + budget;
         while std::time::Instant::now() < deadline {
-            let (got, _incomplete) = retry_until_ready(
+            let response = retry_until_ready(
                 &client,
-                || client.completion(&uri, comp_pos, None),
+                || client.completion(&uri, comp_pos, CompletionTrigger::Invoked),
                 "completion",
                 budget,
             )
             .await;
+            let got = response.items;
             if !got.is_empty() {
                 items = got;
                 break;
@@ -261,7 +263,7 @@ fn rust_analyzer_feature_requests() {
         // 用 `uri_eq` 而非 `==`：windows 上 rust-analyzer 回的盘符大小写
         // 与本地构造的 uri 不一致（`/c:/` vs `/C:/`），精确比较会误报。
         assert!(
-            crate::lsp::client::uri_eq(&loc.uri, &uri),
+            crate::editor::lsp::client::uri_eq(&loc.uri, &uri),
             "definition should be in the same file (got {})",
             loc.uri
         );

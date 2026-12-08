@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
-use crate::lsp::project::ServerKey;
+use crate::project::ServerKey;
 
 /// 每个服务器保留的报文条数上限。
 ///

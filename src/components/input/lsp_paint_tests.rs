@@ -105,6 +105,7 @@ fn completion_menu_paints_without_panic(cx: &mut gpui::TestAppContext) {
     let input = draw_with("fn main() {\n    let x = 1;\n}\n", cx, |state, _cx| {
         let candidates: Vec<Candidate> = (0..3)
             .map(|i| Candidate {
+                is_snippet: false,
                 label: format!("candidate_{i}"),
                 detail: Some("fn() -> i32".to_string()),
                 kind: Some(lsp_types::CompletionItemKind::FUNCTION),
@@ -175,6 +176,7 @@ fn enter_on_visible_completion_menu_does_not_leak_to_newline(cx: &mut gpui::Test
             state.set_completion_anchor(3);
             state.set_completion_menu(
                 vec![Candidate {
+                    is_snippet: false,
                     label: "println".into(),
                     detail: None,
                     kind: Some(lsp_types::CompletionItemKind::FUNCTION),
@@ -234,6 +236,7 @@ fn both_popovers_paint_together(cx: &mut gpui::TestAppContext) {
         state.set_completion_anchor(16);
         state.set_completion_menu(
             vec![Candidate {
+                is_snippet: false,
                 label: "foo".to_string(),
                 detail: None,
                 kind: Some(lsp_types::CompletionItemKind::VARIABLE),
@@ -1126,7 +1129,7 @@ fn inlay_hint_paints_inline_at_anchor(cx: &mut gpui::TestAppContext) {
     let hint_offset = line_start + x_at + 1;
 
     let input = draw_with(text, cx, |state, _| {
-        state.set_inlay_hints(vec![crate::lsp::features::InlayHintData {
+        state.set_inlay_hints(vec![crate::editor::lsp::features::InlayHintData {
             offset: hint_offset,
             text: ": i32".into(),
         }]);
@@ -1203,7 +1206,7 @@ fn inlay_hint_arrival_invalidates_line_cache(cx: &mut gpui::TestAppContext) {
     let hint_offset = "fn main() {\n".len() + "    let x".len();
     vcx.update(|_window, app| {
         input.update(app, |state, cx| {
-            state.set_inlay_hints(vec![crate::lsp::features::InlayHintData {
+            state.set_inlay_hints(vec![crate::editor::lsp::features::InlayHintData {
                 offset: hint_offset,
                 text: ": i32".into(),
             }]);

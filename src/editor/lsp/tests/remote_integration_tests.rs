@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use lsp_types::Url;
 
-use crate::lsp::client::LspClient;
+use crate::editor::lsp::client::LspClient;
 
 /// 测试主机配置；未配置环境变量时为 `None`（测试跳过）。
 ///
@@ -60,12 +60,15 @@ where
 /// 两条端到端用例（rust-analyzer / ruff）共用同一个判定，只差超时。
 /// `pub(crate)`：`remote_editor_tests` 里「菜单 Start 之后标签拿到诊断」
 /// 那条走的是管理器的复用路径，判据与这里完全相同。
-pub(crate) fn any_diagnostics_for(rx: &crate::lsp::jsonrpc::NotificationSub, uri: &Url) -> bool {
+pub(crate) fn any_diagnostics_for(
+    rx: &crate::editor::lsp::jsonrpc::NotificationSub,
+    uri: &Url,
+) -> bool {
     while let Ok(msg) = rx.try_recv() {
-        if let crate::lsp::jsonrpc::Message::Notification { method, params } = msg
+        if let crate::editor::lsp::jsonrpc::Message::Notification { method, params } = msg
             && method == "textDocument/publishDiagnostics"
-            && let Some(p) = crate::lsp::client::as_publish_diagnostics(&params)
-            && crate::lsp::client::uri_eq(&p.uri, uri)
+            && let Some(p) = crate::editor::lsp::client::as_publish_diagnostics(&params)
+            && crate::editor::lsp::client::uri_eq(&p.uri, uri)
             && !p.diagnostics.is_empty()
         {
             return true;
@@ -260,11 +263,11 @@ fn remote_python_chain_resolves_to_something_installed() {
     };
     // 只问「有没有」，不看全局开关，所以 enabled 在这里不影响结果；
     // 传 true 是为了与状态栏/菜单同一个入口口径。
-    let settings = crate::lsp::registry::LspContent {
+    let settings = crate::editor::lsp::registry::LspContent {
         enabled: true,
         servers: Default::default(),
     };
-    let picked = crate::lsp::registry::server_for_language_on(
+    let picked = crate::editor::lsp::registry::server_for_language_on(
         "python",
         Some(&settings),
         Some(&config),
