@@ -67,6 +67,23 @@ pub(crate) const MAX_DISPLAY_W: f32 = 640.0;
 const MAX_DIM: f32 = 8000.0;
 const MAX_PIXELS: u64 = 8000 * 8000;
 
+/// 交给 GPU 的纹理**边长**上限（设备像素）。
+///
+/// 这一步与上面的 [`MAX_PIXELS`] 是两件事：那里是「拒绝明显异常的 SVG」，
+/// 这里是「这张图要吃多少显存」。
+///
+/// **关键系数**：gpui 栅格化 SVG 时会把尺寸乘上
+/// [`SMOOTH_SVG_SCALE_FACTOR`] = 2（`gpui/src/svg_renderer.rs`），即每条边
+/// 放大一倍、**面积 4 倍**。所以「自然尺寸 2560²」实际会变成 5120² 的 BGRA
+/// 纹理 = 100 MB，一张图就能吃掉上百 MB；16 张图的文档实测涨到 ~340 MB。
+///
+/// 展示侧最宽是 640 px 卡片、全宽约 1200 px（Retina 下设备像素 2400），
+/// 取 2048 设备像素留够余量：`2048² × 4 B ≈ 16 MB` 是单张的上限。
+const MAX_RASTER_DEVICE_EDGE: f64 = 2048.0;
+
+/// 自然尺寸下允许的像素面积：把上面的设备像素按 gpui 的 2× 折算回去。
+const MAX_RASTER_PIXELS: f64 = (MAX_RASTER_DEVICE_EDGE / 2.0) * (MAX_RASTER_DEVICE_EDGE / 2.0);
+
 /// mermaid `fontFamily`：系统 UI 栈 + CJK 回退。末尾带 `sans-serif` 让
 /// merman 文本测量在缺字体时走更保守（更宽）的回退，避免栅格化后文字溢出
 /// （zed 遗留同款问题，见其 `mermaid_font_family` 注释）。
@@ -393,12 +410,122 @@ pub(crate) fn render_to_image(
         return Err("Mermaid 图过大，拒绝渲染".to_string());
     }
 
-    let image = Image::from_bytes(ImageFormat::Svg, bytes.to_vec());
+    // 栅格化尺寸封顶：见 [`MAX_RASTER_PIXELS`]。`width`/`height` 仍保留
+    // **原始**自然尺寸（展示布局按它算），只有交给 GPU 的纹理被缩小。
+    let bytes = clamp_svg_raster_size(&svg, w, h);
+    let image = Image::from_bytes(ImageFormat::Svg, bytes);
     Ok(Arc::new(RenderedMermaid {
         image: Arc::new(image),
         width: w,
         height: h,
     }))
+}
+
+/// 按面积上限缩小 SVG 的**栅格化**尺寸，返回新的 SVG 字节。
+///
+/// merman 产出的根标签长这样（`width` 是百分比，`viewBox` 带原始尺寸）：
+///
+/// ```text
+/// <svg id="merman" width="100%" ... style="max-width:5928px" viewBox="4 4 5928 61" ...>
+/// ```
+///
+/// usvg 在 `width="100%"` 时会退回 `viewBox` 的大小栅格化，所以这里给根标签
+/// 补上绝对的 `width`/`height`；`viewBox` 原样保留，坐标与内容不变，只是
+/// 设备像素变少。缩放后尺寸仍保持原始长宽比。
+///
+/// 面积在上限内、或根标签不是预期形状（无法安全改写）时**原样返回**，
+/// 让上游既有的尺寸拒绝逻辑兜底——不在这里猜。
+pub(crate) fn clamp_svg_raster_size(svg: &str, w: f32, h: f32) -> Vec<u8> {
+    let pixels = (w as f64) * (h as f64);
+    if pixels <= MAX_RASTER_PIXELS {
+        return svg.as_bytes().to_vec();
+    }
+    let scale = (MAX_RASTER_PIXELS / pixels).sqrt();
+    let target_w = ((w as f64) * scale).max(1.0);
+    let target_h = ((h as f64) * scale).max(1.0);
+
+    // 只改根标签：第一个 `>` 结束根标签，且必须含 `viewBox`（否则没有可
+    // 等比缩放的坐标系，改了反而会裁掉内容）。
+    let Some(tag_end) = svg.find('>') else {
+        return svg.as_bytes().to_vec();
+    };
+    let (tag, rest) = svg.split_at(tag_end);
+    if !tag.starts_with("<svg") || !tag.contains("viewBox=") {
+        return svg.as_bytes().to_vec();
+    }
+
+    // 把根标签里的 `width` / `height` 全部摘掉，再补上目标值。
+    //
+    // 不能只替换 `width="100%"`：不同的图会输出百分比、绝对像素、或干脆
+    // 只给 `viewBox`。只认百分比等于「其余情况静默不裁剪」，而这正是会把
+    // 一张图放大成上百 MB 纹理的路径。
+    let stripped = strip_svg_size_attrs(tag);
+    let Some(name_end) = stripped.find(|c: char| c.is_whitespace() || c == '/' || c == '>') else {
+        return svg.as_bytes().to_vec();
+    };
+    let mut out = String::with_capacity(svg.len() + 40);
+    out.push_str(&stripped[..name_end]);
+    out.push_str(&format!(
+        " width=\"{target_w:.0}\" height=\"{target_h:.0}\""
+    ));
+    out.push_str(&stripped[name_end..]);
+    out.push_str(rest);
+    out.into_bytes()
+}
+
+/// 摘掉 SVG 根标签里的 `width="..."` / `height="..."`，其余属性原样保留。
+///
+/// 手写扫描而不是正则：根标签只有几十个字符，`regex` 在这个热路径上是杀鸡
+/// 用牛刀，而且要保证「只动这两个属性」的语义足够直白。
+fn strip_svg_size_attrs(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    let mut rest = tag;
+    while let Some(at) = find_size_attr(rest) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        // 跳过 `width=`（或 `height=`）以及等号后面带引号的值。
+        let Some(eq) = after.find('=') else {
+            break;
+        };
+        let value = &after[eq + 1..];
+        let consumed = if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
+        {
+            value[1..].find(quote).map(|close| eq + 1 + close + 2)
+        } else {
+            value
+                .find(|c: char| c.is_whitespace())
+                .map(|end| eq + 1 + end)
+        };
+        let Some(consumed) = consumed else {
+            out.push_str(after);
+            return out;
+        };
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 找出下一个「独立的」 `width=` / `height=` 属性位置。
+fn find_size_attr(s: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(idx) = s[from..].find(['w', 'h']) {
+        let at = from + idx;
+        let boundary_before = at == 0 || s[..at].ends_with(|c: char| c.is_whitespace());
+        let tail = &s[at..];
+        let len = if tail.starts_with("width") && tail[5..].starts_with('=') {
+            5
+        } else if tail.starts_with("height") && tail[6..].starts_with('=') {
+            6
+        } else {
+            0
+        };
+        if len > 0 && boundary_before {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -445,8 +572,13 @@ pub(crate) struct MermaidState {
     /// 本帧（pass1）遇到的 mermaid 块键，按文档序。
     frame_keys: Vec<MermaidKey>,
     frame_ids: Vec<usize>,
-    /// 上一帧的 `frame_keys`（位置回退的取图处）。
+    /// 上一帧的 `frame_keys`（prune 用）。
     prev_keys: Vec<MermaidKey>,
+    /// 上一帧「块首行 → 成品图」，用于重渲染期间继续显示旧图。
+    ///
+    /// 按**块 id** 对齐，不按文档序位置：pass1 现在只覆盖视口内的块，位置
+    /// 随滚动漂移，按位置取回退图会把别的块的图闪到这一块上。
+    prev_block_images: HashMap<usize, Arc<RenderedMermaid>>,
     /// 「源码」tab 状态：围栏首行 → 是否显示源码。
     showing_code: HashSet<usize>,
     /// 缩放百分比：围栏首行 → 倍率（1.0 = 100% = 自然尺寸）。
@@ -464,6 +596,7 @@ impl MermaidState {
             entries: HashMap::new(),
             frame_keys: Vec::new(),
             frame_ids: Vec::new(),
+            prev_block_images: HashMap::new(),
             prev_keys: Vec::new(),
             showing_code: HashSet::new(),
             zoom: HashMap::new(),
@@ -506,7 +639,6 @@ impl MermaidState {
         // 查询键直接克隆调用方（geometry）缓存的 `Arc<str>`：只加引用计数，
         // 不再每帧把整块源码 `Arc::from` 拷贝一次。
         let key: MermaidKey = (source.clone(), self.theme_fp);
-        let pos = self.frame_keys.len();
         if self.entries.contains_key(&key) {
             // Already rendered (or in flight): record the frame slot with the
             // *cached* key so pruning compares shared pointers, not contents.
@@ -516,11 +648,7 @@ impl MermaidState {
         }
         self.frame_keys.push(key.clone());
         self.frame_ids.push(block_id);
-        let fallback = self
-            .prev_keys
-            .get(pos)
-            .and_then(|k| self.entries.get(k))
-            .and_then(|e| e.result.get().and_then(|r| r.as_ref().ok().cloned()));
+        let fallback = self.prev_block_images.get(&block_id).cloned();
 
         let result = Arc::new(OnceLock::new());
         let result_task = result.clone();
@@ -553,6 +681,20 @@ impl MermaidState {
     /// 收帧：prune 不再出现的键（保留本帧 + 上一帧，上一帧是回退图来源），
     /// 推进帧位、清理越界的 tab / 缩放状态。
     pub(crate) fn end_frame(&mut self) {
+        // 本帧各块的成品图（回退来源）：先按块 id 记下来，再 prune。
+        self.prev_block_images.clear();
+        for (key, id) in self.frame_keys.iter().zip(self.frame_ids.iter()) {
+            if let Some(image) = self
+                .entries
+                .get(key)
+                .and_then(|e| e.result.get())
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+            {
+                self.prev_block_images.insert(*id, image);
+            }
+        }
+
         let old_prev = std::mem::take(&mut self.prev_keys);
         // 本帧 → `prev_keys`（下帧 ensure 的回退取图处），再对新旧两帧 prune。
         self.prev_keys = std::mem::take(&mut self.frame_keys);
@@ -676,7 +818,7 @@ mod tests {
     ///
     /// 测试要断言「主题化之后长什么样」，所以不能直接用 `render_to_image`
     /// （它已经做了 accent 注入）；这里复刻渲染入口的主题参数。
-    fn render_svg_for_test(source: &str, colors: &MermaidColors) -> String {
+    pub(super) fn render_svg_for_test(source: &str, colors: &MermaidColors) -> String {
         let parser = merman::SemanticParser::new().with_site_config(theme_config(colors));
         let renderer = merman::Renderer::new().with_semantic_parser(parser);
         let out = renderer
@@ -695,7 +837,7 @@ mod tests {
         }
     }
 
-    fn colors() -> MermaidColors {
+    pub(super) fn colors() -> MermaidColors {
         MermaidColors {
             is_dark: true,
             canvas: rgb(0x1e1e2e).into(),
@@ -714,6 +856,72 @@ mod tests {
             accent: rgb(0x89b4fa).into(),
             git_modified: rgb(0x74c7ec).into(),
         }
+    }
+
+    /// 栅格化上限必须真的把「设备像素」压到 2560² 以内，同时保持长宽比与
+    /// `viewBox` 不变（内容不能移位/裁切）。
+    ///
+    /// 旧行为按 SVG 自然尺寸栅格化：5928×5161 的图 = 117 MB BGRA 纹理，
+    /// 常驻显存。这里既验顶部边界，也验「窄长图不被无谓压缩」。
+    #[test]
+    fn clamp_svg_raster_size_bounds_gpu_texture() {
+        let cap = MAX_RASTER_PIXELS;
+
+        // 1) 超限的大图被等比缩小，且落回上限之内。
+        let big_w = 5928.0f32;
+        let big_h = 5161.0f32;
+        let svg = format!(
+            "<svg id=\"merman\" width=\"100%\" class=\"flowchart\" \
+             style=\"max-width:{big_w}px\" viewBox=\"4 4 {big_w} {big_h}\" \
+             xmlns=\"http://www.w3.org/2000/svg\"><g/></svg>"
+        );
+        let out = String::from_utf8(clamp_svg_raster_size(&svg, big_w, big_h)).expect("utf8");
+        assert!(
+            out.contains("viewBox=\"4 4 5928 5161\""),
+            "viewBox must be preserved"
+        );
+        assert!(
+            !out.contains("width=\"100%\""),
+            "percentage width must be replaced"
+        );
+        let tree = usvg::Tree::from_data(out.as_bytes(), &usvg::Options::default())
+            .expect("clamped svg still parses");
+        let size = tree.size();
+        let pixels = (size.width() as f64) * (size.height() as f64);
+        assert!(
+            pixels <= cap * 1.01,
+            "rasterized area {pixels} exceeds cap {cap} ({}x{})",
+            size.width(),
+            size.height()
+        );
+        // 长宽比保持（允许栅格取整误差）。
+        let want = (big_w / big_h) as f64;
+        let got = (size.width() as f64) / (size.height() as f64);
+        assert!(
+            (want - got).abs() < 0.05,
+            "aspect ratio drifted: {want} vs {got}"
+        );
+
+        // 2) 窄长图（面积远小于上限）**不得**被压缩。
+        let thin_w = 5928.0f32;
+        let thin_h = 61.0f32;
+        let thin_svg = format!(
+            "<svg id=\"merman\" width=\"100%\" style=\"max-width:{thin_w}px\" \
+             viewBox=\"4 4 {thin_w} {thin_h}\" xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        );
+        let thin = clamp_svg_raster_size(&thin_svg, thin_w, thin_h);
+        assert_eq!(
+            thin,
+            thin_svg.as_bytes(),
+            "a narrow diagram under the area cap must not be shrunk"
+        );
+
+        // 3) 非预期形状（没有 viewBox / 不是 <svg）原样返回，交给上游拒绝逻辑。
+        let weird = "<svg width=\"100%\"><g/></svg>";
+        assert_eq!(
+            clamp_svg_raster_size(weird, 9999.0, 9999.0),
+            weird.as_bytes()
+        );
     }
 
     #[test]

@@ -316,6 +316,28 @@ pub fn is_image_file(path: &std::path::Path) -> bool {
 /// 各自漂移导致"预筛放行、解码器拒绝"或反过来。
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
+/// 交给 GPU 的位图**面积**上限（2560² ≈ 26 MB BGRA）。
+///
+/// `MAX_IMAGE_BYTES` 管的是源文件大小，管不住解码后的显存：一张 20 MB 的
+/// JPEG 解出来可能是 6000×4000 = 24 M 像素 = **96 MB 纹理**，而 gpui 会把它
+/// 原尺寸上传并常驻。markdown 卡片里的图片最宽只显示 640 px，全宽也就
+/// 2560 px（Retina），所以超过这个面积的原图直接等比缩到上限再交给 gpui。
+///
+/// 与 `markdown_live::mermaid::MAX_RASTER_PIXELS` 同一个数量级、同一理由。
+const MAX_RASTER_EDGE: u32 = 2560;
+
+/// 测试用：一个合法的 PNG 格式枚举（避免测试自己依赖 `gpui` 的枚举路径）。
+#[cfg(test)]
+pub(crate) fn test_png_format() -> ImageFormat {
+    ImageFormat::Png
+}
+
+/// 测试用：栅格化边长上限（见 [`MAX_RASTER_EDGE`]）。
+#[cfg(test)]
+pub(crate) fn max_raster_edge_for_test() -> u32 {
+    MAX_RASTER_EDGE
+}
+
 pub fn load_image_from_bytes(
     bytes: &[u8],
     path: &std::path::Path,
@@ -340,7 +362,18 @@ pub fn load_image_from_bytes(
         {
             anyhow::bail!("SVG 尺寸过大，拒绝渲染");
         }
-        let image = Arc::new(gpui::Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
+        // 与 mermaid 共用同一条尺寸封顶（SVG 交给 gpui 后按自然尺寸栅格化）。
+        // 非 UTF-8 的输入原样交给 gpui：`clamp_svg_raster_size` 需要 `&str`，
+        // 不能为了压缩而把整个图变成空字节。
+        let clamped = match std::str::from_utf8(bytes) {
+            Ok(text) => crate::editor::markdown_live::mermaid::clamp_svg_raster_size(
+                text,
+                size.width(),
+                size.height(),
+            ),
+            Err(_) => bytes.to_vec(),
+        };
+        let image = Arc::new(gpui::Image::from_bytes(ImageFormat::Svg, clamped));
         return Ok((image, (size.width() as u32, size.height() as u32)));
     }
 
@@ -362,6 +395,25 @@ pub fn load_image_from_bytes(
     // 位图像素总数同样设限，防解压炸弹耗尽内存。
     if (width as u64) * (height as u64) > MAX_IMAGE_PIXELS {
         anyhow::bail!("图片像素超限（{width}x{height}），拒绝渲染");
+    }
+
+    // 超过展示所需的面积（见 [`MAX_RASTER_EDGE`]）：先解码再等比缩小，重新编成
+    // PNG 交给 gpui。否则显存里常驻一张最高 256 MB 的纹理。
+    //
+    // 动图（GIF）不在此列：逐帧缩放要把帧表全部解开再编回去，代价与收益都不
+    // 划算；它仍受上面的 `MAX_IMAGE_PIXELS` 硬门禁约束。
+    if format != image::ImageFormat::Gif && (width > MAX_RASTER_EDGE || height > MAX_RASTER_EDGE) {
+        let decoded = image::load_from_memory_with_format(bytes, format)?;
+        let scaled = decoded.resize(
+            MAX_RASTER_EDGE,
+            MAX_RASTER_EDGE,
+            image::imageops::FilterType::Triangle,
+        );
+        let (sw, sh) = (scaled.width(), scaled.height());
+        let mut png = Vec::new();
+        scaled.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        let image = Arc::new(gpui::Image::from_bytes(ImageFormat::Png, png));
+        return Ok((image, (sw, sh)));
     }
 
     let image = Arc::new(gpui::Image::from_bytes(gpui_format, bytes.to_vec()));

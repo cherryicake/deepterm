@@ -1868,3 +1868,106 @@ fn shifting_inlay_hints_does_not_bump_version() {
     // 落在被替换区间内的直接丢弃——集合变了，那种情况由
     // `shift_inlay_hints_for_edit` 自己判断（它会重排并保持版本）。
 }
+
+#[gpui::test]
+fn text_eq_ignoring_cr_matches_replace_semantics(cx: &mut gpui::TestAppContext) {
+    struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).multi_line(true);
+            state.set_value("a\nb\n", window, cx);
+            state
+        });
+        *cell.borrow_mut() = Some(state.clone());
+        Host(state)
+    });
+    let state = cell.into_inner().unwrap();
+    state.read_with(cx, |s, _| {
+        // live 口径：忽略 `\r`，CRLF 基线不算修改。
+        assert!(
+            s.text_eq_ignoring_cr("a\r\nb\r\n"),
+            "CRLF baseline must match"
+        );
+        assert!(s.text_eq_ignoring_cr("a\nb\n"));
+        // 真实差异仍然算修改；长度不同也要判否。
+        assert!(!s.text_eq_ignoring_cr("a\nX\nb\n"));
+        assert!(!s.text_eq_ignoring_cr("a\nb"));
+        // 原始比较保持精确（普通编辑器口径）。
+        assert!(s.text_equals("a\nb\n"));
+        assert!(!s.text_equals("a\r\nb\r\n"));
+        // 零分配：`Rope` 侧不得为了比较而 `to_string()` 整份文档。
+        // 旧路径 `value()` + `replace('\r', "")` 实测在 720 KB 文档上分配
+        // 2.8 MB；这条口径守的是「脏检查不复制文档」。
+        use crate::utils::alloc_probe::AllocObserver;
+        let _ = s.text_eq_ignoring_cr("a\r\nb\r\n");
+        let (_, stats) = AllocObserver::scope(|| {
+            let _ = s.text_eq_ignoring_cr("a\r\nb\r\n");
+        });
+        // 参数侧的 `&str` 短暂进入 ropey 的内部比较（128 B 固定开销），但
+        // **不随文档增长**：旧的 `value()` + `replace` 在 720 KB 文档上分配
+        // 2.8 MB，这条口径守的正是那个量级差。
+        assert!(
+            stats.bytes <= 256,
+            "text_eq_ignoring_cr allocated {} bytes ({} allocations); \
+             it must not copy the document",
+            stats.bytes,
+            stats.allocations
+        );
+    });
+}
+
+/// `rope_eq_ignoring_cr` 必须与「两侧各去 `\r` 后比字符串」的参照语义完全
+/// 一致——包括 chunk 边界正好落在 `\r` 上、单侧无 `\r`、连续 `\r` 等情况。
+///
+/// 模型层 `eq_ignoring_cr` 与 `InputState` 走的是同一条游标判据、不同入口，
+/// 这里一并做差分对照。
+#[test]
+fn rope_eq_ignoring_cr_matches_reference_over_random_inputs() {
+    fn reference(a: &str, b: &str) -> bool {
+        a.replace('\r', "") == b.replace('\r', "")
+    }
+    let alphabet = [
+        "",
+        "\r",
+        "\n",
+        "\r\n",
+        "a",
+        "中",
+        "🎉",
+        "x\r",
+        "\r\ry",
+        "long line here",
+    ];
+    let mut seed = 0xDEAD_BEEFu64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 33) as usize) % n
+    };
+    for _ in 0..500 {
+        let mut a = String::new();
+        let mut b = String::new();
+        for _ in 0..next(9) {
+            a.push_str(alphabet[next(alphabet.len())]);
+        }
+        for _ in 0..next(9) {
+            b.push_str(alphabet[next(alphabet.len())]);
+        }
+        let rope = ropey::Rope::from(a.as_str());
+        assert_eq!(
+            InputState::rope_eq_ignoring_cr(&rope, &b),
+            reference(&a, &b),
+            "rope_eq_ignoring_cr diverged for a={a:?} b={b:?}"
+        );
+        assert_eq!(
+            crate::editor::eq_ignoring_cr(&a, &b),
+            reference(&a, &b),
+            "eq_ignoring_cr diverged for a={a:?} b={b:?}"
+        );
+    }
+}

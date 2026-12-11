@@ -82,7 +82,20 @@ pub enum LiveViewEvent {
 ///
 /// 键是 `(text_version, selection)`——文本或选区任一变化都要重算，其余情况
 /// 直接命中。缓存的是统计结果而不是渲染产物，所以可以跨帧复用。
-type StatCache = (u64, Option<(Pos, Pos)>, usize, usize, Option<usize>);
+///
+/// 非空白字数按**行**记账（[`StatCache::line_chars`]），击键只重算模型上报
+/// 的脏行：全文档重算在 20k 行（约 25 万字符）上实测每击键 1.4 ms，比整帧
+/// 其余工作还贵，而状态条只是显示一个字数。
+#[derive(Debug, Clone)]
+struct StatCache {
+    version: u64,
+    selection: Option<(Pos, Pos)>,
+    /// 非空白字符数，`line_chars` 之和。
+    chars: usize,
+    selection_chars: Option<usize>,
+    /// 每行的非空白字符数，与 `buffer.lines()` 同长。
+    line_chars: Vec<u32>,
+}
 
 pub struct LiveMarkdownView {
     buffer: LiveBuffer,
@@ -1097,6 +1110,85 @@ impl LiveMarkdownView {
             m.insert(text);
         });
         self.after_edit(cx);
+    }
+
+    /// 状态条三元组：`(非空白字符数, 行数, 选区非空白字符数)`。
+    ///
+    /// 逐帧调用（`render`），因此代价必须与文档规模无关或只与**改动**规模
+    /// 有关。非空白字数按行记账：文本变了只重算模型上报的脏行，行数变了才
+    /// 整表重建，纯选区变化不碰文本。
+    ///
+    /// 旧实现每帧全文档重算（20k 行 ≈ 25 万字符，实测每帧约 1.4 ms）——状态
+    /// 条只是显示一个字数，却比整帧其余工作还贵。
+    fn status_bar_counts(&mut self) -> (usize, usize, Option<usize>) {
+        let stat_version = self.buffer.text_version();
+        let stat_sel = self.buffer.selection();
+        let line_count = self.buffer.lines().len();
+        match self.stat_cache.take() {
+            // 行表长度变了（换文档 / 插删行）：下面的 `_` 分支整表重建。
+            Some(mut cache) if cache.line_chars.len() == line_count => {
+                let text_changed = cache.version != stat_version;
+                if text_changed {
+                    match self.buffer.dirty_range() {
+                        // 已知脏区间：只重算这一段。
+                        Some(range) => {
+                            let lines = self.buffer.lines();
+                            let start = range.start.min(line_count);
+                            let end = (range.end + 1).min(line_count);
+                            for i in start..end {
+                                let Some(line) = lines.get(i) else { continue };
+                                let n = line.chars().filter(|c| !c.is_whitespace()).count() as u32;
+                                let slot = &mut cache.line_chars[i];
+                                cache.chars = cache.chars - *slot as usize + n as usize;
+                                *slot = n;
+                            }
+                        }
+                        // 未知（撤销 / 重做 / 整篇替换）：退回全量。
+                        None => {
+                            let mut total = 0usize;
+                            for (i, line) in self.buffer.lines().iter().enumerate() {
+                                let n = line.chars().filter(|c| !c.is_whitespace()).count();
+                                cache.line_chars[i] = n as u32;
+                                total += n;
+                            }
+                            cache.chars = total;
+                        }
+                    }
+                    cache.version = stat_version;
+                }
+                // 选区字数与文本无关地各自过期：只移动光标时文本没变，
+                // 但高亮的字数必须跟着选区走。
+                if text_changed || cache.selection != stat_sel {
+                    cache.selection_chars = self
+                        .selected_source_text()
+                        .map(|t| t.chars().filter(|c| !c.is_whitespace()).count());
+                    cache.selection = stat_sel;
+                }
+                let out = (cache.chars, line_count, cache.selection_chars);
+                self.stat_cache = Some(cache);
+                out
+            }
+            _ => {
+                let mut line_chars: Vec<u32> = Vec::with_capacity(line_count);
+                let mut chars = 0usize;
+                for line in self.buffer.lines() {
+                    let n = line.chars().filter(|c| !c.is_whitespace()).count();
+                    line_chars.push(n as u32);
+                    chars += n;
+                }
+                let sel_chars = self
+                    .selected_source_text()
+                    .map(|t| t.chars().filter(|c| !c.is_whitespace()).count());
+                self.stat_cache = Some(StatCache {
+                    version: stat_version,
+                    selection: stat_sel,
+                    chars,
+                    selection_chars: sel_chars,
+                    line_chars,
+                });
+                (chars, line_count, sel_chars)
+            }
+        }
     }
 
     /// Plan rows, reusing everything that did not change.
@@ -4889,6 +4981,45 @@ pub(crate) struct RowLayoutInfo {
 /// 行虚拟化调参：超过该 group 数即只建视口内元素（`OVERSCAN_GROUPS`
 /// 上下各多建一点 cover 滚动）。
 const VIRTUALIZE_GROUPS: usize = 200;
+/// 行数闸门：**只看 group 数是不够的**。
+///
+/// 一个 group 可以装很多行（一个代码栅栏、一张大表格都是一组），所以
+/// 「组数很少」不等于「文档很小」：一篇以长代码块为主的文档可能只有几十组、
+/// 却有上万行。旧判据在这种情况下会关掉虚拟化，**每帧把整篇都建出来**——
+/// 实测一帧能出 50 万个图元，把 gpui 的实例缓冲从 2 MB 顶到 128 MB 并常驻。
+///
+/// 阈值取「远超任何视口能显示的行数」：5K 全屏也就两三百行，4000 行的文档
+/// 没有任何理由整篇渲染。
+const VIRTUALIZE_ROWS: usize = 4000;
+
+/// pass1 是否该渲染这个 mermaid 块。
+///
+/// `window = None` 表示这一帧没有虚拟化（小文档），此时全部块都算可见。
+///
+/// 只看**是否全部** mermaid 块都渲染过是不够的：`MermaidCache::end_frame` 会把
+/// 上一帧 ensure 到的块整批保留下来，所以「全量 ensure」等价于「整篇的图都
+/// 常驻显存」。一张图的栅格纹理最多 ~16 MB，16 张就是一二百 MB。
+fn mermaid_block_in_window(
+    geometry: &PlanGeometry,
+    block: &MermaidBlockRef,
+    window: Option<(usize, usize)>,
+) -> bool {
+    let Some((lo, hi)) = window else {
+        return true;
+    };
+    block
+        .code_rows
+        .iter()
+        .any(|pi| geometry.row_in_window(*pi, lo, hi))
+}
+
+/// 这篇文档是否整篇渲染（关掉虚拟化）。
+///
+/// 两个条件必须**同时**成立：组少（省一层间接值得）且行少（整篇建出来的
+/// 图元量可控）。只看组数是旧的判据，长代码块组成的文档会因此整篇渲染。
+fn renders_whole_document(group_count: usize, row_count: usize) -> bool {
+    row_count == 0 || (group_count <= VIRTUALIZE_GROUPS && row_count <= VIRTUALIZE_ROWS)
+}
 const OVERSCAN_GROUPS: usize = 12;
 /// 窗口迟滞：视口移动不足该 group 数时复用上帧窗口，避免 1-group 步进
 /// 带动顶部占位逐帧跳变（底部回滚上下抖动的直接观感）。
@@ -5340,13 +5471,16 @@ impl LiveMarkdownView {
     fn virtual_window(
         &mut self,
         ginfo: &[(usize, u8, (usize, usize))],
+        row_count: usize,
         cursor_line: usize,
         text_version: u64,
         geometry_revision: u64,
         want_caret: bool,
     ) -> Option<(usize, usize, f32, f32)> {
         let g = ginfo.len();
-        if g <= VIRTUALIZE_GROUPS || g == 0 {
+        // 小文档整篇渲染省掉一层间接；但「组少」必须和「行少」同时成立，
+        // 否则长代码块组成的文档会被整篇建出来（见 `VIRTUALIZE_ROWS`）。
+        if renders_whole_document(g, row_count) {
             self.virt_prefix.clear();
             self.virt_group_lines.clear();
             self.virt_lo = 0;
@@ -5892,6 +6026,7 @@ impl Render for LiveMarkdownView {
         let want_caret = self.scroll_to_cursor;
         let vw = self.virtual_window(
             ginfo,
+            rows.len(),
             cursor.line,
             text_version,
             self.geometry_revision,
@@ -6149,16 +6284,22 @@ impl Render for LiveMarkdownView {
         // 直接复用 `planned_rows` 已经算好的引用表，不再按 text_version 重扫
         // 整篇文档（旧实现每次击键都多一次 O(n) 扫描）。
         let table_refs = self.planned_refs.clone();
-        // ---- mermaid pass1：对**全部** mermaid 块（含视口外，虚拟化不参与）
-        // ensure 渲染缓存（后台 + 200ms 防抖），随后推进缓存帧。
-        // 全量而非只扫视口内的原因：「上一帧同位置成品图」回退按文档序对齐，
-        // 只扫视口会让窗口滑动时位置错位、把别的块的旧图闪现到这个块上。
-        // 块列表来自按文本版本缓存的 geometry：不再每帧扫全部 group、也不再
-        // 每帧 join 一遍每块源码。
+        // ---- mermaid pass1：只对**视口内**的 mermaid 块 ensure 渲染缓存
+        // （后台 + 200ms 防抖），随后推进缓存帧。
+        //
+        // 曾经这里是全量的（含视口外），理由是「回退图按文档序对齐，只扫
+        // 视口会在滑动时错位」。但全量的代价极大：一张图的栅格纹理最多
+        // 约 16 MB（gpui 还按 2× 放大成面积 4 倍），一篇 16 张图的文档就是
+        // 一两百 MB 常驻——用户看到的「打开大 md 内存暴涨、关掉也不回落」
+        // 就是它。回退图已改成按**块 id** 对齐（`prev_block_images`），
+        // 所以这里可以安全地只扫可见块。
         {
             let mm_colors = MermaidColors::resolve(&theme);
             self.mermaid.begin_frame(mm_colors.fingerprint());
             for block in &geometry.mermaid_blocks {
+                if !mermaid_block_in_window(&geometry, block, virtualized.then_some((v_lo, v_hi))) {
+                    continue;
+                }
                 self.mermaid
                     .ensure(block.block_id, &block.source, &mm_colors, cx);
             }
@@ -6198,31 +6339,69 @@ impl Render for LiveMarkdownView {
                     // Ordered display numbers sequence like the preview
                     // (windowed; see display_numbers).
                     let display_number = display_numbers.get(pi).copied().flatten();
-                    let el: gpui::AnyElement =
-                        match &row.plan.kind {
-                            RowKind::Blank => {
-                                // Blanks have no text hitbox: explicit click moves
-                                // the cursor here. The cursor line also paints the
-                                // caret inside an (empty) LiveLine.
-                                let line = row.line;
-                                let blank = div()
-                                    .id(("live-blank", line))
-                                    .debug_selector(|| "live-blank-row".into())
-                                    .w_full()
-                                    .h(px(26.))
-                                    // The scroll column is a fixed-height flex
-                                    // container: without shrink-0 a blank row's
-                                    // fixed 26px collapses to 0 on any doc taller
-                                    // than the viewport (unclickable + caret
-                                    // overlap). Every row element needs this.
+                    let el: gpui::AnyElement = match &row.plan.kind {
+                        RowKind::Blank => {
+                            // Blanks have no text hitbox: explicit click moves
+                            // the cursor here. The cursor line also paints the
+                            // caret inside an (empty) LiveLine.
+                            let line = row.line;
+                            let blank = div()
+                                .id(("live-blank", line))
+                                .debug_selector(|| "live-blank-row".into())
+                                .w_full()
+                                .h(px(26.))
+                                // The scroll column is a fixed-height flex
+                                // container: without shrink-0 a blank row's
+                                // fixed 26px collapses to 0 on any doc taller
+                                // than the viewport (unclickable + caret
+                                // overlap). Every row element needs this.
+                                .flex_shrink_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _e, window, cx| {
+                                        window.focus(&this.focus, cx);
+                                        // Col clamps to the line end, like
+                                        // guise's hit() (whitespace-only
+                                        // lines land at their end, not col 0).
+                                        this.edit_no_scroll(cx, |m| {
+                                            m.move_to(line, usize::MAX, false)
+                                        });
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                );
+                            if paints.get(&pi).is_some_and(|p| p.caret_vis.is_some()) {
+                                blank
+                                    .child(live_line(pi, &mut paints, &entity, &colors))
+                                    .into_any_element()
+                            } else {
+                                blank.into_any_element()
+                            }
+                        }
+                        RowKind::Rule => {
+                            if row.plan.revealed {
+                                div()
                                     .flex_shrink_0()
+                                    .py(px(2.))
+                                    .child(live_line(pi, &mut paints, &entity, &colors))
+                                    .into_any_element()
+                            } else {
+                                // Preview parity: 1px soft rule, my_6.
+                                // The rule itself has no text: clicks land the
+                                // cursor on this source line (revealing it).
+                                let line = row.line;
+                                let mut d = div()
+                                    .id(("live-rule", line))
+                                    .flex_shrink_0()
+                                    .h(px(1.))
+                                    .w_full()
+                                    .my_6()
+                                    .bg(colors.rule)
+                                    .rounded_full()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, window, cx| {
                                             window.focus(&this.focus, cx);
-                                            // Col clamps to the line end, like
-                                            // guise's hit() (whitespace-only
-                                            // lines land at their end, not col 0).
                                             this.edit_no_scroll(cx, |m| {
                                                 m.move_to(line, usize::MAX, false)
                                             });
@@ -6230,318 +6409,281 @@ impl Render for LiveMarkdownView {
                                             cx.stop_propagation();
                                         }),
                                     );
-                                if paints.get(&pi).is_some_and(|p| p.caret_vis.is_some()) {
-                                    blank
-                                        .child(live_line(pi, &mut paints, &entity, &colors))
-                                        .into_any_element()
-                                } else {
-                                    blank.into_any_element()
-                                }
-                            }
-                            RowKind::Rule => {
-                                if row.plan.revealed {
-                                    div()
-                                        .flex_shrink_0()
-                                        .py(px(2.))
-                                        .child(live_line(pi, &mut paints, &entity, &colors))
-                                        .into_any_element()
-                                } else {
-                                    // Preview parity: 1px soft rule, my_6.
-                                    // The rule itself has no text: clicks land the
-                                    // cursor on this source line (revealing it).
-                                    let line = row.line;
-                                    let mut d = div()
-                                        .id(("live-rule", line))
-                                        .flex_shrink_0()
-                                        .h(px(1.))
-                                        .w_full()
-                                        .my_6()
-                                        .bg(colors.rule)
-                                        .rounded_full()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _e, window, cx| {
-                                                window.focus(&this.focus, cx);
-                                                this.edit_no_scroll(cx, |m| {
-                                                    m.move_to(line, usize::MAX, false)
-                                                });
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        );
-                                    if is_first {
-                                        d = d.mt_0();
-                                    }
-                                    if is_last {
-                                        d = d.mb_0();
-                                    }
-                                    d.into_any_element()
-                                }
-                            }
-                            RowKind::Heading(level) => {
-                                let level = *level;
-                                let mut head = match level {
-                                    1 => div().mt_8().mb_4().pb_2(),
-                                    2 => div().mt_7().mb_3().pb_2(),
-                                    3 => div().mt_6().mb_3(),
-                                    4 => div().mt_6().mb_2(),
-                                    _ => div().mt_4().mb_2(),
-                                };
                                 if is_first {
-                                    head = head.mt_0();
+                                    d = d.mt_0();
                                 }
                                 if is_last {
-                                    head = head.mb_0();
+                                    d = d.mb_0();
                                 }
-                                head = head
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_start()
-                                    .group("heading");
-                                head.style().refine(&style.heading);
-                                if let Some(r) = style
-                                    .heading_level_styles
-                                    .get(level as usize - 1)
-                                    .cloned()
-                                    .flatten()
-                                {
-                                    head.style().refine(&gpui::StyleRefinement {
-                                        text: r,
-                                        ..Default::default()
-                                    });
-                                }
-                                if level <= 2
-                                    && let Some(color) = style.heading_border_color
-                                {
-                                    head = head.border_b_1().border_color(color);
-                                }
-                                let anchor = div()
-                                    .ml_2()
-                                    .flex_shrink_0()
-                                    .text_size(px(13.))
-                                    .text_color(ui.text_muted.opacity(0.35))
-                                    .invisible()
-                                    .group_hover("heading", |s| s.visible())
-                                    .child("#")
-                                    .into_any_element();
-                                let src = self.buffer.line(row.line).unwrap_or("");
-                                let inner: gpui::AnyElement = match (!row.plan.revealed)
-                                    .then(|| parse_image_line_multi(src))
-                                    .flatten()
-                                {
-                                    Some(images) => self.image_strip(&images, cx),
-                                    None => live_line(pi, &mut paints, &entity, &colors)
-                                        .into_any_element(),
-                                };
-                                head.child(div().flex_1().min_w_0().child(inner))
-                                    .child(anchor)
-                                    .into_any_element()
+                                d.into_any_element()
                             }
-                            RowKind::Bullet { cols }
-                            | RowKind::Ordered { cols, .. }
-                            | RowKind::Task { cols, .. } => {
-                                // Preview parity: nesting indent 24px per level,
-                                // item row flex/gap/mb/lh, preview-exact gutters.
-                                let depth = cols / 2;
-                                let indent = px(depth as f32 * 24.0);
-                                let gutter: gpui::AnyElement = match &row.plan.kind {
-                                    RowKind::Task { checked, .. } => {
-                                        let checked = *checked;
-                                        let line = row.line;
-                                        let box_el = if checked {
-                                            div()
-                                                .size(px(16.))
-                                                .rounded(px(4.))
-                                                .debug_selector(|| "md-list-task-box".to_string())
-                                                .bg(colors.success)
-                                                .border_1()
-                                                .border_color(colors.success)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    svg()
-                                                        .size(px(10.))
-                                                        .text_color(gpui::white())
-                                                        .path(Icon::Check.path()),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .size(px(16.))
-                                                .rounded(px(4.))
-                                                .debug_selector(|| "md-list-task-box".to_string())
-                                                .border_1()
-                                                .border_color(ui.text_muted.opacity(0.35))
-                                                .bg(gpui::transparent_black())
-                                                .into_any_element()
-                                        };
+                        }
+                        RowKind::Heading(level) => {
+                            let level = *level;
+                            let mut head = match level {
+                                1 => div().mt_8().mb_4().pb_2(),
+                                2 => div().mt_7().mb_3().pb_2(),
+                                3 => div().mt_6().mb_3(),
+                                4 => div().mt_6().mb_2(),
+                                _ => div().mt_4().mb_2(),
+                            };
+                            if is_first {
+                                head = head.mt_0();
+                            }
+                            if is_last {
+                                head = head.mb_0();
+                            }
+                            head = head
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_start()
+                                .group("heading");
+                            head.style().refine(&style.heading);
+                            if let Some(r) = style
+                                .heading_level_styles
+                                .get(level as usize - 1)
+                                .cloned()
+                                .flatten()
+                            {
+                                head.style().refine(&gpui::StyleRefinement {
+                                    text: r,
+                                    ..Default::default()
+                                });
+                            }
+                            if level <= 2
+                                && let Some(color) = style.heading_border_color
+                            {
+                                head = head.border_b_1().border_color(color);
+                            }
+                            let anchor = div()
+                                .ml_2()
+                                .flex_shrink_0()
+                                .text_size(px(13.))
+                                .text_color(ui.text_muted.opacity(0.35))
+                                .invisible()
+                                .group_hover("heading", |s| s.visible())
+                                .child("#")
+                                .into_any_element();
+                            let src = self.buffer.line(row.line).unwrap_or("");
+                            let inner: gpui::AnyElement = match (!row.plan.revealed)
+                                .then(|| parse_image_line_multi(src))
+                                .flatten()
+                            {
+                                Some(images) => self.image_strip(&images, cx),
+                                None => {
+                                    live_line(pi, &mut paints, &entity, &colors).into_any_element()
+                                }
+                            };
+                            head.child(div().flex_1().min_w_0().child(inner))
+                                .child(anchor)
+                                .into_any_element()
+                        }
+                        RowKind::Bullet { cols }
+                        | RowKind::Ordered { cols, .. }
+                        | RowKind::Task { cols, .. } => {
+                            // Preview parity: nesting indent 24px per level,
+                            // item row flex/gap/mb/lh, preview-exact gutters.
+                            let depth = cols / 2;
+                            let indent = px(depth as f32 * 24.0);
+                            let gutter: gpui::AnyElement = match &row.plan.kind {
+                                RowKind::Task { checked, .. } => {
+                                    let checked = *checked;
+                                    let line = row.line;
+                                    let box_el = if checked {
                                         div()
-                                            .id(("live-task", line))
-                                            .w(px(22.))
-                                            .h(caret_metric_height)
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .debug_selector(|| "md-list-task-box".to_string())
+                                            .bg(colors.success)
+                                            .border_1()
+                                            .border_color(colors.success)
                                             .flex()
                                             .items_center()
-                                            .flex_shrink_0()
-                                            .child(div().child(box_el).on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _e, _w, cx| {
-                                                    this.toggle_task_at(line, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            ))
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .size(px(10.))
+                                                    .text_color(gpui::white())
+                                                    .path(Icon::Check.path()),
+                                            )
                                             .into_any_element()
-                                    }
-                                    RowKind::Ordered { number, .. } => {
-                                        let n = display_number.unwrap_or(*number);
+                                    } else {
                                         div()
-                                            .w(px(24.))
-                                            .flex()
-                                            .justify_end()
-                                            .flex_shrink_0()
-                                            .text_size(px(14.))
-                                            .font_weight(gpui::FontWeight(500.))
-                                            .pr(px(4.))
-                                            .child(format!("{n}."))
-                                            .text_color(ui.text_muted)
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .debug_selector(|| "md-list-task-box".to_string())
+                                            .border_1()
+                                            .border_color(ui.text_muted.opacity(0.35))
+                                            .bg(gpui::transparent_black())
                                             .into_any_element()
-                                    }
-                                    _ => list_bullet(caret_metric_height, base_font_size, ui.accent)
-                                        .into_any_element(),
-                                };
-                                let mut item = div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_shrink_0()
-                                    .items_start()
-                                    .gap_1()
-                                    .w_full()
-                                    .mb_2()
-                                    .line_height(rems(1.75))
-                                    .pl(indent);
-                                if is_first {
-                                    item = item.mt_2();
-                                }
-                                // 图片独占列表项时渲染成卡片（预览同款）；否则
-                                // 照常渲染文本行。`- ![](a.png)` 在预览里有图，
-                                // 实时编辑不能只画一个 `![](…)` 文本。
-                                let src_line = self.buffer.line(row.line).unwrap_or("");
-                                let body: gpui::AnyElement = match (!row.plan.revealed)
-                                    .then(|| parse_image_line_multi(src_line))
-                                    .flatten()
-                                {
-                                    Some(images) => self.image_strip(&images, cx),
-                                    None => live_line(pi, &mut paints, &entity, &colors)
-                                        .into_any_element(),
-                                };
-                                item.child(gutter)
-                                    .child(div().flex_1().w_0().min_w_0().child(body))
-                                    .into_any_element()
-                            }
-                            RowKind::Quote { .. } => {
-                                // Single quote lines are grouped above; unreachable.
-                                div()
-                                    .flex_shrink_0()
-                                    .child(live_line(pi, &mut paints, &entity, &colors))
-                                    .into_any_element()
-                            }
-                            RowKind::Setext => {
-                                // A setext underline (`===`/`---` under a heading
-                                // line): the preview consumes it into the heading,
-                                // so in rendered mode it is a small gap whose
-                                // click targets the line; revealed, it shows the
-                                // raw marker for editing.
-                                if row.plan.revealed {
+                                    };
                                     div()
+                                        .id(("live-task", line))
+                                        .w(px(22.))
+                                        .h(caret_metric_height)
+                                        .flex()
+                                        .items_center()
                                         .flex_shrink_0()
-                                        .child(live_line(pi, &mut paints, &entity, &colors))
-                                        .into_any_element()
-                                } else {
-                                    let line = row.line;
-                                    div()
-                                        .id(("live-setext", line))
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .h(px(8.))
-                                        .on_mouse_down(
+                                        .child(div().child(box_el).on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _e, window, cx| {
-                                                window.focus(&this.focus, cx);
-                                                this.edit_no_scroll(cx, |m| {
-                                                    m.move_to(line, usize::MAX, false)
-                                                });
-                                                cx.notify();
+                                            cx.listener(move |this, _e, _w, cx| {
+                                                this.toggle_task_at(line, cx);
                                                 cx.stop_propagation();
                                             }),
-                                        )
+                                        ))
                                         .into_any_element()
                                 }
+                                RowKind::Ordered { number, .. } => {
+                                    let n = display_number.unwrap_or(*number);
+                                    div()
+                                        .w(px(24.))
+                                        .flex()
+                                        .justify_end()
+                                        .flex_shrink_0()
+                                        .text_size(px(14.))
+                                        .font_weight(gpui::FontWeight(500.))
+                                        .pr(px(4.))
+                                        .child(format!("{n}."))
+                                        .text_color(ui.text_muted)
+                                        .into_any_element()
+                                }
+                                _ => list_bullet(caret_metric_height, base_font_size, ui.accent)
+                                    .into_any_element(),
+                            };
+                            let mut item = div()
+                                .flex()
+                                .flex_row()
+                                .flex_shrink_0()
+                                .items_start()
+                                .gap_1()
+                                .w_full()
+                                .mb_2()
+                                .line_height(rems(1.75))
+                                .pl(indent);
+                            if is_first {
+                                item = item.mt_2();
                             }
-                            RowKind::Math => {
-                                // Display formula: centered italic line
-                                // (Typora-style; KaTeX approx, no TeX engine).
+                            // 图片独占列表项时渲染成卡片（预览同款）；否则
+                            // 照常渲染文本行。`- ![](a.png)` 在预览里有图，
+                            // 实时编辑不能只画一个 `![](…)` 文本。
+                            let src_line = self.buffer.line(row.line).unwrap_or("");
+                            let body: gpui::AnyElement = match (!row.plan.revealed)
+                                .then(|| parse_image_line_multi(src_line))
+                                .flatten()
+                            {
+                                Some(images) => self.image_strip(&images, cx),
+                                None => {
+                                    live_line(pi, &mut paints, &entity, &colors).into_any_element()
+                                }
+                            };
+                            item.child(gutter)
+                                .child(div().flex_1().w_0().min_w_0().child(body))
+                                .into_any_element()
+                        }
+                        RowKind::Quote { .. } => {
+                            // Single quote lines are grouped above; unreachable.
+                            div()
+                                .flex_shrink_0()
+                                .child(live_line(pi, &mut paints, &entity, &colors))
+                                .into_any_element()
+                        }
+                        RowKind::Setext => {
+                            // A setext underline (`===`/`---` under a heading
+                            // line): the preview consumes it into the heading,
+                            // so in rendered mode it is a small gap whose
+                            // click targets the line; revealed, it shows the
+                            // raw marker for editing.
+                            if row.plan.revealed {
                                 div()
+                                    .flex_shrink_0()
+                                    .child(live_line(pi, &mut paints, &entity, &colors))
+                                    .into_any_element()
+                            } else {
+                                let line = row.line;
+                                div()
+                                    .id(("live-setext", line))
+                                    .flex_shrink_0()
                                     .w_full()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .justify_center()
-                                    .my_2()
-                                    .line_height(rems(1.75))
-                                    .child(live_line(pi, &mut paints, &entity, &colors))
+                                    .h(px(8.))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, window, cx| {
+                                            window.focus(&this.focus, cx);
+                                            this.edit_no_scroll(cx, |m| {
+                                                m.move_to(line, usize::MAX, false)
+                                            });
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .into_any_element()
                             }
-                            RowKind::MathDelim { .. } => {
-                                // A hidden `$$` delimiter: revealed it shows the
-                                // raw marker; otherwise a small click gap
-                                // (Setext parity) that targets the line.
-                                if row.plan.revealed {
-                                    div()
-                                        .flex_shrink_0()
-                                        .child(live_line(pi, &mut paints, &entity, &colors))
-                                        .into_any_element()
-                                } else {
-                                    let line = row.line;
-                                    div()
-                                        .id(("live-math", line))
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .h(px(8.))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _e, window, cx| {
-                                                window.focus(&this.focus, cx);
-                                                this.edit_no_scroll(cx, |m| {
-                                                    m.move_to(line, usize::MAX, false)
-                                                });
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .into_any_element()
-                                }
-                            }
-                            RowKind::Code { .. }
-                            | RowKind::Fence { .. }
-                            | RowKind::Table
-                            | RowKind::FrontMatter => {
-                                // Ungrouped source-only rows (revealed blocks,
-                                // lone fences, frontmatter): plain mono lines.
+                        }
+                        RowKind::Math => {
+                            // Display formula: centered italic line
+                            // (Typora-style; KaTeX approx, no TeX engine).
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .my_2()
+                                .line_height(rems(1.75))
+                                .child(live_line(pi, &mut paints, &entity, &colors))
+                                .into_any_element()
+                        }
+                        RowKind::MathDelim { .. } => {
+                            // A hidden `$$` delimiter: revealed it shows the
+                            // raw marker; otherwise a small click gap
+                            // (Setext parity) that targets the line.
+                            if row.plan.revealed {
                                 div()
                                     .flex_shrink_0()
                                     .child(live_line(pi, &mut paints, &entity, &colors))
                                     .into_any_element()
-                            }
-                            RowKind::Paragraph => {
-                                // Paragraphs are grouped above; unreachable
-                                // (kept as a defensive plain row).
+                            } else {
+                                let line = row.line;
                                 div()
+                                    .id(("live-math", line))
                                     .flex_shrink_0()
-                                    .child(live_line(pi, &mut paints, &entity, &colors))
+                                    .w_full()
+                                    .h(px(8.))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, window, cx| {
+                                            window.focus(&this.focus, cx);
+                                            this.edit_no_scroll(cx, |m| {
+                                                m.move_to(line, usize::MAX, false)
+                                            });
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
                                     .into_any_element()
                             }
-                        };
+                        }
+                        RowKind::Code { .. }
+                        | RowKind::Fence { .. }
+                        | RowKind::Table
+                        | RowKind::FrontMatter => {
+                            // Ungrouped source-only rows (revealed blocks,
+                            // lone fences, frontmatter): plain mono lines.
+                            div()
+                                .flex_shrink_0()
+                                .child(live_line(pi, &mut paints, &entity, &colors))
+                                .into_any_element()
+                        }
+                        RowKind::Paragraph => {
+                            // Paragraphs are grouped above; unreachable
+                            // (kept as a defensive plain row).
+                            div()
+                                .flex_shrink_0()
+                                .child(live_line(pi, &mut paints, &entity, &colors))
+                                .into_any_element()
+                        }
+                    };
                     if row.line == cursor.line {
                         caret_el_ix = Some(row_els.len());
                     }
@@ -8076,28 +8218,7 @@ impl Render for LiveMarkdownView {
             (Vec::new(), None)
         };
 
-        // Status strip (Typora status-bar parity): cursor + counts + outline toggle.
-        // Full-document char counting is O(n) per frame: cache on
-        // (text_version, selection), recompute only when either changes.
-        let stat_version = self.buffer.text_version();
-        let stat_sel = self.buffer.selection();
-        let (stat_chars, stat_lines, sel_chars) = match &self.stat_cache {
-            Some((v, sel, chars, lines, sel_chars)) if *v == stat_version && *sel == stat_sel => {
-                (*chars, *lines, *sel_chars)
-            }
-            _ => {
-                let mut chars = 0usize;
-                for line in self.buffer.lines() {
-                    chars += line.chars().filter(|c| !c.is_whitespace()).count();
-                }
-                let lines = self.buffer.lines().len();
-                let sel_chars = self
-                    .selected_source_text()
-                    .map(|t| t.chars().filter(|c| !c.is_whitespace()).count());
-                self.stat_cache = Some((stat_version, stat_sel, chars, lines, sel_chars));
-                (chars, lines, sel_chars)
-            }
-        };
+        let (stat_chars, stat_lines, sel_chars) = self.status_bar_counts();
         let show_outline = self.show_outline;
         let show_source = self.show_source;
         let status = div()
@@ -8558,6 +8679,91 @@ fn wide_row(el: gpui::AnyElement) -> gpui::AnyElement {
         .debug_selector(|| "live-wide-row".into())
         .child(el)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod mermaid_window_tests {
+    use super::*;
+
+    /// 回归：**只有视口内的 mermaid 块才允许渲染**。
+    ///
+    /// 旧实现每帧对所有块（含视口外）调 `ensure`，而缓存会把上一帧 ensure
+    /// 到的块整批保留——于是打开一篇 16 张图的文档 = 16 张栅格纹理常驻
+    /// （实测 180–340 MB），而且关掉标签后要等 atlas 淘汰才回落。
+    #[test]
+    fn only_visible_mermaid_blocks_are_rendered() {
+        // 造一篇 30 个 mermaid 栅栏、每块之间夹正文的文档。
+        let mut doc = String::new();
+        for i in 0..30 {
+            doc.push_str(&format!(
+                "段落 {i}\n\n```mermaid\nflowchart LR\n  A{i}[节点] --> B{i}\n```\n\n"
+            ));
+        }
+        let lines: Vec<Line> = crate::editor::markdown_live::model::lines_from_text(&doc);
+        let rows = crate::editor::markdown_live::reveal::plan_document(
+            &lines,
+            Reveal {
+                cursor: Pos::new(0, 0),
+                selection: None,
+                focused: false,
+                read_only: false,
+                ..Default::default()
+            },
+        );
+        let planned: Vec<Rc<PlannedRow>> = rows.into_iter().map(Rc::new).collect();
+        let geometry = PlanGeometry::build_owned(&planned, &lines);
+        assert!(
+            geometry.mermaid_blocks.len() >= 30,
+            "expected every fence to be discovered, got {}",
+            geometry.mermaid_blocks.len()
+        );
+
+        // 非虚拟化（小文档）：全部都算可见。
+        for block in &geometry.mermaid_blocks {
+            assert!(mermaid_block_in_window(&geometry, block, None));
+        }
+
+        // 只有第一块自己所在的组在窗口内：远端那些块必须被排除。
+        let first = &geometry.mermaid_blocks[0];
+        let last = geometry.mermaid_blocks.last().unwrap();
+        let first_group = geometry.group_of_row[first.code_rows[0]] as usize;
+        assert!(
+            mermaid_block_in_window(&geometry, first, Some((first_group, first_group))),
+            "the block inside the window must be rendered"
+        );
+        assert!(
+            !mermaid_block_in_window(&geometry, last, Some((0, 0))),
+            "a block far below the window must not be rendered"
+        );
+
+        // 空窗口（v_lo > v_hi，滚动回弹的边界）不渲染任何块，不 panic。
+        assert!(!mermaid_block_in_window(&geometry, first, Some((3, 1))));
+    }
+}
+
+#[cfg(test)]
+mod virtualize_gate_tests {
+    use super::*;
+
+    /// 回归：**组少不等于文档小**。
+    ///
+    /// 一个代码栅栏、一张表格都只是一个 group，却能装下上万行。旧判据只看
+    /// group 数，于是「以长代码块为主的文档」会被判定成小文档、每帧整篇
+    /// 建元素——实测一帧 50 万个图元，把 gpui 的实例缓冲顶到 128 MB 常驻。
+    #[test]
+    fn long_code_fence_does_not_disable_virtualization() {
+        // 小文档：照旧整篇渲染。
+        assert!(renders_whole_document(50, 300));
+        assert!(renders_whole_document(0, 0));
+        // 组很少但行很多：必须虚拟化。
+        assert!(!renders_whole_document(50, 20_000));
+        assert!(!renders_whole_document(1, VIRTUALIZE_ROWS + 1));
+        // 边界：正好在闸门上仍然整篇渲染，多一行就虚拟化。
+        assert!(renders_whole_document(50, VIRTUALIZE_ROWS));
+        assert!(!renders_whole_document(50, VIRTUALIZE_ROWS + 1));
+        // 组很多、行不多：没必要整篇渲染，交给虚拟化。
+        assert!(!renders_whole_document(VIRTUALIZE_GROUPS + 1, 500));
+    }
 }
 
 #[cfg(test)]
@@ -13202,6 +13408,95 @@ mod perf_diagnostics {
                  full_plan={plan_ms:8.3}ms edit={edit_ms:6.3}ms \
                  geometry={geo_ms:7.3}ms incr_classify={incr_classify_ms:6.3}ms \
                  (reproc={repro})"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod status_bar_tests {
+    use super::*;
+
+    struct Host(gpui::Entity<LiveMarkdownView>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    /// 增量字数必须与整篇重算**逐字相等**，并在一次击键后保持增量口径。
+    ///
+    /// 旧实现每帧遍历整篇文档数非空白字符（20k 行 ≈ 25 万字符，实测 1.4 ms
+    /// 每帧）；现在按行记账、只重算脏行。这里既验证正确性（增量 == 全量），
+    /// 也用分配口径证明一次击键不再付全文档的代价。
+    #[gpui::test]
+    fn status_bar_counts_match_full_recount(cx: &mut gpui::TestAppContext) {
+        use crate::utils::alloc_probe::AllocObserver;
+
+        fn doc(lines: usize) -> String {
+            let mut out = String::new();
+            for i in 0..lines {
+                out.push_str(&format!("plain line {i} with 中文 filler text\n"));
+                if i % 7 == 0 {
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        fn naive(text: &str) -> usize {
+            text.chars().filter(|c| !c.is_whitespace()).count()
+        }
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+
+        for lines in [200usize, 20_000] {
+            let text = doc(lines);
+            let (host, cx2) = cx
+                .add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(&text, cx))));
+            let view = host.read_with(cx2, |h, _| h.0.clone());
+            view.update(cx2, |v, _| {
+                let (chars, count_lines, sel) = v.status_bar_counts();
+                assert_eq!(chars, naive(&text), "initial recount diverged");
+                assert_eq!(count_lines, v.buffer.lines().len());
+                assert_eq!(sel, None);
+            });
+
+            // 一串编辑：插入 / 退格 / 换行，每一步都要与全量重算一致。
+            for step in 0..24 {
+                view.update(cx2, |v, cx| match step % 4 {
+                    0 => v.insert_text_for_bench("x", cx),
+                    1 => v.insert_text_for_bench("多行", cx),
+                    2 => v.backspace_for_bench(cx),
+                    _ => v.insert_text_for_bench("\n", cx),
+                });
+                view.update(cx2, |v, _| {
+                    let (chars, count_lines, _) = v.status_bar_counts();
+                    assert_eq!(
+                        chars,
+                        naive(&v.buffer.text()),
+                        "incremental recount diverged at step {step}"
+                    );
+                    assert_eq!(count_lines, v.buffer.lines().len());
+                });
+            }
+
+            // 一次击键后的重新计数必须是零分配增量路径：只读脏行、原地改
+            // `line_chars`。这里钉的是「不要为了计数而构造中间字符串/Vec」。
+            view.update(cx2, |v, cx| v.insert_text_for_bench("x", cx));
+            let (_, incr) = AllocObserver::scope(|| {
+                view.update(cx2, |v, _| {
+                    let _ = v.status_bar_counts();
+                });
+            });
+            assert!(
+                incr.bytes < 1024,
+                "recounting after a keystroke allocated {} bytes ({} allocations) \
+                 on a {lines}-line document",
+                incr.bytes,
+                incr.allocations
             );
         }
     }

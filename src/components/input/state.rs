@@ -1923,6 +1923,72 @@ impl InputState {
         self.text == other
     }
 
+    /// 文本在**忽略所有 `\r` 字节**后是否与 `other` 相等，且不复制文档。
+    ///
+    /// live markdown 标签的模型口径（`markdown_live::model::split_lines` 剥掉
+    /// 所有 `\r`），而磁盘基线保留原始行尾——两者比较时必须忽略 `\r`，
+    /// 否则 Windows 上 CRLF 的 md 文件「打开即已修改」。
+    ///
+    /// 语义与 `text.replace('\r', "") == other.replace('\r', "")` 完全一致，
+    /// 但**不构造任何 `String`**：旧实现两侧各 `replace` 一次，720 KB 文档
+    /// 实测分配 2.8 MB / 18 次，而这条路径每次击键（脏检查）都会走到。
+    ///
+    /// 实现见 [`Self::rope_eq_ignoring_cr`]，与模型层
+    /// [`crate::editor::eq_ignoring_cr`] 共用同一套游标判据。
+    #[inline]
+    pub fn text_eq_ignoring_cr(&self, other: &str) -> bool {
+        Self::rope_eq_ignoring_cr(&self.text, other)
+    }
+
+    /// [`Self::text_eq_ignoring_cr`] 的 `Rope` 版本（测试与其它持有裸
+    /// `Rope` 的调用方共用）。
+    ///
+    /// 按 ropey 的 chunk 迭代推进：`\r` 在正常文本里稀疏，所以对每个 chunk
+    /// 只做「找下一个 `\r`」+ 切片比较（内联成 `memcmp`）。两侧游标只前进，
+    /// 每个字节至多被扫一次；`other` 侧的下一个 `\r` 位置要缓存，否则在
+    /// 「一侧完全没有 `\r`」时会退化成 O(n²)。
+    pub fn rope_eq_ignoring_cr(rope: &Rope, other: &str) -> bool {
+        // 快路径：完全一致时连 chunk 都不用取。
+        if rope.len() == other.len() && rope == other {
+            return true;
+        }
+        let other = other.as_bytes();
+        let mut oi = 0usize;
+        let mut next_o: Option<usize> = None;
+        for chunk in rope.chunks() {
+            let mut c = chunk.as_bytes();
+            while !c.is_empty() {
+                // 两侧跳过此刻连续的 `\r`。
+                while oi < other.len() && other[oi] == b'\r' {
+                    oi += 1;
+                }
+                let lead = c.iter().take_while(|&&b| b == b'\r').count();
+                c = &c[lead..];
+                if c.is_empty() {
+                    break;
+                }
+                if oi == other.len() {
+                    return false;
+                }
+                // 各自到下一个 `\r` 的段长，取短的一段整体比较。
+                let cn = memchr::memchr(b'\r', c).unwrap_or(c.len());
+                if next_o.is_none_or(|k| k < oi) {
+                    next_o =
+                        Some(memchr::memchr(b'\r', &other[oi..]).map_or(other.len(), |k| oi + k));
+                }
+                let on = next_o.unwrap_or(other.len()).saturating_sub(oi).max(1);
+                let n = cn.min(on);
+                if c[..n] != other[oi..oi + n] {
+                    return false;
+                }
+                c = &c[n..];
+                oi += n;
+            }
+        }
+        // `other` 侧剩余必须只有 `\r`。
+        other[oi..].iter().all(|&b| b == b'\r')
+    }
+
     /// Return the text [`Rope`] of the input field.
     pub fn text(&self) -> &Rope {
         &self.text

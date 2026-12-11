@@ -115,8 +115,24 @@ enum Slot {
 /// 只拿得到 `&mut App`，拿不到自己的 `Context`，无法在那里 `cx.spawn`；
 /// 独立实体既能在渲染期更新，也能在加载完成后 `notify`，视图通过
 /// `cx.observe` 收到重绘通知。
+/// 解码后位图的**总显存**预算。
+///
+/// 缓存本身是「本文档引用过的每张图」，没有这个上限时它会一直长：长文档 +
+/// 远程图 + 多次滚动就能把几十张 26 MB 的纹理同时留在显存里（实测一个
+/// 5K 窗口下 GPU 分类可以吃掉几百 MB，而 Rust 堆只有几十 MB）。
+///
+/// 淘汰策略见 [`ImageCache::enforce_budget`]：只丢**当前没人引用**的条目
+/// （`Arc::strong_count == 1`），所以屏幕上正在显示的图永远不会被丢，
+/// 不会造成「每帧重新解码」的抖动。
+const MAX_CACHED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+
 pub(crate) struct ImageCache {
     slots: HashMap<String, Slot>,
+    /// 每个 key 最近一次被 `slot()` 访问的序号，淘汰时取最小的（近似 LRU）。
+    /// 与 `slots` 分开存：`Slot` 的三个变体都只有自己的字段，加一个字段进去
+    /// 会让每个变体都变胖。
+    usage: HashMap<String, u64>,
+    tick: u64,
 }
 
 impl Default for ImageCache {
@@ -129,6 +145,58 @@ impl ImageCache {
     pub(crate) fn new() -> Self {
         Self {
             slots: HashMap::new(),
+            usage: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    /// 当前缓存里解码位图的估算字节数（按 `w * h * 4` 计，与 GPU 侧同口径）。
+    pub(crate) fn cached_bytes(&self) -> u64 {
+        self.slots
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Ready { size, .. } => Some(*size),
+                _ => None,
+            })
+            .map(|(w, h)| (w as u64) * (h as u64) * 4)
+            .sum()
+    }
+
+    /// 超出预算时按「最久未用且当前无人引用」淘汰，直到回到预算内。
+    ///
+    /// 关键约束：**跳过 `Arc::strong_count > 1` 的条目**。那些正被某一帧的
+    /// `SlotState::Ready(Arc<Image>)` 持有（屏幕上正在画），丢掉它们会让下一帧
+    /// 重新解码，把内存问题换成卡顿问题。
+    pub(crate) fn enforce_budget(&mut self) {
+        let mut total = self.cached_bytes();
+        if total <= MAX_CACHED_IMAGE_BYTES {
+            return;
+        }
+        // 候选：Ready、且只剩缓存自己一个引用，按 usage 升序。
+        let mut candidates: Vec<(u64, String, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(key, slot)| match slot {
+                Slot::Ready { image, size, .. } if Arc::strong_count(image) == 1 => {
+                    let bytes = (size.0 as u64) * (size.1 as u64) * 4;
+                    Some((
+                        self.usage.get(key).copied().unwrap_or(0),
+                        key.clone(),
+                        bytes,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(used, _, _)| *used);
+        for (_, key, bytes) in candidates {
+            if total <= MAX_CACHED_IMAGE_BYTES {
+                break;
+            }
+            if self.slots.remove(&key).is_some() {
+                self.usage.remove(&key);
+                total = total.saturating_sub(bytes);
+            }
         }
     }
 
@@ -138,6 +206,7 @@ impl ImageCache {
             return;
         }
         self.slots.clear();
+        self.usage.clear();
         cx.notify();
     }
 
@@ -163,6 +232,8 @@ impl ImageCache {
             return SlotState::Unsupported;
         };
         let key = source.cache_key();
+        self.tick = self.tick.wrapping_add(1);
+        self.usage.insert(key.clone(), self.tick);
         match source {
             ImageSource::Local(path) => self.local_slot(key, path, cx),
             ImageSource::Remote(url) => self.remote_slot(key, url, cx),
@@ -248,6 +319,7 @@ impl ImageCache {
                             },
                         };
                         cache.slots.insert(key_for_write, slot);
+                        cache.enforce_budget();
                         cx.notify();
                     }
                 });
@@ -621,6 +693,120 @@ fn remote_decode_path(url: &str) -> PathBuf {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// 缓存超预算时按「最久未用」淘汰，且**绝不**淘汰仍被外部持有的条目。
+    ///
+    /// 旧行为：`slots` 只增不减，本文档引用过的每张图都常驻显存。
+    #[test]
+    fn image_cache_evicts_least_recently_used_over_budget() {
+        let image = || {
+            Arc::new(gpui::Image::from_bytes(
+                crate::editor::image_viewer::test_png_format(),
+                Vec::new(),
+            ))
+        };
+        // 8192×4096×4 = 128 MiB，两张就超预算。
+        let big = (8192u32, 4096u32);
+        let mut cache = ImageCache::new();
+        for (i, key) in ["a", "b"].iter().enumerate() {
+            cache.slots.insert(
+                (*key).to_string(),
+                Slot::Ready {
+                    image: image(),
+                    size: big,
+                    stamp: None,
+                },
+            );
+            cache.usage.insert((*key).to_string(), i as u64 + 1);
+        }
+        assert_eq!(cache.cached_bytes(), 256 * 1024 * 1024);
+
+        cache.enforce_budget();
+
+        assert!(
+            cache.cached_bytes() <= MAX_CACHED_IMAGE_BYTES,
+            "budget not enforced: {} bytes",
+            cache.cached_bytes()
+        );
+        assert!(cache.slots.contains_key("b"), "newest entry must survive");
+        assert!(
+            !cache.slots.contains_key("a"),
+            "oldest entry must be evicted"
+        );
+
+        // 屏幕正在显示的那张（外部还持有 Arc）不得被淘汰，否则每帧重新解码。
+        let mut cache = ImageCache::new();
+        let in_use = image();
+        let held = in_use.clone();
+        cache.slots.insert(
+            "on-screen".to_string(),
+            Slot::Ready {
+                image: in_use,
+                size: big,
+                stamp: None,
+            },
+        );
+        cache.usage.insert("on-screen".to_string(), 0);
+        cache.slots.insert(
+            "offscreen".to_string(),
+            Slot::Ready {
+                image: image(),
+                size: big,
+                stamp: None,
+            },
+        );
+        cache.usage.insert("offscreen".to_string(), 1);
+        cache.enforce_budget();
+        assert!(
+            cache.slots.contains_key("on-screen"),
+            "an entry referenced by a live frame must not be evicted"
+        );
+        drop(held);
+    }
+
+    /// 超大位图必须缩到展示所需面积再交给 gpui，而不是按原尺寸上传显存。
+    ///
+    /// 旧行为把解码尺寸原样交给 gpui：6000×4000 的图 = 96 MB BGRA 纹理，
+    /// 常驻且不随窗口缩小释放。这里验「缩到上限内」与「长宽比保持」。
+    #[test]
+    fn oversized_bitmap_is_downscaled_to_raster_cap() {
+        let cap = crate::editor::image_viewer::max_raster_edge_for_test();
+        // 体积小但解出来 12 M 像素：最容易绕过字节上限的一类素材。
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(4000, 3000, image::Rgb([10, 20, 30]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+        let (_, (w, h)) = crate::editor::image_viewer::load_image_from_bytes(
+            &png,
+            std::path::Path::new("big.png"),
+        )
+        .expect("loads");
+        assert!(
+            w <= cap && h <= cap,
+            "bitmap not downscaled: {w}x{h} (cap {cap})"
+        );
+        let ratio = w as f64 / h as f64;
+        assert!(
+            (ratio - 4.0 / 3.0).abs() < 0.02,
+            "aspect ratio drifted: {ratio}"
+        );
+    }
+
+    /// 小图不得被无谓重编码（保持原始字节、原始格式）。
+    #[test]
+    fn small_bitmap_keeps_original_bytes() {
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(64, 48, image::Rgb([1, 2, 3]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+        let (image, (w, h)) = crate::editor::image_viewer::load_image_from_bytes(
+            &png,
+            std::path::Path::new("small.png"),
+        )
+        .expect("loads");
+        assert_eq!((w, h), (64, 48));
+        assert_eq!(image.bytes(), png.as_slice(), "small image was re-encoded");
+    }
 
     fn doc_dir() -> PathBuf {
         if cfg!(windows) {
