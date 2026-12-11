@@ -337,9 +337,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d25f
 ] }
 mach2 = "0.4"
 
-# [patch."https://github.com/zed-industries/zed.git"]
-# gpui = { path = "../zed/crates/gpui" }
-# gpui_macos = { path = "../zed/crates/gpui_macos" }
+# 本地 gpui 补丁见文件末尾的 `[patch."https://github.com/zed-industries/zed.git"]`。
 
 [dev-dependencies]
 # 主包的单测用 `crate::utils::alloc_probe::AllocObserver` 量分配，而该模块
@@ -437,3 +435,32 @@ codegen-units = 1
 # 调试符号不随产物分发（体积明显变小）。代价是崩溃栈只有地址；需要符号化时
 # 用 `cargo build --release` 重编一次带 debuginfo 的版本，或临时注释本行。
 strip = "debuginfo"
+
+# 本地 gpui 补丁：把 Metal 后端的显存占用压下来。
+#
+# 起因：5K 窗口下 GUI 进程的 phys_footprint 能到 1 GB，而 Rust 堆只有几十 MB
+# （`vmmap` 里 IOAccelerator + IOAccelerator (graphics) + IOSurface 占九成）。
+# 两处改动都在 `gpui_apple/src/metal_renderer.rs`：
+#
+# 1. `InstanceBufferPool::release` 会在连续几帧「远没用满」后把池子缩回小尺寸。
+#    上游只有 `grow()`（2 MB 起步、翻倍、上限 256 MB），一次尖峰之后进程会
+#    永久占着 128 MB × N 块 —— 实测 4 块常驻。
+# 2. 路径栅格化的窗口尺寸中间纹理改成「第一次真要画路径时」才分配。
+#    上游每次 resize 都无条件建一张窗口大小的 BGRA 纹理（5K 下 68 MB）。
+#
+# `../zed-pinned` 是 zed 在 rev d25fa01 的 `crates/` 拷贝（不含 .git，约 90 MB）。
+# 十二个 crate 全部指向本地：只 patch 其中几个会让同一个 crate 同时存在
+# git 版和 path 版两份，类型对不上。
+[patch."https://github.com/zed-industries/zed.git"]
+collections = { path = "../zed-pinned/crates/collections" }
+gpui = { path = "../zed-pinned/crates/gpui" }
+gpui_apple = { path = "../zed-pinned/crates/gpui_apple" }
+gpui_macos = { path = "../zed-pinned/crates/gpui_macos" }
+gpui_platform = { path = "../zed-pinned/crates/gpui_platform" }
+gpui_shared_string = { path = "../zed-pinned/crates/gpui_shared_string" }
+gpui_util = { path = "../zed-pinned/crates/gpui_util" }
+http_client = { path = "../zed-pinned/crates/http_client" }
+refineable = { path = "../zed-pinned/crates/refineable" }
+scheduler = { path = "../zed-pinned/crates/scheduler" }
+sum_tree = { path = "../zed-pinned/crates/sum_tree" }
+ztracing = { path = "../zed-pinned/crates/ztracing" }
