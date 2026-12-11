@@ -110,7 +110,7 @@ regex = "1"
 memchr = "2"
 sha2 = "0.10"
 
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38" }
+gpui = { version = "0.3.0" }
 
 [workspace.lints.rust]
 # 故意**不设**全局 `unsafe_code`：终端的 PTY 操作天然需要 unsafe（实测
@@ -290,7 +290,7 @@ libc = "0.2"
 russh = "0.61.1"
 
 [target.'cfg(windows)'.dependencies]
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = [
+gpui = { version = "0.3.0", features = [
     "windows-manifest",
 ] }
 windows = { version = "0.52", features = [
@@ -321,23 +321,24 @@ russh = { version = "0.61.1", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies.gpui_platform]
-git = "https://github.com/zed-industries/zed.git"
-rev = "d25fa01ccd788d812f236810b71af4feff6b2e38"
+version = "0.3.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fontconfig = "0.10"
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = [
+gpui_platform = { version = "0.3.0", features = [
     "wayland",
     "x11",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = [
+gpui_platform = { version = "0.3.0", features = [
     "font-kit",
 ] }
 mach2 = "0.4"
 
-# 本地 gpui 补丁见文件末尾的 `[patch."https://github.com/zed-industries/zed.git"]`。
+# gpui 现在是独立仓库 zed-industries/gpui 的 crates.io 发布（0.3.0），不再
+# 从 zed 主仓按 rev 拉取，也没有本地 `[patch]`。此前那几处 Metal 显存补丁的
+# 现状与重做方案见 docs/GPUI_MEMORY_PATCH.md。
 
 [dev-dependencies]
 # 主包的单测用 `crate::utils::alloc_probe::AllocObserver` 量分配，而该模块
@@ -346,7 +347,7 @@ mach2 = "0.4"
 # 构建拿到它。
 support = { path = "crates/support", features = ["alloc-probe"] }
 daemon = { path = "crates/daemon", features = ["test-support"] }
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = ["test-support", "bench-support"] }
+gpui = { version = "0.3.0", features = ["test-support", "bench-support"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 
 # #[gpui::bench] 生成的代码调用 gpui_platform::current_headless_renderer，
@@ -355,12 +356,12 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 # 该依赖必须是**全平台**的：非 macOS 上 `current_headless_renderer` 返回 `None`
 # （无头渲染器只有 Metal），gpui 会跳过 present —— prepaint/paint 路径仍可测量。
 # 只在 macOS 声明会让 `cargo check --all-targets` 在 windows/linux 上直接失败。
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = [
+gpui_platform = { version = "0.3.0", features = [
     "bench-support",
 ] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d25fa01ccd788d812f236810b71af4feff6b2e38", features = [
+gpui_platform = { version = "0.3.0", features = [
     "font-kit",
 ] }
 
@@ -436,31 +437,3 @@ codegen-units = 1
 # 用 `cargo build --release` 重编一次带 debuginfo 的版本，或临时注释本行。
 strip = "debuginfo"
 
-# 本地 gpui 补丁：把 Metal 后端的显存占用压下来。
-#
-# 起因：5K 窗口下 GUI 进程的 phys_footprint 能到 1 GB，而 Rust 堆只有几十 MB
-# （`vmmap` 里 IOAccelerator + IOAccelerator (graphics) + IOSurface 占九成）。
-# 两处改动都在 `gpui_apple/src/metal_renderer.rs`：
-#
-# 1. `InstanceBufferPool::release` 会在连续几帧「远没用满」后把池子缩回小尺寸。
-#    上游只有 `grow()`（2 MB 起步、翻倍、上限 256 MB），一次尖峰之后进程会
-#    永久占着 128 MB × N 块 —— 实测 4 块常驻。
-# 2. 路径栅格化的窗口尺寸中间纹理改成「第一次真要画路径时」才分配。
-#    上游每次 resize 都无条件建一张窗口大小的 BGRA 纹理（5K 下 68 MB）。
-#
-# `../zed-pinned` 是 zed 在 rev d25fa01 的 `crates/` 拷贝（不含 .git，约 90 MB）。
-# 十二个 crate 全部指向本地：只 patch 其中几个会让同一个 crate 同时存在
-# git 版和 path 版两份，类型对不上。
-[patch."https://github.com/zed-industries/zed.git"]
-collections = { path = "../zed-pinned/crates/collections" }
-gpui = { path = "../zed-pinned/crates/gpui" }
-gpui_apple = { path = "../zed-pinned/crates/gpui_apple" }
-gpui_macos = { path = "../zed-pinned/crates/gpui_macos" }
-gpui_platform = { path = "../zed-pinned/crates/gpui_platform" }
-gpui_shared_string = { path = "../zed-pinned/crates/gpui_shared_string" }
-gpui_util = { path = "../zed-pinned/crates/gpui_util" }
-http_client = { path = "../zed-pinned/crates/http_client" }
-refineable = { path = "../zed-pinned/crates/refineable" }
-scheduler = { path = "../zed-pinned/crates/scheduler" }
-sum_tree = { path = "../zed-pinned/crates/sum_tree" }
-ztracing = { path = "../zed-pinned/crates/ztracing" }

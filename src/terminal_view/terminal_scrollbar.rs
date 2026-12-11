@@ -100,13 +100,6 @@ pub struct ScrollbarElement {
     thumb_y_override: Option<Pixels>,
 }
 
-impl IntoElement for ScrollbarElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl gpui::Element for ScrollbarElement {
     type RequestLayoutState = ();
     type PrepaintState = ();

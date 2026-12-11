@@ -116,7 +116,7 @@ impl WindowManager {
             .unwrap_or_else(|| gpui::size(gpui::px(1400.0), gpui::px(900.0)));
         let bounds = gpui::Bounds::centered(None, size, cx);
 
-        if let Err(e) = cx.open_window(
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitleBar::title_bar_options()),
@@ -157,8 +157,10 @@ impl WindowManager {
                 });
                 app_window
             },
-        ) {
-            log::error!("Failed to open DeepTerm window: {e:?}");
-        }
+        );
+        // 0.3.0 起 `open_window` 是异步的，返回 `Task<Result<WindowHandle>>`。
+        // 窗口打开失败要留痕（旧代码是 `if let Err(e)`），所以用带日志的
+        // detach 而不是静默丢弃。
+        gpui::TaskExt::detach_and_log_err(opened, cx);
     }
 }

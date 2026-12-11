@@ -121,7 +121,8 @@ fn cursor_of(state: &Entity<InputState>, cx: &mut VisualTestContext) -> usize {
 /// 而这里要验证的正是 `KeyDownEvent` 在 `on_key_down` 与绑定解析之间的
 /// 处理顺序。用 `dispatch_event` 走与真实按键相同的入口。
 fn press(cx: &mut VisualTestContext, keystroke: &str) {
-    let parsed = Keystroke::parse(keystroke).expect("击键应可解析");
+    let parsed = Keystroke::parse_with_os(keystroke, crate::keymap::default_operating_system())
+        .expect("击键应可解析");
     cx.update(|window, cx| {
         window.dispatch_event(
             KeyDownEvent {
@@ -409,7 +410,8 @@ fn press_all(cx: &mut VisualTestContext, keys: &str) {
 /// 「等重绘」的路径产生同样的结果，否则快速输入会行为不一致。
 fn press_burst(cx: &mut VisualTestContext, keys: &[&str]) {
     for key in keys {
-        let parsed = Keystroke::parse(key).expect("击键应可解析");
+        let parsed = Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+            .expect("击键应可解析");
         cx.update(|window, cx| {
             window.dispatch_event(
                 KeyDownEvent {
@@ -616,7 +618,7 @@ fn visual_delete_removes_selection(cx: &mut TestAppContext) {
     // 检查 `d` 在当前上下文下解析到哪个 action——这能区分
     // 「上下文没更新」与「handler 没生效」。
     let resolved = cx.update(|_window, cx| {
-        let mut ctx = gpui::KeyContext::new_with_defaults();
+        let mut ctx = crate::keymap::default_key_context();
         ctx.add("Input");
         ctx.add("VimControl");
         ctx.set("vim_mode", "visual");
@@ -2439,7 +2441,8 @@ fn press_char(cx: &mut VisualTestContext, state: &Entity<InputState>, ch: char) 
 /// 走拦截器路径投递一个字符（`f`/`t`/`r` 参数的正式入口）。
 fn type_char_via_interceptor(cx: &mut VisualTestContext, state: &Entity<InputState>, ch: char) {
     let source = format!("{ch}->{ch}");
-    let parsed = Keystroke::parse(&source).expect("击键应可解析");
+    let parsed = Keystroke::parse_with_os(&source, crate::keymap::default_operating_system())
+        .expect("击键应可解析");
     cx.update(|window, cx| {
         crate::components::input::state::intercept_for_test(state, &parsed, window, cx);
     });

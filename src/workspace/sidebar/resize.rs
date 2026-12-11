@@ -84,10 +84,3 @@ impl Element for SidebarResizeElement {
         });
     }
 }
-
-impl IntoElement for SidebarResizeElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}

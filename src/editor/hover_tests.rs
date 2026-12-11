@@ -12,10 +12,10 @@ use super::*;
 
 /// 与 `EditorInput` 渲染时一致的上下文栈：外层 `EditorPanel` + 内层 `Input`。
 fn editor_contexts(vim_mode: Option<&str>) -> Vec<gpui::KeyContext> {
-    let mut panel = gpui::KeyContext::new_with_defaults();
+    let mut panel = crate::keymap::default_key_context();
     panel.add("EditorPanel");
 
-    let mut input = gpui::KeyContext::new_with_defaults();
+    let mut input = crate::keymap::default_key_context();
     input.add("Input");
     match vim_mode {
         Some(mode) => {
@@ -31,7 +31,10 @@ fn editor_contexts(vim_mode: Option<&str>) -> Vec<gpui::KeyContext> {
 fn resolve(cx: &mut gpui::App, keystroke: &str, vim_mode: Option<&str>) -> Option<String> {
     let keys: Vec<gpui::Keystroke> = keystroke
         .split_whitespace()
-        .map(|key| gpui::Keystroke::parse(key).expect("击键应可解析"))
+        .map(|key| {
+            gpui::Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+                .expect("击键应可解析")
+        })
         .collect();
     let stack = editor_contexts(vim_mode);
     let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&keys, &stack);

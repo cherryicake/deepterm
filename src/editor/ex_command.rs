@@ -561,7 +561,9 @@ fn normal_keystrokes(keys: &str) -> Vec<Keystroke> {
                     _ => "",
                 };
                 if !key.is_empty() {
-                    if let Ok(keystroke) = Keystroke::parse(key) {
+                    if let Ok(keystroke) =
+                        Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+                    {
                         result.push(keystroke);
                     }
                     continue;
@@ -589,21 +591,19 @@ fn key_for_char(ch: char) -> Keystroke {
     if ch == ' ' {
         return Keystroke::parse("space").unwrap_or_default();
     }
-    if ch.is_ascii_uppercase() {
-        let mut keystroke =
-            Keystroke::parse(&ch.to_ascii_lowercase().to_string()).unwrap_or_else(|_| Keystroke {
-                key: ch.to_ascii_lowercase().to_string(),
-                ..Default::default()
-            });
-        keystroke.modifiers.shift = true;
-        keystroke.key_char = Some(ch.to_string());
-        return keystroke;
-    }
-    Keystroke::parse(&ch.to_string()).unwrap_or_else(|_| Keystroke {
-        key: ch.to_string(),
+    // 直接构造，不走 `Keystroke::parse`：0.3.0 的 `parse` 只收 `&'static str`
+    // （它要按 host OS 展开 `secondary-` 这类修饰键），而这里只是一段临时
+    // 拼接出来的单字符。语义与原实现的兜底分支一致：key 取小写、`key_char`
+    // 保留原字符、大写补 shift。
+    let mut keystroke = Keystroke {
+        key: ch.to_ascii_lowercase().to_string(),
         key_char: Some(ch.to_string()),
         ..Default::default()
-    })
+    };
+    if ch.is_ascii_uppercase() {
+        keystroke.modifiers.shift = true;
+    }
+    keystroke
 }
 
 /// 在面板关闭、焦点回到编辑器后执行 `:normal`。
@@ -732,7 +732,7 @@ fn dispatch_normal_keystrokes(
 }
 
 fn vim_key_context(input: &Entity<InputState>, cx: &App) -> Vec<gpui::KeyContext> {
-    let mut context = gpui::KeyContext::new_with_defaults();
+    let mut context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
     context.add("Input");
     if let Some(vim) = input.read(cx).vim.as_ref() {
         let mode = match vim.mode {

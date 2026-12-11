@@ -6,7 +6,7 @@ use deepterm::{
     AppWindow, NewWindow, Quit, builtin_commands::executor::init_global_executor,
     ssh_view::picker::ShowSshPicker, workspace::window_manager::WindowManager,
 };
-use gpui::{App, KeyBinding};
+use gpui::App;
 
 // 分配器：非 Windows 用 mimalloc，Windows 用系统分配器。
 //
@@ -102,9 +102,9 @@ fn main() {
                 [
                     // `secondary-` = macOS 的 ⌘ / 其他平台的 Ctrl。
                     // 写死 `cmd-` 在 Linux/Windows 上会映射到 Super 键，按 Ctrl 无效。
-                    KeyBinding::new("secondary-q", Quit, None),
-                    KeyBinding::new("secondary-k", ShowSshPicker, None),
-                    KeyBinding::new("secondary-n", NewWindow, None),
+                    deepterm::keymap::binding("secondary-q", Quit, None, cx),
+                    deepterm::keymap::binding("secondary-k", ShowSshPicker, None, cx),
+                    deepterm::keymap::binding("secondary-n", NewWindow, None, cx),
                 ],
             );
             cx.on_action(|_: &Quit, cx| {

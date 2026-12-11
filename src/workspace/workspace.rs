@@ -10,7 +10,7 @@ use gpui::{
     IntoElement, LayoutId, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
     SharedString, Style, Styled, Subscription, Window, div, px, relative,
 };
-use gpui::{EventEmitter, KeyBinding, actions, prelude::*};
+use gpui::{EventEmitter, actions, prelude::*};
 
 /// 广播输入队列 - 全局共享，用于从TerminalView发送输入到Workspace
 /// (workspace_id, panel_id, message)
@@ -135,57 +135,57 @@ pub fn init(cx: &mut App) {
         cx,
         [
             // 新建本地终端：mac ⌘L、Linux/Windows Ctrl+L
-            KeyBinding::new("secondary-l", NewLocalTerminal, None),
+            crate::keymap::binding("secondary-l", NewLocalTerminal, None, cx),
             // `secondary-` 是 gpui 的跨平台写法：macOS 映射 Command、
             // 其他平台映射 Control。写死 `cmd-` 在 Linux/Windows 上会被解析成
             // **Super/Win** 键，用户按 Ctrl 毫无反应。
-            KeyBinding::new("secondary-w", CloseSelectedPanel, None),
+            crate::keymap::binding("secondary-w", CloseSelectedPanel, None, cx),
             // 面板分屏 / 缩放。面板标题栏只在分屏后出现，这几个键让单面板时
             // 也能用键盘操作；右键菜单里的快捷键提示取自这里。
-            KeyBinding::new("secondary-d", SplitRight, None),
-            KeyBinding::new("secondary-shift-d", SplitDown, None),
-            KeyBinding::new("secondary-shift-enter", TogglePaneZoom, None),
+            crate::keymap::binding("secondary-d", SplitRight, None, cx),
+            crate::keymap::binding("secondary-shift-d", SplitDown, None, cx),
+            crate::keymap::binding("secondary-shift-enter", TogglePaneZoom, None, cx),
             // 新 tab。非 macOS 用 shift 是有意为之：那里 ctrl-t 是 shell 的
             // 输出重定向切换，不抢它。
             #[cfg(target_os = "macos")]
-            KeyBinding::new("secondary-t", NewTerminalTab, None),
+            crate::keymap::binding("secondary-t", NewTerminalTab, None, cx),
             #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("secondary-shift-t", NewTerminalTab, None),
+            crate::keymap::binding("secondary-shift-t", NewTerminalTab, None, cx),
             // 重开最近关闭的 tab：mac 用 ⇧⌘T，其他平台用 Ctrl+Alt+T
             #[cfg(target_os = "macos")]
-            KeyBinding::new("secondary-shift-t", ReopenClosedTab, None),
+            crate::keymap::binding("secondary-shift-t", ReopenClosedTab, None, cx),
             #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("secondary-alt-t", ReopenClosedTab, None),
+            crate::keymap::binding("secondary-alt-t", ReopenClosedTab, None, cx),
             // Tab 轮换：mac 用 ⇧⌘] / ⇧⌘[，其他平台用 Ctrl+PageUp/PageDown
             #[cfg(target_os = "macos")]
-            KeyBinding::new("secondary-shift-]", NextTab, None),
+            crate::keymap::binding("secondary-shift-]", NextTab, None, cx),
             #[cfg(target_os = "macos")]
-            KeyBinding::new("secondary-shift-[", PreviousTab, None),
+            crate::keymap::binding("secondary-shift-[", PreviousTab, None, cx),
             #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("secondary-pageup", PreviousTab, None),
+            crate::keymap::binding("secondary-pageup", PreviousTab, None, cx),
             #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("secondary-pagedown", NextTab, None),
+            crate::keymap::binding("secondary-pagedown", NextTab, None, cx),
             // 1..9 直接切到第 N 个 tab（0 基索引），0 键是第 10 个
-            KeyBinding::new("secondary-1", GotoTab(0), None),
-            KeyBinding::new("secondary-2", GotoTab(1), None),
-            KeyBinding::new("secondary-3", GotoTab(2), None),
-            KeyBinding::new("secondary-4", GotoTab(3), None),
-            KeyBinding::new("secondary-5", GotoTab(4), None),
-            KeyBinding::new("secondary-6", GotoTab(5), None),
-            KeyBinding::new("secondary-7", GotoTab(6), None),
-            KeyBinding::new("secondary-8", GotoTab(7), None),
-            KeyBinding::new("secondary-9", GotoTab(8), None),
+            crate::keymap::binding("secondary-1", GotoTab(0), None, cx),
+            crate::keymap::binding("secondary-2", GotoTab(1), None, cx),
+            crate::keymap::binding("secondary-3", GotoTab(2), None, cx),
+            crate::keymap::binding("secondary-4", GotoTab(3), None, cx),
+            crate::keymap::binding("secondary-5", GotoTab(4), None, cx),
+            crate::keymap::binding("secondary-6", GotoTab(5), None, cx),
+            crate::keymap::binding("secondary-7", GotoTab(6), None, cx),
+            crate::keymap::binding("secondary-8", GotoTab(7), None, cx),
+            crate::keymap::binding("secondary-9", GotoTab(8), None, cx),
             // 0 键是第 10 个 tab（与上面同源），字号复位让位给 secondary-shift-0
-            KeyBinding::new("secondary-0", GotoTab(9), None),
+            crate::keymap::binding("secondary-0", GotoTab(9), None, cx),
             // 分屏导航：secondary+alt+方向键（全平台同一写法）
-            KeyBinding::new("secondary-alt-left", FocusSplitLeft, None),
-            KeyBinding::new("secondary-alt-right", FocusSplitRight, None),
-            KeyBinding::new("secondary-alt-up", FocusSplitUp, None),
-            KeyBinding::new("secondary-alt-down", FocusSplitDown, None),
+            crate::keymap::binding("secondary-alt-left", FocusSplitLeft, None, cx),
+            crate::keymap::binding("secondary-alt-right", FocusSplitRight, None, cx),
+            crate::keymap::binding("secondary-alt-up", FocusSplitUp, None, cx),
+            crate::keymap::binding("secondary-alt-down", FocusSplitDown, None, cx),
             // 字号：secondary +/-/0（mac 是 ⌘，其他平台是 Ctrl）。
-            KeyBinding::new("secondary-+", IncreaseFontSize, None),
-            KeyBinding::new("secondary--", DecreaseFontSize, None),
-            KeyBinding::new("secondary-shift-0", ResetFontSize, None),
+            crate::keymap::binding("secondary-+", IncreaseFontSize, None, cx),
+            crate::keymap::binding("secondary--", DecreaseFontSize, None, cx),
+            crate::keymap::binding("secondary-shift-0", ResetFontSize, None, cx),
         ],
     );
 }
@@ -3419,13 +3419,6 @@ impl Element for ResizeHandlerElement {
     }
 }
 
-impl IntoElement for ResizeHandlerElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// 纯函数：这次 agent 状态变化该不该点亮 tab 的「需关注」红点。
 ///
 /// 只认 `Working → Done` 这一个**边沿**，而不是「当前是 Done」：
@@ -3465,13 +3458,17 @@ mod tests {
     /// **没有对应 ctrl 绑定**时才视为错误——那正是「用户按 Ctrl 没反应」的情形。
     #[test]
     fn code_bindings_use_secondary_not_bare_cmd() {
+        // 两种注册形式都要扫：`KeyBinding::new("...")`（gpui 0.3.0 起不再
+        // 支持 `secondary-`，只剩少数无需平台的键）与
+        // `keymap::binding("...", .., cx)`（能解析 `secondary-`）。
+        // 只认旧形式会让这个测试在迁移后静默变空转。
+        let pattern = regex::Regex::new(r#"(?:KeyBinding::new|keymap::binding)\(\s*\"([^\"]*)\""#)
+            .expect("键位正则应可编译");
         for (name, src) in source_files_with_key_bindings() {
             let mut cmd_keys = Vec::new();
             let mut ctrl_keys = Vec::new();
-            for (start, _) in src.match_indices("KeyBinding::new(\"") {
-                let rest = &src[start + "KeyBinding::new(\"".len()..];
-                let Some(end) = rest.find('"') else { continue };
-                let keys = &rest[..end];
+            for capture in pattern.captures_iter(src) {
+                let keys = capture.get(1).expect("捕获组存在").as_str();
                 if let Some(stripped) = keys.strip_prefix("cmd-") {
                     cmd_keys.push(stripped.to_string());
                 } else if let Some(stripped) = keys.strip_prefix("ctrl-") {

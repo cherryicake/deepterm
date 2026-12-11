@@ -2427,6 +2427,7 @@ mod render_tests {
         // list back from inside it would panic with a double borrow.
         for _ in 0..20 {
             cx.simulate_event(gpui::ScrollWheelEvent {
+                source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(400.), px(300.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-300.))),
                 modifiers: Default::default(),

@@ -50,7 +50,10 @@ const CONTEXT: &str = "LspMenu";
 
 /// 注册 Escape 键：菜单开着时要能一键关掉。
 pub fn init(cx: &mut App) {
-    crate::keymap::bind(cx, [gpui::KeyBinding::new("escape", Cancel, Some(CONTEXT))]);
+    crate::keymap::bind(
+        cx,
+        [crate::keymap::binding("escape", Cancel, Some(CONTEXT), cx)],
+    );
 }
 
 /// 一行条目的高度（与 `MenuItemElement` 一致，保证视觉对齐）。

@@ -6236,6 +6236,7 @@ mod tests {
             let before = t.term.lock().grid().display_offset();
             t.scroll_wheel(
                 &gpui::ScrollWheelEvent {
+                    source: gpui::ScrollSource::Pointer,
                     position: gpui::point(px(0.0), px(0.0)),
                     delta: gpui::ScrollDelta::Lines(gpui::point(0.0f32, 1.0f32)),
                     modifiers: gpui::Modifiers {

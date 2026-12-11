@@ -441,6 +441,7 @@ mod tests {
         let position = relative(15.0, 30.0);
         let point = AlacPoint::new(GridLine(1), GridCol(1));
         let event = ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position,
             // 负 delta = 向下滚（`from_scroll` 只判符号）。
             delta: gpui::ScrollDelta::Lines(gpui::point(0.0f32, -1.0f32)),

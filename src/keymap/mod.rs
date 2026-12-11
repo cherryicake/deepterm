@@ -264,7 +264,13 @@ mod tests {
             let resolve = |cx: &mut gpui::App, keystroke: &str| -> Option<String> {
                 let keys: Vec<gpui::Keystroke> = keystroke
                     .split_whitespace()
-                    .map(|key| gpui::Keystroke::parse(key).unwrap())
+                    .map(|key| {
+                        gpui::Keystroke::parse_with_os(
+                            key,
+                            crate::keymap::default_operating_system(),
+                        )
+                        .unwrap()
+                    })
                     .collect();
                 let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&keys, &stack);
                 bindings
@@ -330,12 +336,15 @@ mod tests {
     fn ex_command_context_resolves(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             init(cx);
-            let mut ex = gpui::KeyContext::new_with_defaults();
+            let mut ex = crate::keymap::default_key_context();
             ex.add("Input");
             ex.add("ExCommandLine");
             let stack = [ex];
             let resolve = |cx: &mut gpui::App, key: &str| -> Option<String> {
-                let keys = vec![gpui::Keystroke::parse(key).unwrap()];
+                let keys = vec![
+                    gpui::Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+                        .unwrap(),
+                ];
                 let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&keys, &stack);
                 bindings.first().map(|b| b.action().name().to_string())
             };
@@ -363,7 +372,7 @@ mod tests {
                 content.vim.enabled = true;
             });
             reload(cx);
-            let mut input = gpui::KeyContext::new_with_defaults();
+            let mut input = crate::keymap::default_key_context();
             input.add("Input");
             input.add("VimControl");
             input.set("vim_mode", "normal");
@@ -390,7 +399,7 @@ mod tests {
                 content.vim.enabled = true;
             });
             reload(cx);
-            let mut input = gpui::KeyContext::new_with_defaults();
+            let mut input = crate::keymap::default_key_context();
             input.add("Input");
             input.add("VimControl");
             input.set("vim_mode", "visual");
@@ -421,11 +430,11 @@ mod tests {
             init(cx);
 
             let resolve = |cx: &mut gpui::App, showing: bool, keystroke: &str| -> Option<String> {
-                let mut app_window = gpui::KeyContext::new_with_defaults();
+                let mut app_window = crate::keymap::default_key_context();
                 app_window.add("AppWindow");
-                let mut panel = gpui::KeyContext::new_with_defaults();
+                let mut panel = crate::keymap::default_key_context();
                 panel.add("EditorPanel");
-                let mut input = gpui::KeyContext::new_with_defaults();
+                let mut input = crate::keymap::default_key_context();
                 input.add("Input");
                 if showing {
                     input.add("showing_completions");
@@ -433,7 +442,13 @@ mod tests {
                 let stack = [app_window, panel, input];
                 let keys: Vec<gpui::Keystroke> = keystroke
                     .split_whitespace()
-                    .map(|key| gpui::Keystroke::parse(key).unwrap())
+                    .map(|key| {
+                        gpui::Keystroke::parse_with_os(
+                            key,
+                            crate::keymap::default_operating_system(),
+                        )
+                        .unwrap()
+                    })
                     .collect();
                 let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&keys, &stack);
                 bindings
@@ -503,7 +518,7 @@ mod tests {
 
             let resolve = |cx: &mut gpui::App| -> Option<String> {
                 // 与 `EditorInput` 在 Normal 模式下产出的上下文一致。
-                let mut context = gpui::KeyContext::new_with_defaults();
+                let mut context = crate::keymap::default_key_context();
                 context.add("Input");
                 context.add("VimControl");
                 context.set("vim_mode", "normal");
@@ -573,13 +588,13 @@ mod tests {
             };
 
             let app_window = || {
-                let mut context = gpui::KeyContext::new_with_defaults();
+                let mut context = crate::keymap::default_key_context();
                 context.add("AppWindow");
                 context
             };
             // 编辑器（Normal 模式）自己的上下文，与 `EditorInput` 产出的形状一致。
             let editor = || {
-                let mut context = gpui::KeyContext::new_with_defaults();
+                let mut context = crate::keymap::default_key_context();
                 context.add("Input");
                 context.add("VimControl");
                 context.set("vim_mode", "normal");
@@ -591,7 +606,7 @@ mod tests {
             // `NoVim` 是 `EditorInput` 对「不接受 vim 的输入框」注入的标记，
             // 与生产渲染路径一致（见 `components/input/input.rs`）。
             let find_input = || {
-                let mut context = gpui::KeyContext::new_with_defaults();
+                let mut context = crate::keymap::default_key_context();
                 context.add("Input");
                 context.add(crate::vim::NO_VIM_CONTEXT);
                 context
@@ -605,7 +620,7 @@ mod tests {
             );
 
             // 焦点落进嵌套的查找框。
-            let mut search_panel = gpui::KeyContext::new_with_defaults();
+            let mut search_panel = crate::keymap::default_key_context();
             search_panel.add("SearchPanel");
             let nested = [app_window(), editor(), search_panel, find_input()];
             // 按**前缀**排除而不是只排除 `vim::Left` 这一个动作名：后者在
@@ -640,18 +655,21 @@ mod tests {
             reload(cx);
 
             let resolve = |cx: &mut gpui::App, operator: &str, key: &str| -> Option<String> {
-                let mut app_window = gpui::KeyContext::new_with_defaults();
+                let mut app_window = crate::keymap::default_key_context();
                 app_window.add("AppWindow");
-                let mut panel = gpui::KeyContext::new_with_defaults();
+                let mut panel = crate::keymap::default_key_context();
                 panel.add("EditorPanel");
-                let mut input = gpui::KeyContext::new_with_defaults();
+                let mut input = crate::keymap::default_key_context();
                 input.add("Input");
                 input.add("VimControl");
                 input.set("vim_mode", "normal");
                 input.set("vim_operator", operator);
                 // 由外到内，与 `AppWindow` → `EditorPanel` → `EditorInput` 一致。
                 let stack = [app_window, panel, input];
-                let keys = vec![gpui::Keystroke::parse(key).unwrap()];
+                let keys = vec![
+                    gpui::Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+                        .unwrap(),
+                ];
                 let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&keys, &stack);
                 bindings
                     .first()
@@ -710,10 +728,11 @@ mod tests {
             // 模拟另一个模块（模态弹窗）注册一条键位。
             bind(
                 cx,
-                [gpui::KeyBinding::new(
+                [crate::keymap::binding(
                     "escape",
                     crate::components::modal::Cancel,
                     Some("ModalTest"),
+                    cx,
                 )],
             );
 
@@ -794,7 +813,7 @@ mod tests {
             reload(cx);
 
             // 与 `EditorInput` 在 Normal 模式下产出的上下文一致。
-            let mut context = gpui::KeyContext::new_with_defaults();
+            let mut context = crate::keymap::default_key_context();
             context.add("Input");
             context.add("VimControl");
             context.set("vim_mode", "normal");
@@ -807,7 +826,10 @@ mod tests {
             let resolve = |cx: &mut gpui::App, keys: &str| -> Option<String> {
                 let strokes: Vec<gpui::Keystroke> = keys
                     .split_whitespace()
-                    .map(|k| gpui::Keystroke::parse(k).unwrap())
+                    .map(|k| {
+                        gpui::Keystroke::parse_with_os(k, crate::keymap::default_operating_system())
+                            .unwrap()
+                    })
                     .collect();
                 let (matched, _pending) = cx
                     .key_bindings()
@@ -866,4 +888,87 @@ mod tests {
             );
         });
     }
+}
+
+/// 是否按下了「语义上的 secondary 修饰键」（macOS 的 Cmd / 其余平台的 Ctrl）。
+///
+/// gpui 0.3.0 把 `Modifiers::secondary` 改成了 `secondary(&App)`（它要按
+/// host OS 判定）。DeepTerm 是原生构建，`cfg!` 与 `app.platform_info().is_mac()`
+/// 在这里完全等价，用 `cfg!` 就不必让「只判一下修饰键」的键盘处理、纯函数
+/// 和单测都层层传 `&App`。
+/// 只按下 secondary 修饰键的 [`gpui::Modifiers`]（`secondary_key` 的本地版）。
+///
+/// 仅测试使用（正式代码走 `binding()`）。
+///
+/// 0.3.0 的 `Modifiers::secondary_key(cx)` 需要 `&App`，而纯 `#[test]` 里
+/// 拿不到 App；原生构建下这个组合就是确定值，直接构造即可。
+#[cfg(test)]
+pub(crate) fn secondary_modifiers() -> gpui::Modifiers {
+    let mut modifiers = gpui::Modifiers::default();
+    if cfg!(target_os = "macos") {
+        modifiers.platform = true;
+    } else {
+        modifiers.control = true;
+    }
+    modifiers
+}
+
+pub(crate) fn is_secondary(modifiers: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+/// 当前编译目标对应的 [`gpui::OperatingSystem`]。
+///
+/// gpui 0.3.0 的 `KeyContext::new_with_defaults` / `Modifiers::secondary_key`
+/// 需要显式传入宿主 OS（它们不再在内部用 `cfg!` 猜）。原生构建下编译目标
+/// 就是宿主，所以这里用 `cfg!` 直接给出。
+pub(crate) fn default_operating_system() -> gpui::OperatingSystem {
+    if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else {
+        gpui::OperatingSystem::Linux
+    }
+}
+
+/// 带默认条目的空 `KeyContext`（仅测试使用）。
+#[cfg(test)]
+pub(crate) fn default_key_context() -> gpui::KeyContext {
+    gpui::KeyContext::new_with_defaults(default_operating_system())
+}
+
+/// 构造一条静态键位绑定，**允许 `secondary-` 前缀**。
+///
+/// gpui 0.3.0 把 `KeyBinding::new` 收紧成「用 `Keystroke::parse` 解析、且只收
+/// `&'static str`」，而 `secondary-` 必须知道宿主 OS 才能展开成 cmd / ctrl，
+/// 于是 `new` 对它会直接 panic（`InvalidKeystrokeError { keystroke: "secondary-c" }`）。
+/// `KeyBinding::load` 带 `&App`，能拿到 `platform_info().os`。
+///
+/// 我们全仓库有几十条 `secondary-` 绑定（mac ⌘ / 其它平台 Ctrl），统一走这个
+/// 包装层，调用点不必各自判断平台。
+pub fn binding<A: gpui::Action>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+    cx: &gpui::App,
+) -> gpui::KeyBinding {
+    let context_predicate = context.map(|context| {
+        std::rc::Rc::new(
+            gpui::KeyBindingContextPredicate::parse(context).expect("上下文谓词应可解析"),
+        )
+    });
+    gpui::KeyBinding::load(
+        keystrokes,
+        Box::new(action),
+        context_predicate,
+        false,
+        None,
+        cx,
+    )
+    .expect("键序列应可解析")
 }

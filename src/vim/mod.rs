@@ -204,7 +204,7 @@ mod tests {
     use super::*;
 
     fn context_of(state: &VimState) -> KeyContext {
-        let mut context = KeyContext::new_with_defaults();
+        let mut context = crate::keymap::default_key_context();
         context.add("Input");
         state.extend_key_context(&mut context);
         context

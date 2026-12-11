@@ -14,8 +14,8 @@ use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::vte::ansi::CursorShape as AlacCursorShape;
 use gpui::{
     Bounds, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Font, FontStyle,
-    FontWeight, GlobalElementId, Hsla, IntoElement, LayoutId, MouseButton, MouseUpEvent, Pixels,
-    Point, Style, TextRun, TextStyle, WhiteSpace, Window, fill, point, px, size,
+    FontWeight, GlobalElementId, Hsla, LayoutId, MouseButton, MouseUpEvent, Pixels, Point, Style,
+    TextRun, TextStyle, WhiteSpace, Window, fill, point, px, size,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -1500,14 +1500,6 @@ impl TerminalElement {
             cursor_thickness: cursor_thickness(cell_width),
             cursor_color,
         })
-    }
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

@@ -92,7 +92,14 @@ Metal 在命令缓冲完成前会持有资源引用，所以在 completion handl
 两处消费方（`draw_paths_to_intermediate` / `draw_paths_to_intermediate_msaa`）在纹理
 缺失时返回「本批没画」而不是让整帧 `Err`——尺寸为 0 的边界情况下宁可少画一批。
 
-## 落地方式
+## 落地方式（已迁移，见文末「2026-12-11：gpui 独立成仓」一节）
+
+下面这段是**旧**接入方式（patch 指向本地 zed 拷贝）。gpui 独立成仓库并按
+`0.3.0` 发布到 crates.io 之后，依赖已改为 `gpui = "0.3.0"`，本地的
+`../zed-pinned` 与 `[patch]` 都已移除——**因此下面三处补丁当前不在产物里**。
+重新落地的方案见文末。
+
+
 
 `../zed-pinned` 是 zed 在 rev `d25fa01ccd788d812f236810b71af4feff6b2e38` 的
 `crates/` + `assets/` + 根 `Cargo.toml`/`Cargo.lock` 拷贝（去掉 `.git`，约 90 MB）。
@@ -179,3 +186,46 @@ cp -R "$CK"/.cargo "$CK"/crates "$CK"/assets "$D/"
 定期把存活 tile 拷进新页、丢掉整页都过期的旧页。像素拷贝与 tile 坐标重写都在
 `metal_atlas.rs` 里，但需要处理每个 `AtlasTile` 的 id 变化（sprite 实例里存的是
 texture id + tile 坐标），改动面比上面两处大得多，因此这一轮没有做。
+
+## 2026-12-11：gpui 独立成仓，依赖已升级到 0.3.0
+
+`gpui` 不再住在 zed 主仓，而是独立仓库 `zed-industries/gpui`，并以 `0.3.0`
+发布到 crates.io（tag `v0.3.0`，2026-12-09）。DeepTerm 的依赖已从
+`git = zed.git, rev = d25fa01`（2026-10-21）改为 `version = "0.3.0"`，
+`[patch]` 与 `../zed-pinned` 已删除。
+
+### 迁移中修掉的 API 变化（38 处编译错误 + 55 处测试错误）
+
+| 变化 | 处理 |
+|---|---|
+| `impl<T: Element> IntoElement for T` 成为 blanket impl | 删掉 11 处平凡的 `impl IntoElement for X` |
+| `Path<Pixels>` → `Path`（且变成不透明类型，没有 `bounds`） | 去掉泛型参数；`powerline` 让 `push_outline` 返回自己写出点集的包围盒 |
+| `Modifiers::secondary` / `secondary_key` 需要 `&App` | 新增 `keymap::is_secondary` / `secondary_modifiers`（原生构建下 `cfg!` 等价） |
+| `KeyContext::new_with_defaults` 需要 `OperatingSystem` | 新增 `keymap::default_operating_system` / `default_key_context` |
+| `Keystroke::parse` 只收 `&'static str`；`secondary-` 需 OS | 新增 `keymap::binding()`（走 `KeyBinding::load`，能解析 `secondary-`），67 处绑定改用它；动态字符串走 `parse_with_os` |
+| `App::open_window` 返回 `Task<Result<WindowHandle>>` | 改为 `TaskExt::detach_and_log_err(opened, cx)` |
+| `ScrollEvent` 新增 `source` 字段 | 测试里的字面量补 `ScrollSource::Pointer` |
+
+验收：`cargo test --lib` 1757 passed / 0 failed；fmt 干净；clippy 回到既有基线；
+release 构建通过，安装后启动 footprint 约 110 MB。
+
+### 三处补丁的现状
+
+上游 0.3.0 **已经自带字形 atlas 淘汰**（`gpui/src/window.rs` 里的
+`last_used_frame` / `max_last_used_frame` / `max_inactive_bytes` +
+`remove_where`），所以本文件前述的「按页淘汰」补丁**不再需要**。
+
+仍然缺的两处：
+
+1. `InstanceBufferPool` 依旧只有 `grow()`，`release()` 无条件塞回池子
+   （`gpui_platform_apple/src/metal_renderer.rs`）——一次大帧之后会长期占着
+   128 MB × N。注：应用侧的虚拟化闸门修好之后，实测大帧已消失
+   （`grow` 只到 4 MiB），所以这项属于防御性。
+2. `SMOOTH_SVG_SCALE_FACTOR = 2` 未变（应用侧的 mermaid 封顶已按 2× 折算）。
+
+若要把这两项重新落地，需要把 `gpui 0.3.0` 的源码拷贝到同级目录（例如
+`../gpui-pinned`，由 `cargo vendor` 或从 crates.io 解包），在
+`[patch.crates-io]` 下指向它，再按本文件的思路改：
+`InstanceBuffer` 记 `written`、`release` 加上限与缩回；`maximum_drawable_count`
+按需下调。注意 `gpui_platform_apple` 现在是 **objc2** 绑定（不再是 `metal`
+crate），这两处改动的代码形态与旧补丁不同。

@@ -14578,6 +14578,7 @@ mod hscroll_and_wide_tests {
         // （`restrict_scroll_to_axis` 的全部意义）。指针必须落在**窗口内**：
         // 表格高度是内容高度（远超视口），`grid.center()` 会落到窗口外、命中失败。
         vc.simulate_event(gpui::ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position: point(grid.center().x, grid.top() + px(20.)),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
             modifiers: gpui::Modifiers::none(),
@@ -14639,12 +14640,14 @@ mod hscroll_and_wide_tests {
         // 模拟触控板横扫：x 主导，但带一点 y（真实手势不可能完全笔直）。
         let at = point(content.center().x, content.top() + px(40.));
         vc.simulate_event(gpui::ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position: at,
             delta: gpui::ScrollDelta::Pixels(point(px(-30.), px(-3.))),
             modifiers: gpui::Modifiers::none(),
             touch_phase: gpui::TouchPhase::Started,
         });
         vc.simulate_event(gpui::ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position: at,
             delta: gpui::ScrollDelta::Pixels(point(px(-60.), px(-4.))),
             modifiers: gpui::Modifiers::none(),
@@ -14680,6 +14683,7 @@ mod hscroll_and_wide_tests {
 
         let at = point(content.center().x, content.top() + px(40.));
         vc.simulate_event(gpui::ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position: at,
             delta: gpui::ScrollDelta::Pixels(point(px(1.), px(-60.))),
             modifiers: gpui::Modifiers::none(),
@@ -15088,6 +15092,7 @@ mod hscroll_and_wide_tests {
                 .unwrap_or(0.0)
         });
         vc.simulate_event(gpui::ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position: at,
             delta: gpui::ScrollDelta::Pixels(point(px(-60.), px(0.))),
             modifiers: gpui::Modifiers::none(),

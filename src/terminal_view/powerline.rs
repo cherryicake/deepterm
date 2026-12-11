@@ -20,7 +20,7 @@
 //! 只接管 0xE0B0–0xE0B7 这八个「满格」分隔符。0xE0A0 区是分支/锁等图标，
 //! 0xE0B8 起是斜切半格形状，都不是满格分隔符，保持字体渲染。
 
-use gpui::{Hsla, PathBuilder, Pixels, Point, Window, point, px};
+use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px};
 
 // ─── 字形轮廓 ─────────────────────────────────────────────────────────────────
 
@@ -300,17 +300,34 @@ fn snap_to_device_pixel(logical: f32, scale: f32) -> f32 {
 ///
 /// TrueType 允许连续出现控制点，此时相邻控制点的中点隐含为 on-curve 点；
 /// 0xE0B5 的内外两段弧就用了这种写法，所以不能假设 on/off 交替。
-fn push_outline(builder: &mut PathBuilder, points: &[OutlinePoint], frame: &Frame) {
-    let Some(start_ix) = points.iter().position(|p| p.on_curve) else {
-        return;
-    };
+/// 把轮廓写进 builder，并返回它**实际写出**的点集在设备像素下的包围盒。
+///
+/// gpui 0.3.0 的 `Path` 变成不透明类型（没有 `bounds` 字段了），测试不能再
+/// 从成品 Path 反查范围。让这里顺带把包围盒带出来，既保住原测试的意图
+/// （四个实心分隔符必须铺满吸附后的 cell），又让「量到的范围」与「喂给
+/// builder 的几何」共用同一条实现，不会各自漂移。
+fn push_outline(
+    builder: &mut PathBuilder,
+    points: &[OutlinePoint],
+    frame: &Frame,
+) -> Option<Bounds<Pixels>> {
+    let start_ix = points.iter().position(|p| p.on_curve)?;
     let start = frame.map(points[start_ix]);
+    let mut min = (start.x.as_f32(), start.y.as_f32());
+    let mut max = min;
+    let mut grow = |point: Point<Pixels>| {
+        min.0 = min.0.min(point.x.as_f32());
+        min.1 = min.1.min(point.y.as_f32());
+        max.0 = max.0.max(point.x.as_f32());
+        max.1 = max.1.max(point.y.as_f32());
+    };
     builder.move_to(start);
 
     let mut ctrl: Option<Point<Pixels>> = None;
     for step in 1..points.len() {
         let p = points[(start_ix + step) % points.len()];
         let mapped = frame.map(p);
+        grow(mapped);
         if p.on_curve {
             match ctrl.take() {
                 Some(ctrl) => builder.curve_to(mapped, ctrl),
@@ -322,6 +339,7 @@ fn push_outline(builder: &mut PathBuilder, points: &[OutlinePoint], frame: &Fram
                 px((previous_ctrl.x.as_f32() + mapped.x.as_f32()) * 0.5),
                 px((previous_ctrl.y.as_f32() + mapped.y.as_f32()) * 0.5),
             );
+            grow(mid);
             builder.curve_to(mid, previous_ctrl);
         }
     }
@@ -330,6 +348,10 @@ fn push_outline(builder: &mut PathBuilder, points: &[OutlinePoint], frame: &Fram
         builder.curve_to(start, ctrl);
     }
     builder.close();
+    Some(Bounds {
+        origin: point(px(min.0), px(min.1)),
+        size: gpui::size(px(max.0 - min.0), px(max.1 - min.1)),
+    })
 }
 
 #[cfg(test)]
@@ -346,10 +368,11 @@ mod tests {
         )
     }
 
-    fn build(c: char, f: &Frame) -> gpui::Path<Pixels> {
+    fn build(c: char, f: &Frame) -> (gpui::Path, Bounds<Pixels>) {
         let mut builder = PathBuilder::fill();
-        push_outline(&mut builder, outline_for(c).expect("受管码位"), f);
-        builder.build().expect("轮廓应可填充")
+        let bounds = push_outline(&mut builder, outline_for(c).expect("受管码位"), f)
+            .expect("受管码位都有起点");
+        (builder.build().expect("轮廓应可填充"), bounds)
     }
 
     #[test]
@@ -383,11 +406,11 @@ mod tests {
 
         for &c in &['\u{E0B0}', '\u{E0B2}', '\u{E0B4}', '\u{E0B6}'] {
             let f = frame_for(c, origin, cell_w, cell_h, scale);
-            let path = build(c, &f);
-            assert_eq!(path.bounds.left(), left, "{c:?} 左边没贴住");
-            assert_eq!(path.bounds.top(), top, "{c:?} 上边没贴住");
-            assert_eq!(path.bounds.right(), right, "{c:?} 右边没贴住");
-            assert_eq!(path.bounds.bottom(), bottom, "{c:?} 下边没贴住");
+            let (_path, bounds) = build(c, &f);
+            assert_eq!(bounds.left(), left, "{c:?} 左边没贴住");
+            assert_eq!(bounds.top(), top, "{c:?} 上边没贴住");
+            assert_eq!(bounds.right(), right, "{c:?} 右边没贴住");
+            assert_eq!(bounds.bottom(), bottom, "{c:?} 下边没贴住");
         }
     }
 
@@ -397,23 +420,11 @@ mod tests {
     fn thin_separators_stay_inside_the_cell() {
         for &c in &['\u{E0B1}', '\u{E0B3}', '\u{E0B5}', '\u{E0B7}'] {
             let f = frame_for(c, (0.0, 0.0), 9.0, 24.0, 2.0);
-            let path = build(c, &f);
-            assert!(
-                path.bounds.left() >= px(0.0),
-                "{c:?} 越界: {:?}",
-                path.bounds
-            );
-            assert!(
-                path.bounds.right() <= px(9.0),
-                "{c:?} 越界: {:?}",
-                path.bounds
-            );
-            assert!(path.bounds.top() > px(0.0), "{c:?} 越界: {:?}", path.bounds);
-            assert!(
-                path.bounds.bottom() < px(24.0),
-                "{c:?} 越界: {:?}",
-                path.bounds
-            );
+            let (_path, bounds) = build(c, &f);
+            assert!(bounds.left() >= px(0.0), "{c:?} 越界: {:?}", bounds);
+            assert!(bounds.right() <= px(9.0), "{c:?} 越界: {:?}", bounds);
+            assert!(bounds.top() > px(0.0), "{c:?} 越界: {:?}", bounds);
+            assert!(bounds.bottom() < px(24.0), "{c:?} 越界: {:?}", bounds);
         }
     }
 
@@ -427,9 +438,11 @@ mod tests {
             ('\u{E0B5}', '\u{E0B7}'),
         ] {
             let (right, left) = pair;
-            let right_path = build(right, &frame_for(right, (0.0, 0.0), 9.0, 24.0, 2.0));
-            let left_path = build(left, &frame_for(left, (0.0, 0.0), 9.0, 24.0, 2.0));
-            assert_eq!(left_path.bounds, right_path.bounds, "{left:?} 不镜像");
+            let (_right_path, right_bounds) =
+                build(right, &frame_for(right, (0.0, 0.0), 9.0, 24.0, 2.0));
+            let (_left_path, left_bounds) =
+                build(left, &frame_for(left, (0.0, 0.0), 9.0, 24.0, 2.0));
+            assert_eq!(left_bounds, right_bounds, "{left:?} 不镜像");
         }
     }
 

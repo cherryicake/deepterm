@@ -337,7 +337,8 @@ mod tests {
     use gpui::Modifiers;
 
     fn keystroke(key: &str) -> Keystroke {
-        Keystroke::parse(key).unwrap_or_else(|e| panic!("无法解析按键 {key}: {e:?}"))
+        Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+            .unwrap_or_else(|e| panic!("无法解析按键 {key}: {e:?}"))
     }
 
     fn esc(key: &str) -> String {

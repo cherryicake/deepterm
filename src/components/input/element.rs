@@ -2,10 +2,10 @@ use std::{ops::Range, rc::Rc};
 
 use gpui::{
     App, AvailableSpace, Bounds, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior, Hsla, IntoElement,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, Point,
-    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, TextStyleRefinement,
-    UnderlineStyle, Window, fill, point, px, relative, size,
+    Entity, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior, Hsla, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, Point, ShapedLine,
+    SharedString, Size, Style, TextAlign, TextRun, TextStyle, TextStyleRefinement, UnderlineStyle,
+    Window, fill, point, px, relative, size,
 };
 use ropey::Rope;
 use smallvec::SmallVec;
@@ -867,7 +867,7 @@ impl TextElement {
         range: Range<usize>,
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         if range.is_empty() {
             return None;
         }
@@ -1095,7 +1095,7 @@ impl TextElement {
         bounds: &mut Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         let state = self.state.read(cx);
         if !state.focus_handle.is_focused(window) {
             return None;
@@ -1136,7 +1136,7 @@ impl TextElement {
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
         cx: &mut App,
-    ) -> Vec<(Path<Pixels>, bool)> {
+    ) -> Vec<(Path, bool)> {
         let state = self.state.read(cx);
         let Some(search_panel) = state.search_panel.clone() else {
             return Vec::new();
@@ -1430,7 +1430,7 @@ impl TextElement {
         bounds: &Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<Path<Pixels>> {
+    ) -> Vec<Path> {
         let focused = self.state.read(cx).focus_handle.is_focused(window);
         if !focused {
             return Vec::new();
@@ -1455,7 +1455,7 @@ impl TextElement {
         bounds: &Bounds<Pixels>,
         window: &Window,
         cx: &mut App,
-    ) -> Vec<Path<Pixels>> {
+    ) -> Vec<Path> {
         let (is_single, is_masked, has_sel, focused, cursor, text, tree) = {
             let state = self.state.read(cx);
             let tree = match &state.mode {
@@ -2405,14 +2405,14 @@ pub(crate) struct PrepaintState {
     cursor_scroll_offset: Point<Pixels>,
     /// row index (zero based), no wrap, same line as the cursor.
     current_row: Option<usize>,
-    selection_path: Option<Path<Pixels>>,
+    selection_path: Option<Path>,
     /// Search-match highlight paths: (path, is_current_match). Painted below
     /// selections so both remain visible.
-    search_match_paths: Vec<(Path<Pixels>, bool)>,
+    search_match_paths: Vec<(Path, bool)>,
     /// 括号匹配高亮路径（光标紧邻括号时的开/闭括号背景）。
-    bracket_paths: Vec<Path<Pixels>>,
+    bracket_paths: Vec<Path>,
     /// 同词高亮路径（光标处词的全文件出现）。
-    occurrence_paths: Vec<Path<Pixels>>,
+    occurrence_paths: Vec<Path>,
     /// Sticky scroll 行：(buffer 行号， 文本布局， 点击区域)。
     sticky_lines: Vec<StickyLine>,
     bounds: Bounds<Pixels>,
@@ -2451,14 +2451,6 @@ impl PrepaintState {
             }
             layout
         })
-    }
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -4937,7 +4929,10 @@ pub(crate) fn take_layout_lines_calls() -> usize {
 
 #[cfg(test)]
 mod tests {
+    // `Entity<T: Render>` 的 `into_any_element()` 来自 gpui 的 blanket
+    // `IntoElement` 实现，需要 trait 在作用域内；正式代码路径不调它。
     use super::*;
+    use gpui::IntoElement as _;
     use std::time::Duration;
 
     #[test]

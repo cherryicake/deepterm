@@ -205,30 +205,30 @@ const SEARCH_DRIFT_THROTTLE_MS: u64 = 400;
 ///
 /// 抽成独立函数：`init` 之外，测试也要按同一张表断言 Ctrl+C / Ctrl+V 的
 /// 平台语义（见本文件测试 `ctrl_c_copies_only_with_selection`）。
-fn terminal_key_bindings() -> Vec<KeyBinding> {
+fn terminal_key_bindings(cx: &gpui::App) -> Vec<KeyBinding> {
     // macOS 走上面的平台无关绑定，不会向 `bindings` 追加任何项。
     #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut bindings = vec![
-        KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
-        KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
+        crate::keymap::binding("cmd-c", Copy, Some(CONTEXT), cx),
+        crate::keymap::binding("cmd-v", Paste, Some(CONTEXT), cx),
         // 全选：macOS 用 cmd-a；其他平台用 ctrl-shift-a（ctrl-a 是 shell
         // 的行首快捷键，不能占用）。
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-a", SelectAll, Some(CONTEXT)),
+        crate::keymap::binding("cmd-a", SelectAll, Some(CONTEXT), cx),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-a", SelectAll, Some(CONTEXT)),
+        crate::keymap::binding("ctrl-shift-a", SelectAll, Some(CONTEXT), cx),
         #[cfg(target_os = "windows")]
-        KeyBinding::new("ctrl-k", ShowSshPicker, Some(CONTEXT)),
+        crate::keymap::binding("ctrl-k", ShowSshPicker, Some(CONTEXT), cx),
         #[cfg(not(target_os = "windows"))]
-        KeyBinding::new("cmd-k", ShowSshPicker, Some(CONTEXT)),
+        crate::keymap::binding("cmd-k", ShowSshPicker, Some(CONTEXT), cx),
         // 回滚区搜索：macOS 用 cmd-f，其他平台 ctrl-shift-f
         //（ctrl-f 是 shell 的 forward-char，不能占用）。
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-f", StartSearch, Some(CONTEXT)),
+        crate::keymap::binding("cmd-f", StartSearch, Some(CONTEXT), cx),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-f", StartSearch, Some(CONTEXT)),
+        crate::keymap::binding("ctrl-shift-f", StartSearch, Some(CONTEXT), cx),
         // Escape 关闭搜索浮层（仅在搜索激活时消费，其余时候传播给 shell）
-        KeyBinding::new("escape", DismissSearch, Some(CONTEXT)),
+        crate::keymap::binding("escape", DismissSearch, Some(CONTEXT), cx),
     ];
 
     // Windows / Linux：Windows Terminal 惯用组合键。
@@ -244,12 +244,37 @@ fn terminal_key_bindings() -> Vec<KeyBinding> {
     // 前台进程。若在这里无条件绑定 Copy，Ctrl+C 将永远无法中断进程。
     #[cfg(not(target_os = "macos"))]
     {
-        bindings.push(KeyBinding::new("ctrl-c", Copy, Some(SELECTION_CONTEXT)));
-        bindings.push(KeyBinding::new("ctrl-shift-c", Copy, Some(CONTEXT)));
-        bindings.push(KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)));
-        bindings.push(KeyBinding::new("ctrl-v", Paste, Some(CONTEXT)));
-        bindings.push(KeyBinding::new("ctrl-shift-v", Paste, Some(CONTEXT)));
-        bindings.push(KeyBinding::new("shift-insert", Paste, Some(CONTEXT)));
+        bindings.push(crate::keymap::binding(
+            "ctrl-c",
+            Copy,
+            Some(SELECTION_CONTEXT),
+            cx,
+        ));
+        bindings.push(crate::keymap::binding(
+            "ctrl-shift-c",
+            Copy,
+            Some(CONTEXT),
+            cx,
+        ));
+        bindings.push(crate::keymap::binding(
+            "ctrl-insert",
+            Copy,
+            Some(CONTEXT),
+            cx,
+        ));
+        bindings.push(crate::keymap::binding("ctrl-v", Paste, Some(CONTEXT), cx));
+        bindings.push(crate::keymap::binding(
+            "ctrl-shift-v",
+            Paste,
+            Some(CONTEXT),
+            cx,
+        ));
+        bindings.push(crate::keymap::binding(
+            "shift-insert",
+            Paste,
+            Some(CONTEXT),
+            cx,
+        ));
     }
 
     bindings
@@ -257,7 +282,7 @@ fn terminal_key_bindings() -> Vec<KeyBinding> {
 
 pub fn init(cx: &mut App) {
     // Bind keyboard shortcuts
-    crate::keymap::bind(cx, terminal_key_bindings());
+    crate::keymap::bind(cx, terminal_key_bindings(cx));
 
     // Windows：把「默认发行版名」提前在后台问好。
     //
@@ -6675,7 +6700,7 @@ impl Render for TerminalView {
         // 上下文必须手工构造：`Element::key_context` 收字符串时走
         // `KeyContext::parse`，它只认「标识符 + `key = value`」，不解析
         // `&&` 谓词（绑定侧才走 `KeyBindingContextPredicate`）。
-        let mut key_context = gpui::KeyContext::new_with_defaults();
+        let mut key_context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add(CONTEXT);
         if self
             .terminal
@@ -7242,7 +7267,11 @@ mod tests {
 
     fn key_event(spec: &str) -> KeyDownEvent {
         KeyDownEvent {
-            keystroke: gpui::Keystroke::parse(spec).expect("击键应可解析"),
+            keystroke: gpui::Keystroke::parse_with_os(
+                spec,
+                crate::keymap::default_operating_system(),
+            )
+            .expect("击键应可解析"),
             is_held: false,
             prefer_character_input: false,
         }
@@ -8088,16 +8117,19 @@ mod tests {
         cx.update(|cx| {
             // 单独注册终端键位表而不是调 `init`：后者在 Windows 上会预热
             // `wsl.exe`，测试调度器下会被判为不确定。
-            crate::keymap::bind(cx, terminal_key_bindings());
+            crate::keymap::bind(cx, terminal_key_bindings(cx));
 
             let resolve = |key: &str, stack: &[gpui::KeyContext]| -> Option<String> {
-                let keys = vec![gpui::Keystroke::parse(key).unwrap()];
+                let keys = vec![
+                    gpui::Keystroke::parse_with_os(key, crate::keymap::default_operating_system())
+                        .unwrap(),
+                ];
                 let (bindings, _) = cx.key_bindings().borrow().bindings_for_input(&keys, stack);
                 bindings.first().map(|b| b.action().name().to_string())
             };
 
             let context = |with_selection: bool| {
-                let mut context = gpui::KeyContext::new_with_defaults();
+                let mut context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
                 context.add(CONTEXT);
                 if with_selection {
                     context.add("selection");

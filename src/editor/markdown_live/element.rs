@@ -8,8 +8,8 @@
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, ShapedLine, SharedString, StyledText, TextRun, TextStyle,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, ShapedLine, SharedString, StyledText, TextRun, TextStyle,
     TextStyleRefinement, Window,
 };
 
@@ -786,14 +786,6 @@ impl Element for LiveLine {
             }
             view.update(cx, |v, cx| v.on_line_mouse_up(cx));
         });
-    }
-}
-
-impl IntoElement for LiveLine {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

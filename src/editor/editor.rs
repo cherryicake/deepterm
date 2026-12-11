@@ -64,7 +64,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, App, BoxShadow, Context, CursorStyle, Element, ElementId, Entity,
-    GlobalElementId, IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString, Styled,
+    GlobalElementId, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
     Subscription, WeakEntity, Window, actions, div, point, px,
 };
 
@@ -192,15 +192,17 @@ pub fn init(cx: &mut App) {
             // 复制/全选：`secondary-` 覆盖 macOS 的 ⌘ 与其他平台的 Ctrl，
             // 一行即可；原先 cmd/ctrl 各绑一次，在 Windows/Linux 上
             // cmd 那行会变成 Super 键，等于多注册了一个用不到的绑定。
-            KeyBinding::new(
+            crate::keymap::binding(
                 "secondary-c",
                 crate::editor::markdown::Copy,
                 Some("LiveMarkdown"),
+                cx,
             ),
-            KeyBinding::new(
+            crate::keymap::binding(
                 "secondary-a",
                 crate::editor::markdown::SelectAll,
                 Some("LiveMarkdown"),
+                cx,
             ),
         ],
     );
@@ -210,31 +212,41 @@ pub fn init(cx: &mut App) {
             // 编辑器面板内：`secondary-` = macOS ⌘ / 其他平台 Ctrl。
             // 原先 `CloseActiveEditorTab` 只在 macOS 绑了 cmd-w，
             // Linux/Windows 上根本没有关闭编辑器标签的键。
-            KeyBinding::new("secondary-w", CloseActiveEditorTab, Some("EditorPanel")),
-            KeyBinding::new("secondary-s", SaveActiveEditorTab, Some("EditorPanel")),
+            crate::keymap::binding("secondary-w", CloseActiveEditorTab, Some("EditorPanel"), cx),
+            crate::keymap::binding("secondary-s", SaveActiveEditorTab, Some("EditorPanel"), cx),
             // 跳转到行：ctrl-g 全平台；macOS 额外保留 ⌘L
-            KeyBinding::new("ctrl-g", GotoLine, Some("EditorPanel")),
+            crate::keymap::binding("ctrl-g", GotoLine, Some("EditorPanel"), cx),
             #[cfg(target_os = "macos")]
-            KeyBinding::new("secondary-l", GotoLine, Some("EditorPanel")),
+            crate::keymap::binding("secondary-l", GotoLine, Some("EditorPanel"), cx),
             // 图片查看器
-            KeyBinding::new("secondary-+", ZoomIn, Some("ImageViewer")),
-            KeyBinding::new("secondary-=", ZoomIn, Some("ImageViewer")),
-            KeyBinding::new("secondary--", ZoomOut, Some("ImageViewer")),
-            KeyBinding::new("secondary-0", ActualSize, Some("ImageViewer")),
-            KeyBinding::new("secondary-9", FitToView, Some("ImageViewer")),
-            KeyBinding::new("secondary-1", ResetZoom, Some("ImageViewer")),
+            crate::keymap::binding("secondary-+", ZoomIn, Some("ImageViewer"), cx),
+            crate::keymap::binding("secondary-=", ZoomIn, Some("ImageViewer"), cx),
+            crate::keymap::binding("secondary--", ZoomOut, Some("ImageViewer"), cx),
+            crate::keymap::binding("secondary-0", ActualSize, Some("ImageViewer"), cx),
+            crate::keymap::binding("secondary-9", FitToView, Some("ImageViewer"), cx),
+            crate::keymap::binding("secondary-1", ResetZoom, Some("ImageViewer"), cx),
             // LSP：跳转定义 / 查找引用 / 重命名 / 格式化，全平台同键。
-            KeyBinding::new("f12", GotoDefinition, Some("EditorPanel")),
-            KeyBinding::new("ctrl-f12", GotoDeclaration, Some("EditorPanel")),
-            KeyBinding::new("ctrl-shift-f12", GotoTypeDefinition, Some("EditorPanel")),
-            KeyBinding::new("secondary-f12", GotoImplementation, Some("EditorPanel")),
+            crate::keymap::binding("f12", GotoDefinition, Some("EditorPanel"), cx),
+            crate::keymap::binding("ctrl-f12", GotoDeclaration, Some("EditorPanel"), cx),
+            crate::keymap::binding(
+                "ctrl-shift-f12",
+                GotoTypeDefinition,
+                Some("EditorPanel"),
+                cx,
+            ),
+            crate::keymap::binding("secondary-f12", GotoImplementation, Some("EditorPanel"), cx),
             // 跳转返回：与 VSCode/Zed 一致用 ctrl--（macOS 上也常见 cmd--）。
-            KeyBinding::new("ctrl--", NavigateBack, Some("EditorPanel")),
-            KeyBinding::new("shift-f12", FindReferences, Some("EditorPanel")),
-            KeyBinding::new("f2", RenameSymbol, Some("EditorPanel")),
-            KeyBinding::new("alt-shift-f", FormatDocument, Some("EditorPanel")),
-            KeyBinding::new("secondary-shift-o", DocumentSymbols, Some("EditorPanel")),
-            KeyBinding::new("secondary-.", CodeAction, Some("EditorPanel")),
+            crate::keymap::binding("ctrl--", NavigateBack, Some("EditorPanel"), cx),
+            crate::keymap::binding("shift-f12", FindReferences, Some("EditorPanel"), cx),
+            crate::keymap::binding("f2", RenameSymbol, Some("EditorPanel"), cx),
+            crate::keymap::binding("alt-shift-f", FormatDocument, Some("EditorPanel"), cx),
+            crate::keymap::binding(
+                "secondary-shift-o",
+                DocumentSymbols,
+                Some("EditorPanel"),
+                cx,
+            ),
+            crate::keymap::binding("secondary-.", CodeAction, Some("EditorPanel"), cx),
             // 键盘触发 hover 的**非 vim** 快捷键：`alt-h`。
             //
             // vim 用户仍用 `K`（`assets/keymaps/vim.json` 的
@@ -248,7 +260,7 @@ pub fn init(cx: &mut App) {
             // （无上下文）。gpui 的 `dispatch_key` 在「还有更长序列在等第二键」
             // 时会把输入挂起 1 秒（`PENDING_INPUT_TIMEOUT`），于是 SSH 选择器
             // 会被一并拖慢一秒。`alt-h` 不与任何现有绑定共享前缀。
-            KeyBinding::new("alt-h", Hover, Some("EditorPanel")),
+            crate::keymap::binding("alt-h", Hover, Some("EditorPanel"), cx),
             // 补全触发/导航键在 `assets/keymaps/completion.json`：
             // - 全部无条件绑在 `Input` 上，先于普通编辑键；
             // - handler 在菜单不可见时 `cx.propagate()`，普通 Enter/Tab/
@@ -9183,7 +9195,9 @@ pub(crate) fn lsp_location_action(
 /// `editor.multiCursorModifier: "alt"`，把 Cmd/Ctrl 让给了跳转（实测其
 /// 安装包里的默认值也是 `"altKey"`）。
 pub(crate) fn is_goto_definition_click(event: &gpui::MouseDownEvent) -> bool {
-    event.button == gpui::MouseButton::Left && event.modifiers.secondary() && event.click_count <= 1
+    event.button == gpui::MouseButton::Left
+        && crate::keymap::is_secondary(&event.modifiers)
+        && event.click_count <= 1
 }
 
 pub(crate) fn guess_language_from_extension(path: &Path) -> String {
@@ -9314,13 +9328,6 @@ impl Element for EditorResizeElement {
                 }
             });
         });
-    }
-}
-
-impl IntoElement for EditorResizeElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

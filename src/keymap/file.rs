@@ -127,15 +127,8 @@ fn build_binding(
         })
         .transpose()?;
 
-    KeyBinding::load(
-        keystrokes,
-        action,
-        context_predicate,
-        false,
-        None,
-        cx.keyboard_mapper().as_ref(),
-    )
-    .map_err(|err| format!("键序列非法：{err}"))
+    KeyBinding::load(keystrokes, action, context_predicate, false, None, cx)
+        .map_err(|err| format!("键序列非法：{err}"))
 }
 
 #[cfg(test)]
@@ -204,7 +197,11 @@ mod tests {
         for source in ["g g", "secondary-k z", "ctrl-w h", "d w"] {
             for keystroke in source.split_whitespace() {
                 assert!(
-                    gpui::Keystroke::parse(keystroke).is_ok(),
+                    gpui::Keystroke::parse_with_os(
+                        keystroke,
+                        crate::keymap::default_operating_system()
+                    )
+                    .is_ok(),
                     "键序列 `{source}` 的 `{keystroke}` 段应可解析"
                 );
             }
@@ -214,7 +211,11 @@ mod tests {
     /// `secondary` 修饰键必须被识别（macOS 上是 cmd，其它平台是 ctrl）。
     #[test]
     fn secondary_modifier_resolves_per_platform() {
-        let parsed = gpui::Keystroke::parse("secondary-enter").unwrap();
+        let parsed = gpui::Keystroke::parse_with_os(
+            "secondary-enter",
+            crate::keymap::default_operating_system(),
+        )
+        .unwrap();
         if cfg!(target_os = "macos") {
             assert!(parsed.modifiers.platform, "macOS 上 secondary 应为 cmd");
         } else {

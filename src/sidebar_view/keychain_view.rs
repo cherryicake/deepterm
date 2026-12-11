@@ -516,7 +516,7 @@ fn render_keychain_item_row(
         .on_click(cx.listener({
             let id = item_id.clone();
             move |this, event: &gpui::ClickEvent, window, cx| {
-                let is_cmd_pressed = event.modifiers().secondary();
+                let is_cmd_pressed = crate::keymap::is_secondary(&event.modifiers());
                 if event.click_count() == 1 {
                     if is_cmd_pressed {
                         // Cmd+click: toggle selection

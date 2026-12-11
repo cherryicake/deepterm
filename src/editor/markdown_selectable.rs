@@ -1,7 +1,7 @@
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, SharedString, StyledText, TextLayout, TextRun, Window, px,
+    InspectorElementId, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    SharedString, StyledText, TextLayout, TextRun, Window, px,
 };
 
 use crate::theme::ActiveTheme;
@@ -417,12 +417,5 @@ impl Element for SelectableText {
                 }
             }
         });
-    }
-}
-
-impl IntoElement for SelectableText {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }

@@ -285,13 +285,6 @@ impl Element for ImageContentElement {
     }
 }
 
-impl IntoElement for ImageContentElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// 可解码的图片扩展名（小写）。
 ///
 /// 单一口径：图像标签页（[`is_image_file`]）、Markdown 图片解析与粘贴落盘

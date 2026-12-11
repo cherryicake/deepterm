@@ -463,7 +463,11 @@ fn mouse_down(
 /// 在两个平台上都成立。
 #[test]
 fn secondary_click_triggers_goto_definition() {
-    let event = mouse_down(gpui::MouseButton::Left, 1, gpui::Modifiers::secondary_key());
+    let event = mouse_down(
+        gpui::MouseButton::Left,
+        1,
+        crate::keymap::secondary_modifiers(),
+    );
     assert!(
         super::is_goto_definition_click(&event),
         "Cmd/Ctrl + 单次左键按下必须触发跳转"
@@ -476,7 +480,7 @@ fn secondary_click_triggers_goto_definition() {
 /// ——双击是选词、三击是选行，让它们顺手跳一次转会打断正常选择。
 #[test]
 fn ordinary_clicks_do_not_trigger_goto_definition() {
-    let secondary = gpui::Modifiers::secondary_key();
+    let secondary = crate::keymap::secondary_modifiers();
     for case in [
         (
             "plain left click",

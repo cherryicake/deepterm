@@ -4,7 +4,7 @@ use crate::theme::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, ElementId,
-    Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, RenderOnce,
+    Entity, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce,
     StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, actions, deferred, div,
     linear, point, px,
 };
@@ -23,7 +23,10 @@ const MODAL_SLIDE_PX: f32 = 22.0;
 actions!(modal, [Cancel]);
 
 pub fn init(cx: &mut App) {
-    crate::keymap::bind(cx, [KeyBinding::new("escape", Cancel, Some(CONTEXT))]);
+    crate::keymap::bind(
+        cx,
+        [crate::keymap::binding("escape", Cancel, Some(CONTEXT), cx)],
+    );
 }
 
 /// 弹窗动画状态。封装「打开 / 关闭中 / 动画代次」与延迟卸载任务，

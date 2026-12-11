@@ -886,7 +886,7 @@ impl HostView {
                 let configs = configs.clone();
                 let id = host_id.clone();
                 move |this, event: &gpui::ClickEvent, window, cx| {
-                    if event.modifiers().secondary() {
+                    if crate::keymap::is_secondary(&event.modifiers()) {
                         let id_shared: SharedString = id.clone().into();
                         if this.selected_ids.contains(&id_shared) {
                             this.selected_ids.remove(&id_shared);

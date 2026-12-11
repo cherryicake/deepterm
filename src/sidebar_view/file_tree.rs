@@ -1617,7 +1617,7 @@ impl SidebarFileTree {
                 self.selected_paths.insert(path.clone());
                 self.selection_anchor = Some(path.clone());
             }
-        } else if modifiers.secondary() {
+        } else if crate::keymap::is_secondary(&modifiers) {
             if !self.selected_paths.remove(&path) {
                 self.selected_paths.insert(path.clone());
             }
@@ -1994,17 +1994,17 @@ impl SidebarFileTree {
                 }
             }
             "escape" => cx.emit(FileTreeEvent::FocusActiveTerminal),
-            "c" if modifiers.secondary() => {
+            "c" if crate::keymap::is_secondary(&modifiers) => {
                 self.copy_selection_to_clipboard(false, cx);
             }
-            "x" if modifiers.secondary() => {
+            "x" if crate::keymap::is_secondary(&modifiers) => {
                 self.copy_selection_to_clipboard(true, cx);
             }
-            "v" if modifiers.secondary() => {
+            "v" if crate::keymap::is_secondary(&modifiers) => {
                 let target = self.selected_directory();
                 self.paste_into_tree(target, cx);
             }
-            "a" if modifiers.secondary() => {
+            "a" if crate::keymap::is_secondary(&modifiers) => {
                 self.selected_paths = self
                     .flat_cache
                     .as_ref()
@@ -2015,7 +2015,7 @@ impl SidebarFileTree {
             }
             _ => {
                 handled = false;
-                if !modifiers.secondary()
+                if !crate::keymap::is_secondary(&modifiers)
                     && !modifiers.control
                     && !modifiers.alt
                     && let Some(text) = event.keystroke.key_char.as_deref()
@@ -2712,7 +2712,7 @@ impl SidebarFileTree {
                     let modifiers = event.modifiers();
                     this.select_with_modifiers(click_path.clone(), row_index, modifiers);
                     // 多选手势只改变选择，不展开目录或打开一批文件。
-                    if modifiers.shift || modifiers.secondary() {
+                    if modifiers.shift || crate::keymap::is_secondary(&modifiers) {
                         cx.notify();
                         return;
                     }
@@ -3023,14 +3023,6 @@ impl UniformListDecoration for StickyFolderDecoration {
 
 struct StickyItemsElement {
     rest_elements: SmallVec<[AnyElement; 8]>,
-}
-
-impl IntoElement for StickyItemsElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for StickyItemsElement {
@@ -3697,6 +3689,7 @@ mod tree_state_tests {
         let before_x = tree.read_with(cx, |tree, _| tree.horizontal_scroll_handle.offset().x);
         assert_eq!(tree.read_with(cx, |tree, _| tree.visible_range.start), 0);
         cx.simulate_event(gpui::ScrollWheelEvent {
+            source: gpui::ScrollSource::Pointer,
             position: gpui::point(px(150.), px(150.)),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-240.))),
             modifiers: gpui::Modifiers::default(),
@@ -3767,6 +3760,7 @@ mod tree_state_tests {
         // 重复几次横向滚动：单次小增量可能被手势轴锁过滤掉。
         for _ in 0..4 {
             cx.simulate_event(gpui::ScrollWheelEvent {
+                source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(150.), px(150.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
                 modifiers: gpui::Modifiers::default(),
@@ -3835,6 +3829,7 @@ mod tree_state_tests {
         // 横向为主、带一点 y 漂移：主轴仍然是横向。
         for _ in 0..6 {
             cx.simulate_event(gpui::ScrollWheelEvent {
+                source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(150.), px(150.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(-60.), px(4.))),
                 modifiers: gpui::Modifiers::default(),
@@ -4238,6 +4233,7 @@ mod tree_state_tests {
         // 滚到 b 的子项中间：此时 a / b 的 sticky 头贴在列表顶部。
         for _ in 0..20 {
             cx.simulate_event(gpui::ScrollWheelEvent {
+                source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(150.), px(150.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
                 modifiers: gpui::Modifiers::default(),

@@ -5,8 +5,8 @@ use crate::components::menu::menu_item::MenuItemElement;
 use crate::theme::ActiveTheme;
 use gpui::{
     Action, App, AppContext as _, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, SharedString,
-    Styled, Window, actions, div, prelude::FluentBuilder, px, rems,
+    FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, actions, div, prelude::FluentBuilder, px, rems,
 };
 use std::rc::Rc;
 
@@ -21,10 +21,10 @@ pub fn init(cx: &mut App) {
     crate::keymap::bind(
         cx,
         [
-            KeyBinding::new("enter", Confirm, Some(CONTEXT)),
-            KeyBinding::new("escape", Cancel, Some(CONTEXT)),
-            KeyBinding::new("up", SelectUp, Some(CONTEXT)),
-            KeyBinding::new("down", SelectDown, Some(CONTEXT)),
+            crate::keymap::binding("enter", Confirm, Some(CONTEXT), cx),
+            crate::keymap::binding("escape", Cancel, Some(CONTEXT), cx),
+            crate::keymap::binding("up", SelectUp, Some(CONTEXT), cx),
+            crate::keymap::binding("down", SelectDown, Some(CONTEXT), cx),
         ],
     );
 }

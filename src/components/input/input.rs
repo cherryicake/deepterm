@@ -132,7 +132,7 @@ impl RenderOnce for EditorInput {
         // 上下文谓词解析（`KeyContext::parse`），`&&`、`==` 这类字符会被
         // 拆成条目，导致上下文错乱。`Input` 是主标识，vim 状态在其上追加
         // `VimControl` / `vim_mode` / `vim_operator` 供键位表匹配。
-        let mut key_context = gpui::KeyContext::new_with_defaults();
+        let mut key_context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add(super::CONTEXT);
         if let Some(extra) = state.extra_key_context {
             key_context.add(extra);
