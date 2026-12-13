@@ -1131,15 +1131,24 @@ impl LiveMarkdownView {
                 if text_changed {
                     match self.buffer.dirty_range() {
                         // 已知脏区间：只重算这一段。
+                        //
+                        // `dirty_range` 是**半开**区间（`mark_dirty` 的调用点
+                        // 传的是 `line..line + 1` / `start..end + 1`），所以
+                        // 直接 `start..range.end` 就是被改动的行，不能再 +1：
+                        // 多算一行虽然结果一样，但每次击键都白扫一行。
                         Some(range) => {
                             let lines = self.buffer.lines();
                             let start = range.start.min(line_count);
-                            let end = (range.end + 1).min(line_count);
+                            let end = range.end.min(line_count);
                             for i in start..end {
                                 let Some(line) = lines.get(i) else { continue };
                                 let n = line.chars().filter(|c| !c.is_whitespace()).count() as u32;
                                 let slot = &mut cache.line_chars[i];
-                                cache.chars = cache.chars - *slot as usize + n as usize;
+                                // 饱和减法：缓存与文本一旦失配（不该发生），
+                                // 下溢会在 debug 下 panic、release 下绕成天文数字
+                                // 显示在状态栏。宁可少算也不要炸。
+                                cache.chars =
+                                    cache.chars.saturating_sub(*slot as usize) + n as usize;
                                 *slot = n;
                             }
                         }
@@ -5018,7 +5027,13 @@ fn mermaid_block_in_window(
 /// 两个条件必须**同时**成立：组少（省一层间接值得）且行少（整篇建出来的
 /// 图元量可控）。只看组数是旧的判据，长代码块组成的文档会因此整篇渲染。
 fn renders_whole_document(group_count: usize, row_count: usize) -> bool {
-    row_count == 0 || (group_count <= VIRTUALIZE_GROUPS && row_count <= VIRTUALIZE_ROWS)
+    // 没有 group 就**必须**整篇渲染：`virtual_window` 的虚拟化分支里有
+    // `g - 1`（取末组、夹取窗口），空列表走到那里会下溢 panic。这个状态
+    // 本不该出现（plan 与 geometry 同时重建），但兜底比 panic 便宜。
+    if row_count == 0 || group_count == 0 {
+        return true;
+    }
+    group_count <= VIRTUALIZE_GROUPS && row_count <= VIRTUALIZE_ROWS
 }
 const OVERSCAN_GROUPS: usize = 12;
 /// 窗口迟滞：视口移动不足该 group 数时复用上帧窗口，避免 1-group 步进
@@ -8758,6 +8773,8 @@ mod virtualize_gate_tests {
         // 组很少但行很多：必须虚拟化。
         assert!(!renders_whole_document(50, 20_000));
         assert!(!renders_whole_document(1, VIRTUALIZE_ROWS + 1));
+        // 兜底：没有 group 时不能虚拟化（下游 `g - 1` 会下溢），只能整篇渲染。
+        assert!(renders_whole_document(0, 20_000));
         // 边界：正好在闸门上仍然整篇渲染，多一行就虚拟化。
         assert!(renders_whole_document(50, VIRTUALIZE_ROWS));
         assert!(!renders_whole_document(50, VIRTUALIZE_ROWS + 1));

@@ -890,7 +890,7 @@ mod tests {
         let pixels = (size.width() as f64) * (size.height() as f64);
         assert!(
             pixels <= cap * 1.01,
-            "rasterized area {pixels} exceeds cap {cap} ({}x{})",
+            "natural area {pixels} exceeds cap {cap} ({}x{})",
             size.width(),
             size.height()
         );

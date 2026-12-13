@@ -145,12 +145,24 @@ impl WindowManager {
                 window.defer(cx, move |window, cx| {
                     window_handle.update(cx, |app, cx| {
                         app.setup_initial_focus(window, cx);
+                    });
+                    // 打开文件**不能**包在 `AppWindow::update` 里：
+                    // `Editor::open_file` 会经 `sidebar_workspace_root` 反向
+                    // `read` AppWindow 取文件树根，而实体在被 update（写租约）
+                    // 期间再 read 就是 gpui 的 double-lease panic
+                    // （`cannot read ... AppWindow while it is already being
+                    // updated`，`deepterm <file>` 启动必崩）。
+                    //
+                    // 这里先 `read` 拿到 editor 句柄（读租约只活到语句结束），
+                    // 再在没有任何 AppWindow 租约的情况下 `editor.update`。
+                    if !open_paths.is_empty() {
+                        let editor = window_handle.read(cx).editor.clone();
                         for path in &open_paths {
-                            app.editor.update(cx, |editor, cx| {
+                            editor.update(cx, |editor, cx| {
                                 editor.open_file(path.clone(), window, cx);
                             });
                         }
-                    });
+                    }
                     // 窗口内容初始化完成后，再显示并激活窗口
                     // 避免 Windows 上启动时出现空白窗口/闪烁问题
                     window.activate_window();
