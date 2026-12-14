@@ -729,12 +729,19 @@ pub struct SearchMatch {
 pub type RemoteInputCallback = Box<dyn Fn(&[u8]) + Send>;
 
 /// 远程终端调整大小回调类型
-/// 远程窗口尺寸变更回调：`(cols, rows, scale)`。
+/// 远程窗口尺寸变更回调：`(cols, rows, cell_width, cell_height, scale)`。
 ///
-/// `scale` 是窗口所在显示的缩放，用于把逻辑点的网格尺寸换算成物理像素后再
-/// 交给 PTY（`ws_xpixel`）。放在参数里而不是让实现方自己捕获，是因为捕获
-/// 会在终端创建时就固化一个值，跨显示器拖动后就是过期数据。
-pub type RemoteResizeCallback = Box<dyn Fn(u16, u16, f32) + Send>;
+/// `cell_width` / `cell_height` 是**物理像素**（已按 `scale` 换算），来自
+/// 终端自己的 `terminal_bounds`。挂接式终端必须把它原样传给守护进程：
+/// 那一侧要用它回答 `CSI 16 t` 与 `?2048` 尺寸上报，而它没有窗口、算不出
+/// 单元格尺寸。早先回调只带 `(cols, rows, scale)`，调用方只能填 0——于是
+/// 上报变成 `\\x1b[6;0;0t`，TUI 会按退化几何缩放图像、算错布局比例。
+///
+/// `scale` 一并保留：远程 SSH 那条路径要把它交给 `ws_xpixel`。
+///
+/// 放在参数里而不是让实现方自己捕获，是因为捕获会在终端创建时就固化一个
+/// 值，跨显示器拖动后就是过期数据。
+pub type RemoteResizeCallback = Box<dyn Fn(u16, u16, u16, u16, f32) + Send>;
 
 /// Kitty 图形协议的图像集合。
 ///
@@ -1084,7 +1091,7 @@ fn program_display_name(argv0: &str) -> String {
 struct AttachableParts<F, R>
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
-    R: Fn(u16, u16, f32) + Send + Sync + 'static,
+    R: Fn(u16, u16, u16, u16, f32) + Send + Sync + 'static,
 {
     term: Arc<FairMutex<Term<ZedListener>>>,
     listener: ZedListener,
@@ -1669,6 +1676,10 @@ impl Terminal {
     /// 3. 断开时不要调 `shutdown`——那不是"关闭终端"，只是"停止观看"。
     ///
     /// `input` / `resize` 是回写通道，由调用方接到守护进程客户端上。
+    ///
+    /// `resize` 的签名是 `(cols, rows, cell_width, cell_height, scale)`，后三个
+    /// 用来回答守护进程侧的 `CSI 16 t` 与 `?2048` 上报——那一侧没有窗口，
+    /// 单元格像素只能由这里送过去（见 [`RemoteResizeCallback`]）。
     #[allow(clippy::too_many_arguments)]
     pub fn new_attached(
         cx: &mut App,
@@ -1677,7 +1688,7 @@ impl Terminal {
         rows: u16,
         scrollback_lines: usize,
         input: impl Fn(&[u8]) + Send + Sync + 'static,
-        resize: impl Fn(u16, u16, f32) + Send + Sync + 'static,
+        resize: impl Fn(u16, u16, u16, u16, f32) + Send + Sync + 'static,
     ) -> Entity<Self> {
         let (events_tx, events_rx) = unbounded();
         // 挂接式终端没有独立的"驱动事件"来源：断线由调用方直接调用
@@ -1790,7 +1801,9 @@ impl Terminal {
                 events_rx,
                 driver_rx,
                 input_handler: move |data| russh_for_input.write(data),
-                resize_handler: move |cols, rows, _scale| russh_for_resize.resize(cols, rows),
+                resize_handler: move |cols, rows, _cell_width, _cell_height, _scale| {
+                    russh_for_resize.resize(cols, rows)
+                },
                 scrollback_requested,
                 russh_handle: Some(russh_for_status),
             },
@@ -1894,7 +1907,7 @@ impl Terminal {
                 events_rx,
                 driver_rx,
                 input_handler: move |data| pty_input.write(data),
-                resize_handler: move |cols, rows, scale| {
+                resize_handler: move |cols, rows, _cell_width, _cell_height, scale| {
                     let bounds = TerminalBounds::new(
                         default_bounds.line_height,
                         default_bounds.cell_width,
@@ -1926,7 +1939,7 @@ impl Terminal {
         ssh_config: &SshConnectionConfig,
         parts: AttachableParts<
             impl Fn(&[u8]) + Send + Sync + 'static,
-            impl Fn(u16, u16, f32) + Send + Sync + 'static,
+            impl Fn(u16, u16, u16, u16, f32) + Send + Sync + 'static,
         >,
     ) -> Entity<Self> {
         let terminal_type = TerminalType::Remote {
@@ -1951,7 +1964,7 @@ impl Terminal {
         terminal_type: TerminalType,
         parts: AttachableParts<
             impl Fn(&[u8]) + Send + Sync + 'static,
-            impl Fn(u16, u16, f32) + Send + Sync + 'static,
+            impl Fn(u16, u16, u16, u16, f32) + Send + Sync + 'static,
         >,
     ) -> Entity<Self> {
         let AttachableParts {
@@ -4997,9 +5010,20 @@ impl Terminal {
         if let Some(ref sender) = self.local_sender {
             sender.resize(bounds.window_size(self.display_scale));
         }
-        // 远程终端：通过回调通知 SSH 通道调整窗口大小（带上缩放，理由见回调类型）
+        // 远程/挂接终端：通过回调通知对端调整窗口大小。
+        //
+        // 同时给出**物理像素**的 cell 尺寸（`bounds.window_size` 已按缩放
+        // 换算）：挂接式终端的 PTY 在守护进程里，那一侧没有窗口、算不出
+        // 单元格尺寸，`CSI 16 t` 与 `?2048` 只能靠这里送过去的值回答。
         if let Some(ref callback) = self.remote_resize_callback {
-            callback(cols as u16, rows as u16, self.display_scale);
+            let physical = bounds.window_size(self.display_scale);
+            callback(
+                cols as u16,
+                rows as u16,
+                physical.cell_width,
+                physical.cell_height,
+                self.display_scale,
+            );
         }
         // 远程终端的字节在 UI 线程解析，没有读线程替扫描器维护几何，只能在这里
         // 推给它（本地路径由 LocalReader 负责）。
@@ -6287,7 +6311,15 @@ mod tests {
     #[gpui::test]
     fn attached_terminal_parses_bytes_from_its_byte_source(cx: &mut TestAppContext) {
         let terminal = cx.update(|cx| {
-            Terminal::new_attached(cx, "t1".to_string(), 80, 24, 1_000, |_| {}, |_, _, _| {})
+            Terminal::new_attached(
+                cx,
+                "t1".to_string(),
+                80,
+                24,
+                1_000,
+                |_| {},
+                |_, _, _, _, _| {},
+            )
         });
 
         terminal.update(cx, |t, cx| {
@@ -6324,7 +6356,15 @@ mod tests {
     #[gpui::test]
     fn attached_terminals_identify_themselves(cx: &mut TestAppContext) {
         let terminal = cx.update(|cx| {
-            Terminal::new_attached(cx, "t7".to_string(), 80, 24, 1_000, |_| {}, |_, _, _| {})
+            Terminal::new_attached(
+                cx,
+                "t7".to_string(),
+                80,
+                24,
+                1_000,
+                |_| {},
+                |_, _, _, _, _| {},
+            )
         });
         terminal.read_with(cx, |t, _| {
             assert!(t.is_attached(), "应被识别为挂接式终端");
@@ -6339,7 +6379,7 @@ mod tests {
     #[gpui::test]
     fn attached_address_can_be_bound_after_the_view_is_created(cx: &mut TestAppContext) {
         let terminal = cx.update(|cx| {
-            Terminal::new_attached(cx, String::new(), 80, 24, 1_000, |_| {}, |_, _, _| {})
+            Terminal::new_attached(cx, String::new(), 80, 24, 1_000, |_| {}, |_, _, _, _, _| {})
         });
         terminal.update(cx, |terminal, _cx| {
             assert_eq!(terminal.attached_address(), None);
@@ -6370,7 +6410,7 @@ mod tests {
     #[gpui::test]
     fn attached_terminal_geometry_starts_at_the_session_grid(cx: &mut TestAppContext) {
         let terminal = cx.update(|cx| {
-            Terminal::new_attached(cx, "t1".into(), 126, 43, 1_000, |_| {}, |_, _, _| {})
+            Terminal::new_attached(cx, "t1".into(), 126, 43, 1_000, |_| {}, |_, _, _, _, _| {})
         });
         terminal.read_with(cx, |t, _| {
             assert_eq!(
@@ -6392,7 +6432,7 @@ mod tests {
     #[gpui::test]
     fn adopt_daemon_grid_reflows_the_local_vt(cx: &mut TestAppContext) {
         let terminal = cx.update(|cx| {
-            Terminal::new_attached(cx, "t1".into(), 126, 43, 1_000, |_| {}, |_, _, _| {})
+            Terminal::new_attached(cx, "t1".into(), 126, 43, 1_000, |_| {}, |_, _, _, _, _| {})
         });
         terminal.update(cx, |t, cx| {
             assert!(t.adopt_daemon_grid(174, 66));
@@ -8188,8 +8228,8 @@ mod tests {
         });
     }
 
-    /// 记录下来的尺寸通知：`(cols, rows, scale)`。
-    type RecordedResizes = Arc<Mutex<Vec<(u16, u16, f32)>>>;
+    /// 记录下来的尺寸通知：`(cols, rows, cell_width, cell_height, scale)`。
+    type RecordedResizes = Arc<Mutex<Vec<(u16, u16, u16, u16, f32)>>>;
 
     /// 构造一个无 PTY、但带记录型 `remote_resize_callback` 的终端，
     /// 以便观察「窗口尺寸通知」的下发次数与内容（含缩放）。
@@ -8198,9 +8238,13 @@ mod tests {
         let sink = calls.clone();
         let terminal = cx.new(move |_| {
             let mut t = Terminal::create_error_terminal();
-            t.remote_resize_callback = Some(Box::new(move |cols, rows, scale| {
-                sink.lock().unwrap().push((cols, rows, scale));
-            }));
+            t.remote_resize_callback = Some(Box::new(
+                move |cols, rows, cell_width, cell_height, scale| {
+                    sink.lock()
+                        .unwrap()
+                        .push((cols, rows, cell_width, cell_height, scale));
+                },
+            ));
             t
         });
         (terminal, calls)
@@ -8256,6 +8300,51 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 2, "无变化时应早退");
     }
 
+    /// 尺寸通知必须带上**物理像素**的 cell 尺寸。
+    ///
+    /// 回归价值：挂接式终端的 PTY 在守护进程里，那一侧没有窗口，`CSI 16 t`
+    /// 与 `?2048` 的像素几何只能靠这条通知送过去。早先回调只带
+    /// `(cols, rows, scale)`，两个挂接调用点只能填 0——上报于是变成
+    /// `\x1b[6;0;0t` / `\x1b[48;24;80;0;0t`，TUI 按退化几何缩放图像、
+    /// 算错布局比例，而且**不会报错**，只是画面比例一直不对。
+    #[gpui::test]
+    fn resize_notification_carries_physical_cell_pixels(cx: &mut TestAppContext) {
+        let (terminal, calls) = resize_test_terminal(cx);
+
+        terminal.update(cx, |t, cx| t.resize(bounds_for(40, 12), 1.0, cx));
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "首帧应立即通知一次");
+        let (cols, rows, cell_width, cell_height, scale) = recorded[0];
+        assert_eq!((cols, rows), (40, 12));
+        assert_eq!(scale, 1.0);
+        // `bounds_for` 的格子是 9x16 逻辑点；1x 下物理像素与之相同。
+        assert_eq!(
+            (cell_width, cell_height),
+            (9, 16),
+            "cell 像素不能是 0：守护进程要用它回答 CSI 16 t / ?2048"
+        );
+
+        // 2x 屏（Retina）：像素翻倍，行列数不变。
+        let calls_2x = calls.clone();
+        calls_2x.lock().unwrap().clear();
+        terminal.update(cx, |t, cx| t.resize(bounds_for(40, 12), 2.0, cx));
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "缩放变化也要通知（PTY 的 ws_xpixel 变了）"
+        );
+        let (cols, rows, cell_width, cell_height, scale) = recorded[0];
+        assert_eq!((cols, rows), (40, 12), "行列数不随缩放变化");
+        assert_eq!(scale, 2.0);
+        assert_eq!(
+            (cell_width, cell_height),
+            (18, 32),
+            "2x 屏的 cell 像素必须翻倍，否则上报的物理尺寸偏小一半"
+        );
+    }
+
     /// ghostty 语义：25ms 非重置节流（定时器活动期间只更新最新值），
     /// 到点一次性原子应用「网格 reflow + PTY/SSH 通知」，只应用最新尺寸。
     #[gpui::test]
@@ -8267,7 +8356,7 @@ mod tests {
             t.resize(bounds_for(30, 10), 1.0, cx);
             assert_eq!(grid_size(t), (30, 10));
         });
-        assert_eq!(calls.lock().unwrap().as_slice(), &[(30, 10, 1.0)]);
+        assert_eq!(calls.lock().unwrap().as_slice(), &[(30, 10, 9, 16, 1.0)]);
 
         // 合并窗口内网格保持旧尺寸，只保留最新 pending。
         terminal.update(cx, |t, cx| {
@@ -8289,7 +8378,7 @@ mod tests {
         });
         assert_eq!(
             calls.lock().unwrap().as_slice(),
-            &[(30, 10, 1.0), (50, 15, 1.0)],
+            &[(30, 10, 9, 16, 1.0), (50, 15, 9, 16, 1.0)],
             "只通知最新尺寸"
         );
     }
@@ -8313,7 +8402,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             calls.lock().unwrap().last().copied(),
-            Some((41, 10, 1.0)),
+            Some((41, 10, 9, 16, 1.0)),
             "恢复尺寸后应应用最新尺寸"
         );
     }
@@ -8323,7 +8412,7 @@ mod tests {
     fn resize_dedupes_when_returning_to_applied_size(cx: &mut TestAppContext) {
         let (terminal, calls) = resize_test_terminal(cx);
         terminal.update(cx, |t, cx| t.resize(bounds_for(30, 10), 1.0, cx)); // prime
-        assert_eq!(calls.lock().unwrap().as_slice(), &[(30, 10, 1.0)]);
+        assert_eq!(calls.lock().unwrap().as_slice(), &[(30, 10, 9, 16, 1.0)]);
 
         terminal.update(cx, |t, cx| {
             t.resize(bounds_for(40, 14), 1.0, cx); // 武装合并定时器
@@ -8333,7 +8422,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             calls.lock().unwrap().as_slice(),
-            &[(30, 10, 1.0)],
+            &[(30, 10, 9, 16, 1.0)],
             "拖回原尺寸不应产生多余通知"
         );
     }
@@ -8772,7 +8861,7 @@ mod tests {
         });
 
         let calls = calls.lock().unwrap().clone();
-        let scales: Vec<f32> = calls.iter().map(|(_, _, s)| *s).collect();
+        let scales: Vec<f32> = calls.iter().map(|&(_, _, _, _, s)| s).collect();
         assert!(
             scales.contains(&2.0),
             "仅缩放变化也必须重新下发几何（否则 SSH/PTY 侧分辨率退回半分辨率），\

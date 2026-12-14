@@ -37,6 +37,14 @@ fn main() {
         return;
     }
 
+    // **core / holder / stdio 桥都可能创建 PTY**，所以三个身份都要清理
+    // 启动环境里的配色压制变量——否则被 core 拉起的那部分终端仍是单色，
+    // 而 GUI 那条路已经正常，排查时更难看出规律。
+    //
+    // 放在版本查询之后、任何线程与 PTY 之前：`remove_var` 要求此刻没有其它
+    // 线程在并发读写环境表。
+    support::color_env::strip_inherited_color_opt_outs();
+
     // macOS: a launchd launcher forks here and receives the pre-launch
     // environment/limits before any threads exist. Holders also disclaim their
     // privacy responsibility here, before creating PTYs.

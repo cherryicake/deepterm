@@ -240,13 +240,17 @@ impl TerminalHandle {
     }
 
     /// 把一块输出分发给所有挂接者。
-    pub fn broadcast(&self, chunk: &[u8]) {
+    ///
+    /// 返回**这块字节是否实际送达了至少一个订阅者**。调用方（守护进程的读
+    /// 线程）要用它决定探测应答由谁出：送到了，客户端已经看见原始探测序列、
+    /// 会自己答；没送到，就必须由守护进程代答。
+    pub fn broadcast(&self, chunk: &[u8]) -> bool {
         // 累计产出量：`get`/`list` 都把它报给客户端做活动判定。不在这里加，
         // 这个字段就永远停在 0（看起来像"这个终端从没输出过"）。
         self.bytes_out
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         let term = self.term.clone();
-        self.hub.broadcast(chunk, move || render_screen(&term, 0));
+        self.hub.broadcast(chunk, move || render_screen(&term, 0))
     }
 
     /// 向 PTY 写输入。
@@ -1088,6 +1092,15 @@ impl TerminalHandle {
     /// 共享的 kitty 存储（终端线程里的扫描器要用同一个）。
     pub fn kitty_storage(&self) -> vt::kitty::exec::SharedStorage {
         self.kitty.clone()
+    }
+
+    /// 订阅者 hub 的句柄。
+    ///
+    /// 读线程要用它判断"此刻有没有 viewer"——探测应答的分工取决于此
+    /// （见 `registry::DaemonReplySink`）：有 viewer 时客户端自己会答，
+    /// 守护进程再答一份就会让程序收到重复应答。
+    pub fn hub_handle(&self) -> Arc<super::pump::Hub> {
+        self.hub.clone()
     }
 
     /// 协议是否启用（与存储一起交给扫描器）。

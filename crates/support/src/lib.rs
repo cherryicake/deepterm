@@ -4,6 +4,7 @@
 //! 业务模块（theme、workspace、editor 等）都可安全地依赖这里，
 //! 这里反过来不依赖任何业务模块。
 
+pub mod color_env;
 pub mod console;
 pub mod encoding;
 pub mod fs_atomic;

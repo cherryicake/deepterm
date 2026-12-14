@@ -1681,7 +1681,9 @@ impl TerminalView {
             session.rows,
             Self::persistent_scrollback_lines(cx),
             move |bytes| input_handle.write(bytes),
-            move |cols, rows, _scale| resize_handle.resize(cols, rows, 0, 0),
+            move |cols, rows, cell_width, cell_height, _scale| {
+                resize_handle.resize(cols, rows, cell_width, cell_height)
+            },
         );
 
         let view = Self::create_terminal_view(
@@ -2008,8 +2010,8 @@ impl TerminalView {
                 rows,
                 scrollback_lines,
                 move |bytes| input_handle.write(bytes),
-                move |cols, rows, _scale| {
-                    resize_handle.resize(cols, rows, 0, 0);
+                move |cols, rows, cell_width, cell_height, _scale| {
+                    resize_handle.resize(cols, rows, cell_width, cell_height);
                     if let Some(ready) = &layout_ready_tx {
                         let _ = ready.try_send(());
                     }

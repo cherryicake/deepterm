@@ -186,8 +186,15 @@ impl Hub {
     /// 广播一块输出。
     ///
     /// `paint` 只在某个订阅者需要补快照时才被调用，最多一次。
-    pub fn broadcast(&self, chunk: &[u8], paint: impl FnOnce() -> Vec<u8>) {
+    ///
+    /// 返回**这块字节是否实际送达了至少一个订阅者**——见
+    /// [`TerminalHandle::broadcast`](crate::terminal::TerminalHandle::broadcast)
+    /// 的说明，探测应答的分工依赖它。正在等快照（`NeedsPaint`）或额度不足
+    /// 的订阅者**不算送达**：它们根本收不到这块字节，也就不会应答其中
+    /// 的探测。
+    pub fn broadcast(&self, chunk: &[u8], paint: impl FnOnce() -> Vec<u8>) -> bool {
         let mut need_paint = false;
+        let mut delivered = false;
         {
             let mut sinks = self.lock();
             let mut dropped = Vec::new();
@@ -205,8 +212,10 @@ impl Hub {
                 if sink
                     .tx
                     .try_send(Frame::data(sink.channel, chunk.to_vec()))
-                    .is_err()
+                    .is_ok()
                 {
+                    delivered = true;
+                } else {
                     dropped.push(idx);
                 }
             }
@@ -240,6 +249,7 @@ impl Hub {
                 }
             }
         }
+        delivered
     }
 
     /// 给所有"欠重绘且额度够"的订阅者补一帧快照。

@@ -553,12 +553,7 @@ fn run_terminal(
                     // 之前这里只调了 `pty.on_resize`，`kitty` 扫描器的
                     // geometry 永远是 `None`，所以 `CSI 16 t` 一直没有应答。
                     if size.num_cols > 0 && size.num_lines > 0 {
-                        kitty.set_geometry(vt::escape_scan::TermGeometry {
-                            rows: size.num_lines,
-                            cols: size.num_cols,
-                            cell_width: size.cell_width,
-                            cell_height: size.cell_height,
-                        });
+                        resize_viewer(&replies, &mut kitty, size, &mut pending_write);
                     }
                     // **必须同时 resize 本进程里的 VT**。
                     //
@@ -606,7 +601,10 @@ fn run_terminal(
                             match pty.reader().read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    feed_output(
+                                    // 程序已经退出，这份残余输出照常送给挂接者
+                                    // 收尾；应答分工与主路径相同。
+                                    let mark = replies.mark();
+                                    let delivered = feed_output(
                                         &buf[..n],
                                         &mut processor,
                                         &mut kitty,
@@ -614,6 +612,9 @@ fn run_terminal(
                                         &term,
                                         &handle,
                                     );
+                                    if delivered {
+                                        replies.discard_since(mark);
+                                    }
                                 }
                                 Err(_) => break,
                             }
@@ -631,7 +632,13 @@ fn run_terminal(
                     match pty.reader().read(&mut buf) {
                         Ok(0) => break 'outer,
                         Ok(n) => {
-                            feed_output(
+                            // 扫描在前、广播在后。扫描期间攒下的探测应答是否
+                            // 作废，取决于这块字节有没有真的送到挂接者手里：
+                            // 送到了它会自己答（否则同一问两答，grok 会把多
+                            // 出来那份的载荷塞进输入框）；没送到就必须由我们
+                            // 答，否则程序等到超时、把终端判成不支持。
+                            let mark = replies.mark();
+                            let delivered = feed_output(
                                 &buf[..n],
                                 &mut processor,
                                 &mut kitty,
@@ -639,6 +646,9 @@ fn run_terminal(
                                 &term,
                                 &handle,
                             );
+                            if delivered {
+                                replies.discard_since(mark);
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -738,15 +748,31 @@ fn run_terminal(
 
 /// 守护进程侧扫描器的应答去向。
 ///
-/// 规则：**只转发非图像应答，图像应答一律丢弃**。
+/// 规则：**只转发非图像应答，且只在没有 viewer 收到这块字节时转发**。
 ///
 /// - 图像类（`\x1b_G…`）必须**只由客户端回答**：能显示图像的是客户端，
 ///   守护进程不渲染任何东西。两边都答会让程序（terminal-browser 一类会
 ///   门控探测的）收到重复的 `OK`，状态机随之错乱。这与 herdr 的分工一致
 ///   （`relay.rs`：图像由 viewer 应答）。
-/// - 其余探测（DA2、XTVERSION、`CSI 16 t`、`DECSET 2048` 尺寸上报）照旧
-///   由守护进程回答：它们是终端自身属性，与"有没有窗口"无关。不转发的话
-///   一个在无窗口期间发出的探测会一直等到超时，程序据此把终端判成不支持。
+/// - 其余探测（DA2、XTVERSION、`CSI 16 t`、`DECSET 2048` 尺寸上报）在**这块
+///   字节确实送达了某个挂接者时也不能转发**，理由同样是重复应答：
+///   `feed_output` 广播的是原始字节（含探测序列），收到它的客户端会在
+///   `Terminal::handle_probe_sequences` 里各自再答一遍。程序于是收到两份
+///   应答——grok pager 只消费其中一份，剩下的 `DCS >|deepterm 0.1.2 ST` 会在
+///   它的输入解析里被当成按键，DCS 包装被剥掉、剩余可打印字节落进输入框，
+///   表现成"启动后输入框里多出 `>|deepterm 0.1.2`"。XTVERSION / DA2 这类探测
+///   都是一问一答，第二份必然是多余的。
+/// - 没送达时必须转发：没有挂接者、或挂接者因流控欠着快照（这一块根本不发
+///   给它）时，探测没人回答就会一直等到超时，程序据此把终端判成不支持、
+///   之后不再尝试。
+///
+/// 判据是**实际投递结果**而不是"有没有订阅者"：后者会把一个额度耗尽、
+/// 正在等快照的挂接者当成会在看，于是探测无人应答（`broadcast` 会直接
+/// 跳过这类 sink）。
+///
+/// 时序上扫描发生在广播之前，所以由 [`DaemonReplySink::mark`] 记住扫描前的
+/// 位置、广播拿到结果后由 [`DaemonReplySink::discard_since`] 决定是否作废这
+/// 一批：作废只回退到 mark，跨块积压的其它应答不受影响。
 #[derive(Clone)]
 struct DaemonReplySink {
     /// 攒待回写的非图像应答。由读循环取走并走非阻塞写路径。
@@ -760,6 +786,28 @@ impl DaemonReplySink {
         }
     }
 
+    /// 本次扫描开始前的积压长度。
+    fn mark(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// 作废 `mark` 之后攒下的应答。
+    ///
+    /// 用于"这块字节已经送到 viewer、它会自己答"的情形。只回退到 mark，
+    /// 早先那批（来自没送达的块）仍然保留。
+    fn discard_since(&self, mark: usize) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mark <= guard.len() {
+            guard.truncate(mark);
+        }
+    }
+
     /// 取走攒下的应答。
     fn take(&self) -> Vec<u8> {
         let mut guard = self
@@ -767,6 +815,22 @@ impl DaemonReplySink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *guard)
+    }
+
+    /// 取走 `mark` 之后攒下的应答（`mark` 之前那批留着）。
+    ///
+    /// resize 触发的尺寸上报用它：那是"终端状态变化"的通知，不是某段字节
+    /// 的问答，客户端不会替它答；当场取走交给回写通道，就不会被后续的
+    /// [`Self::discard_since`] 当成"已由客户端代答"抹掉。
+    fn take_since(&self, mark: usize) -> Vec<u8> {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mark > guard.len() {
+            return Vec::new();
+        }
+        guard.split_off(mark)
     }
 }
 
@@ -790,6 +854,36 @@ impl vt::kitty::scanner::ReplySink for DaemonReplySink {
     fn images_changed(&mut self) {}
 }
 
+/// 把一次 resize 的几何交给扫描器，并**当场**取走它产生的尺寸上报。
+///
+/// 抽成函数只为了可测：这段接线有两处容易写漏且都不会报错——
+///
+/// 1. **必须把 `set_geometry` 生成的上报写到 PTY**。挂接的客户端永远看不到
+///    程序发的 `?2048h`（扫描器在守护进程侧就把它摘除了），所以它不会在
+///    resize 时自己重报；漏掉这一份，程序从第一次 resize 之后永久收不到
+///    尺寸变化（TUI 里图片缩放与布局比例停在旧尺寸）。
+/// 2. **必须当场取走**（`take_since`），不能留在积压里等下一块输出来
+///    `discard_since`——那会把它当成"已由客户端代答"抹掉，正是上一条的
+///    失效方式。
+///
+/// 传进来的几何带着客户端报的物理 cell 像素，所以上报里的像素是真的；
+/// 客户端那边一直是 0×0（它根本算不出守护进程侧的画面度量）。
+fn resize_viewer(
+    replies: &DaemonReplySink,
+    kitty: &mut vt::kitty::scanner::KittyGraphicsScanner,
+    size: alacritty_terminal::event::WindowSize,
+    pending_write: &mut Vec<u8>,
+) {
+    let mark = replies.mark();
+    kitty.set_geometry(vt::escape_scan::TermGeometry {
+        rows: size.num_lines,
+        cols: size.num_cols,
+        cell_width: size.cell_width,
+        cell_height: size.cell_height,
+    });
+    pending_write.extend_from_slice(&replies.take_since(mark));
+}
+
 /// 待回写的探测应答上限（字节）。
 const MAX_PENDING_REPLIES: usize = 64 * 1024;
 
@@ -800,6 +894,11 @@ const MAX_PENDING_REPLIES: usize = 64 * 1024;
 ///    反映它前面文本的效果），图像进共享存储；
 /// 2. 广播的是**原始字节**，不是扫描器过滤后的结果——客户端要自己看到
 ///    APC 才能建立它那份图像，也要自己看到探测序列才能用真实几何应答。
+///
+/// 返回值是**这块字节是否实际送达了至少一个挂接者**。调用方据此决定扫描器
+/// 攒下的探测应答要不要作废：送达了就让客户端答（否则同一问两答，grok 会把
+/// 多出来那份的载荷塞进输入框），没送达（没人挂接、或都欠着快照）就必须由
+/// 守护进程答，否则程序等到超时。
 fn feed_output(
     chunk: &[u8],
     processor: &mut Processor<StdSyncHandler>,
@@ -807,7 +906,7 @@ fn feed_output(
     apc_pending: &mut Vec<u8>,
     term: &Arc<FairMutex<Term<ZedListenerShim>>>,
     handle: &TerminalHandle,
-) {
+) -> bool {
     let mut guard = term.lock();
     {
         // 两个闭包都借用同一份 `Term`/`Processor`。扫描器是顺序调用它们的
@@ -844,7 +943,7 @@ fn feed_output(
         kitty.scan(chunk, apc_pending, &mut emit, &mut grid, &mut move_cursor);
     }
     drop(guard);
-    handle.broadcast(chunk);
+    handle.broadcast(chunk)
 }
 
 /// 能一次写出的输入上限。
@@ -1029,11 +1128,12 @@ mod tests {
 
     /// 守护进程侧扫描器只转发**非图像**应答。
     ///
-    /// 回归价值：这条区分很容易写错，而两边写错的后果不同——
+    /// 回归价值：这条区分很容易写错，而写错的后果不同——
     /// - 什么都不转发：无窗口期间程序发的 DA2 / `CSI 16 t` 会等到超时，
     ///   程序据此把终端判成"不支持"，之后不再试；
-    /// - 全都转发（含图像 `OK`）：程序会收到守护进程与客户端两份应答，
-    ///   terminal-browser 一类会门控探测的实现会因此打乱状态机。
+    /// - 全都转发：程序会收到守护进程与客户端两份应答。图像 `OK` 会让
+    ///   terminal-browser 一类门控探测的实现打乱状态机；XTVERSION 的第二份
+    ///   会被 grok pager 当成按键，`>|deepterm 0.1.2` 直接落进输入框。
     #[test]
     fn the_daemon_sink_forwards_probes_but_not_image_replies() {
         use vt::kitty::scanner::ReplySink as _;
@@ -1051,6 +1151,143 @@ mod tests {
 
         // 取走之后是空的：不能重复回写。
         assert!(sink.take().is_empty());
+    }
+
+    /// 这块字节送到了 viewer 时，扫描期间攒的应答必须整批作废。
+    ///
+    /// 挂接的 GUI 收到同一份原始字节后会自己应答，守护进程再答一份就是同一
+    /// 问两答——真实表现是 grok pager 输入框里多出 `>|deepterm 0.1.2`。
+    #[test]
+    fn replies_from_a_delivered_chunk_are_discarded() {
+        use vt::kitty::scanner::ReplySink as _;
+
+        let sink = DaemonReplySink::new();
+        let mut writer = sink.clone();
+
+        let mark = sink.mark();
+        writer.reply(b"\x1b[>0;1;0c");
+        writer.reply(b"\x1bP>|deepterm 0.1.2\x1b\\");
+        writer.reply(b"\x1b[6;18;9t");
+        writer.reply(b"\x1b[48;24;80;384;720t");
+        sink.discard_since(mark);
+
+        assert!(
+            sink.take().is_empty(),
+            "字节已送达挂接者，探测应答由它出；守护进程不得再答一份"
+        );
+    }
+
+    /// 让扫描器信任一份报告、并预先打开 `?2048` 的测试用装配。
+    ///
+    /// `?2048h` 必须走一次 `scan` 才会被置位——那是它唯一的观察途径
+    /// （alacritty 把这个模式当未知模式丢弃，读不回来）。
+    fn test_scanner(replies: &DaemonReplySink) -> vt::kitty::scanner::KittyGraphicsScanner {
+        use vt::escape_scan::PtyScanner as _;
+
+        let mut scanner =
+            vt::kitty::scanner::KittyGraphicsScanner::new(0, Box::new(replies.clone()));
+        let mut pending = Vec::new();
+        let mut emit = |_: &[u8]| {};
+        let mut grid = || vt::escape_scan::GridState {
+            cursor: (0, 0),
+            visible: vt::kitty::storage::VisibleRows::new(0, 24),
+        };
+        let mut move_cursor = |_: u32, _: u32| {};
+        scanner.scan(
+            b"\x1b[?2048h",
+            &mut pending,
+            &mut emit,
+            &mut grid,
+            &mut move_cursor,
+        );
+        scanner
+    }
+
+    /// **resize 必须把扫描器产生的尺寸上报交到回写通道。**
+    ///
+    /// 回归价值：尺寸上报不是"某段字节的问答"——`?2048h` 在扫描器里就被
+    /// 摘除了，挂接客户端从来没见过它，也就永远不会在 resize 时自己重报。
+    /// 因而这段接线有两处会静默失效：
+    ///
+    /// - 不上报：程序从第一次 resize 之后永久收不到尺寸变化（TUI 里图片
+    ///   缩放与布局比例停在旧尺寸）；
+    /// - 上报留在积压里等下一块输出来 `discard_since`：会被当成"已由客户端
+    ///   代答"抹掉，表现与上一条完全相同。
+    ///
+    /// 这条钉住的是**调用点的接线**，sink 自己的单测覆盖不到它。
+    #[test]
+    fn resize_hands_the_size_report_to_the_write_path() {
+        let replies = DaemonReplySink::new();
+        let mut scanner = test_scanner(&replies);
+        let mut pending = Vec::new();
+
+        // 第一次 resize：几何首次就位，`?2048` 置位中 → 一份带像素的上报。
+        resize_viewer(
+            &replies,
+            &mut scanner,
+            alacritty_terminal::event::WindowSize {
+                num_lines: 30,
+                num_cols: 100,
+                cell_width: 9,
+                cell_height: 18,
+            },
+            &mut pending,
+        );
+        let first = String::from_utf8_lossy(&pending).into_owned();
+        assert!(
+            first.contains("\x1b[48;30;100;540;900t"),
+            "几何就位时应上报 30x100 / 540x900，实际 {first:?}"
+        );
+
+        // 第二次：几何再变 → 又一份，且是**累积在回写通道里**而不是躺在
+        // 积压里等 `discard_since`。
+        pending.clear();
+        resize_viewer(
+            &replies,
+            &mut scanner,
+            alacritty_terminal::event::WindowSize {
+                num_lines: 40,
+                num_cols: 120,
+                cell_width: 9,
+                cell_height: 18,
+            },
+            &mut pending,
+        );
+        let text = String::from_utf8_lossy(&pending);
+        assert!(
+            text.contains("\x1b[48;40;120;"),
+            "resize 必须把网格 40x120 的尺寸上报交给回写通道，实际 {text:?}"
+        );
+        assert!(
+            text.contains(";720;1080t"),
+            "上报要带物理像素（40*18 高、120*9 宽），实际 {text:?}"
+        );
+    }
+
+    /// 作废只回退到 mark：早先那批（来自没送达的块）必须留着。
+    ///
+    /// 这条是「按块」而不是「按全部清空」的回归：无窗口期间发出的探测必须
+    /// 有人答，之后挂上 viewer 再来的探测才让给客户端，两者不能互相牵连。
+    #[test]
+    fn discarding_keeps_replies_from_earlier_undelivered_chunks() {
+        use vt::kitty::scanner::ReplySink as _;
+
+        let sink = DaemonReplySink::new();
+        let mut writer = sink.clone();
+
+        // 第一块：没人挂接 → 调用方不作废，应答留着。
+        writer.reply(b"\x1b[6;18;9t");
+
+        // 第二块：送达了 viewer → 只作废第二块攒下的那条。
+        let mark = sink.mark();
+        writer.reply(b"\x1bP>|deepterm 0.1.2\x1b\\");
+        sink.discard_since(mark);
+
+        assert_eq!(
+            sink.take(),
+            b"\x1b[6;18;9t".to_vec(),
+            "作废只能回退到 mark；mark 之前那批没人答过，必须留着"
+        );
     }
 
     /// 探测应答的积压要有上限：病态程序不能靠狂发查询把守护进程撑爆。

@@ -36,6 +36,17 @@ static GLOBAL: deepterm::utils::alloc_probe::CountingAllocator<BaseAllocator> =
 static GLOBAL: BaseAllocator = BASE_ALLOCATOR;
 
 fn main() {
+    // **先清掉启动环境里的配色压制变量。**
+    //
+    // 本进程由 launchd 拉起时，环境往往继承自启动它的那个脚本化调用方
+    // （agent 沙箱、编辑器内置终端……），而这类调用方习惯导出 `NO_COLOR=1`
+    // 让自己收集到的日志保持纯文本。留着它，此后每个 shell 与 TUI 都会继承，
+    // 表现成"终端里跑什么都是单色、grok 连主题都没有"。
+    //
+    // 必须在这里、在起任何线程与创建任何 PTY 之前——`remove_var` 的前提是
+    // 没有其它线程并发读写环境表。
+    support::color_env::strip_inherited_color_opt_outs();
+
     // 日志配置与 deepcore 共用（`utils::logging`）：排查"终端为什么没恢复"
     // 时要对着两边的日志看，格式与级别必须一致。
     let mut builder =
