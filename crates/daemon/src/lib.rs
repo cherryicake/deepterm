@@ -381,6 +381,19 @@ pub mod transport {
         stream.shutdown(std::net::Shutdown::Write)
     }
 
+    /// 设置读超时（鉴权握手阶段用；`None` 恢复阻塞）。
+    pub fn set_read_timeout(
+        stream: &Stream,
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        stream.set_read_timeout(timeout)
+    }
+
+    /// 双向关闭：握手失败时把阻塞在 read 上的 reader 线程叫醒。
+    pub fn shutdown_both(stream: &Stream) -> std::io::Result<()> {
+        stream.shutdown(std::net::Shutdown::Both)
+    }
+
     /// socket 路径 → 传输层能用的名字。
     pub fn address(path: &std::path::Path) -> String {
         path.to_string_lossy().into_owned()
@@ -416,6 +429,18 @@ pub mod transport {
 
     /// Windows 命名管道没有与 Unix 对应的半关闭；连接由进程结束时关闭。
     pub fn shutdown_write(_stream: &Stream) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Windows 同步命名管道不支持 `set_read_timeout`；鉴权超时在 Unix 上生效。
+    pub fn set_read_timeout(
+        _stream: &Stream,
+        _timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub fn shutdown_both(_stream: &Stream) -> std::io::Result<()> {
         Ok(())
     }
 

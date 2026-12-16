@@ -3026,6 +3026,26 @@ impl Terminal {
         meta: crate::daemon::terminal::TerminalMeta,
         cx: &mut Context<Self>,
     ) {
+        // 重开 GUI 后 GUI 侧没有看到历史 OSC，窗口标题与 cwd 只能在 Meta
+        // 快照里带回；有值就写进与本地 OSC 相同的字段。
+        let title_changed = if let Some(title) = meta.title.clone()
+            && self.window_title.as_deref() != Some(title.as_str())
+        {
+            self.window_title = Some(title);
+            true
+        } else {
+            false
+        };
+        if let Some(cwd) = meta.cwd.clone() {
+            if self.reported_working_directory.as_deref() != Some(cwd.as_str()) {
+                self.reported_working_directory = Some(cwd.clone());
+                cx.emit(Event::WorkingDirectoryChanged(cwd));
+            }
+        }
+        if title_changed {
+            cx.emit(Event::TitleChanged);
+        }
+
         // 守护进程说"前台就是 shell"：这是一条**有效结论**，要清空而不是保持。
         //
         // 与本地探测的 `LocalAgentOutcome::Unavailable` 相反：那里是"查不了"，

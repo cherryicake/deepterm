@@ -155,6 +155,8 @@ struct SessionHandleState {
     /// 那些通知没有 channel 可写，不能直接丢掉，否则恢复后会一直按旧网格
     /// 显示，直到用户再次拖动窗口。绑定新会话时补发最新值。
     size: Option<(u16, u16, u16, u16)>,
+    /// 最近一次真正发给守护进程的尺寸（含 cell 像素）。
+    last_sent: Option<(u16, u16, u16, u16)>,
 }
 
 impl SessionHandle {
@@ -178,16 +180,26 @@ impl SessionHandle {
         let Some((cols, rows, cell_width, cell_height)) = pending_size else {
             return;
         };
-        // 网格已经一致时**不要**再发一次 resize。
+        // 网格与最近一次发送一致时**不要**再发一次 resize。
         //
         // 刚 attach 回来的会话本来就是这个尺寸，补发一次会让守护进程做一次
         // 多余的 reflow，并触发一整屏重绘；那份重绘与客户端本地 VT 的网格
         // 之间还可能存在时序竞态（重绘先到、本地布局后到），正是"恢复瞬间
-        // 画面花一下"的来源。只有视图在 attach 期间真的被改过尺寸才需要补。
-        if (cols, rows) == (session.cols, session.rows) {
+        // 画面花一下"的来源。但 cell 像素尺寸变化（字体/缩放/新显示器）
+        // 必须发出去：否则守护进程的 `CSI 16 t` 与 kitty 几何停在 0/旧值。
+        {
+            let state = self.lock();
+            if state.last_sent == Some((cols, rows, cell_width, cell_height)) {
+                return;
+            }
+        }
+        let send =
+            cols != session.cols || rows != session.rows || cell_width > 0 || cell_height > 0;
+        if !send {
             return;
         }
         session.resize(cols, rows, cell_width, cell_height);
+        self.lock().last_sent = Some((cols, rows, cell_width, cell_height));
     }
 
     /// 连接彻底不可用时停止把输入发往已经不存在的 channel。
@@ -209,6 +221,9 @@ impl SessionHandle {
         let session = {
             let mut state = self.lock();
             state.size = Some((cols, rows, cell_width, cell_height));
+            if state.current.is_some() {
+                state.last_sent = Some((cols, rows, cell_width, cell_height));
+            }
             state.current.clone()
         };
         if let Some(session) = session {
@@ -890,6 +905,38 @@ mod tests {
             Some((126, 43, 2, 3)),
             "clear 只断开当前会话，最新尺寸要留给下一次 bind"
         );
+    }
+
+    /// bind 时网格相同但 cell 像素变化必须补发 resize。
+    #[test]
+    fn session_handle_bind_sends_changed_cell_metrics() {
+        let client = Arc::new(
+            Client::from_transport(std::io::Cursor::new(Vec::<u8>::new()), Vec::<u8>::new())
+                .expect("in-memory client"),
+        );
+        let session = Session {
+            address: "t1".into(),
+            channel: 1,
+            cols: 80,
+            rows: 24,
+            client: client.clone(),
+        };
+        let handle = SessionHandle::new();
+        handle.resize(80, 24, 9, 18);
+        handle.bind(session);
+        // 发送端发出的是 Resize 帧（channel 1，8 字节负载）。
+        // 通过观察 last_sent 判断确实走过了发送路径。
+        assert_eq!(handle.lock().last_sent, Some((80, 24, 9, 18)));
+        // 再次绑定同一尺寸不重复发送。
+        let session2 = Session {
+            address: "t1".into(),
+            channel: 2,
+            cols: 80,
+            rows: 24,
+            client,
+        };
+        handle.bind(session2);
+        assert_eq!(handle.lock().last_sent, Some((80, 24, 9, 18)));
     }
 
     /// 重建机器时按**目标**找条目，不看昵称。

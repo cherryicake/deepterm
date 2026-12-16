@@ -76,6 +76,17 @@ pub fn default_releases_url() -> String {
     )
 }
 
+/// `CARGO_PKG_REPOSITORY` 为空时，`default_releases_url` 会退化成相对路径
+/// `/releases/download/v{version}`，`ureq` 直接报「不支持的 URL」，自动更新
+/// 在第一步下载 manifest 就失败。`daemon` 拆成独立 crate 后漏写了
+/// `repository.workspace = true`，导致 0.1.2/0.1.3 的 deepcore 都带上了这个
+/// 缺陷；单测又是拿同一个空变量算期望值，所以当时没拦住。这里用编译期断言
+/// 钉死：任何缺 `repository` 的构建都编不过，发不出去。
+const _: () = assert!(
+    !env!("CARGO_PKG_REPOSITORY").is_empty(),
+    "CARGO_PKG_REPOSITORY 为空：请在 crates/daemon/Cargo.toml 的 [package] 里加 repository.workspace = true，否则远端 core 自动更新会构造出相对 URL"
+);
+
 /// 实际使用的发布目录。
 pub fn releases_url() -> String {
     resolve_releases_url(std::env::var(RELEASES_URL_ENV).ok())
@@ -428,6 +439,23 @@ pub fn ensure_remote_core(
         target,
         previous_version,
     })
+}
+
+/// 只重启远端 core（不碰 holder）。
+///
+/// 用于“握手报告的版本仍是旧版，但磁盘上的二进制已经更新”的场景：
+/// 这时 `ensure_remote_core(Ensure)` 会直接返回 `AlreadyInstalled` 而不停
+/// 旧 core，监督线程会永远重连旧进程。显式重启一次让新二进制接管。
+pub(crate) fn restart_remote_core_only(
+    config: &SshConnectionConfig,
+    session: Option<&str>,
+) -> Result<(), String> {
+    if let Some(session) = session {
+        super::validate_session(session)?;
+    }
+    let sftp = BlockingSftpSession::connect(config)
+        .map_err(|e| format!("无法通过 SFTP 连接远端（重启 deepcore）: {e}"))?;
+    restart_remote_core(&sftp, session)
 }
 
 fn remote_home(sftp: &BlockingSftpSession) -> Result<String, String> {
@@ -865,15 +893,23 @@ mod tests {
     ///
     /// 这里钉住协议：目录是 `releases/download/v{version}`，且版本号与
     /// `Cargo.toml` 一致——发布工作流正是要求 tag 去掉 `v` 前缀后等于它。
+    ///
+    /// 断言里的仓库地址必须写死字面量：若用 `env!("CARGO_PKG_REPOSITORY")`
+    /// 算期望值，`repository` 字段缺失时两边同为相对路径，测试照样通过——
+    /// 上一次 daemon 拆成独立 crate 后漏写 `repository.workspace = true`
+    /// 正是这样漏网的。
     #[test]
     fn default_releases_url_matches_the_release_tag() {
         let url = default_releases_url();
         let expected = format!(
-            "{}/releases/download/v{}",
-            env!("CARGO_PKG_REPOSITORY").trim_end_matches('/'),
+            "https://github.com/cherryicake/deepterm/releases/download/v{}",
             env!("CARGO_PKG_VERSION")
         );
         assert_eq!(url, expected);
+        assert!(
+            url.starts_with("https://"),
+            "发布目录必须是绝对 HTTPS 地址，否则自动更新第一步就会失败: {url}"
+        );
         assert!(
             !url.contains("/releases/latest/"),
             "latest 无法定位预发布 tag，会让自动安装 404 或取到旧版本"

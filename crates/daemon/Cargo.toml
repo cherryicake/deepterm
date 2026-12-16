@@ -4,6 +4,7 @@ description = "终端守护进程：持有 PTY、持久化会话、管理远端�
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "deepcore"

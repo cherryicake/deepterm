@@ -19,7 +19,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::TermMode;
 
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
 use super::protocol::Frame;
 use agent::{AgentSessionState, CLIAgent};
@@ -140,6 +140,17 @@ pub struct TerminalHandle {
     /// 流控与投递的全部状态都在这里（见 `daemon::pump` 的模块文档）：
     /// 每条连接只持有一个 id，不再各自维护 credit / repaint 标记。
     hub: Arc<super::pump::Hub>,
+    /// 串行化“输出进网格 + 广播”“挂接快照 + 登记订阅”“resize”三条路径。
+    ///
+    /// 没有它时，挂接可能在生成快照与登记订阅者之间漏掉一段并发输出，
+    /// 或在快照与订阅之间发生 reflow。
+    feed_gate: Mutex<()>,
+    /// 最近一次客户端报来的几何（含 cell 像素尺寸）。
+    ///
+    /// `Term::TextAreaSizeRequest` 在 `Term` 回调里拿不到网格尺寸与 cell
+    /// 像素，而守护进程侧没有 viewer 时必须自己回答 `CSI 14 t` / `CSI 18 t` /
+    /// `CSI 16 t` 这类查询。这里由 resize 输入更新，listener 共享同一份。
+    geometry: Arc<Mutex<WindowSize>>,
 }
 
 /// 写入 PTY 的请求。
@@ -245,6 +256,12 @@ impl TerminalHandle {
     /// 线程）要用它决定探测应答由谁出：送到了，客户端已经看见原始探测序列、
     /// 会自己答；没送到，就必须由守护进程代答。
     pub fn broadcast(&self, chunk: &[u8]) -> bool {
+        let _gate = self.lock_feed_gate();
+        self.broadcast_inner(chunk)
+    }
+
+    /// 调用方已经持有 `feed_gate` 时使用的广播入口（`registry::feed_output`）。
+    pub(crate) fn broadcast_inner(&self, chunk: &[u8]) -> bool {
         // 累计产出量：`get`/`list` 都把它报给客户端做活动判定。不在这里加，
         // 这个字段就永远停在 0（看起来像"这个终端从没输出过"）。
         self.bytes_out
@@ -285,6 +302,7 @@ impl TerminalHandle {
 
     /// 请求改尺寸。
     pub fn resize(&self, size: WindowSize) {
+        *self.geometry.lock().unwrap_or_else(|e| e.into_inner()) = size;
         if self.input_tx.try_send(Input::Resize(size)).is_ok() {
             self.wake();
         }
@@ -363,6 +381,46 @@ impl TerminalHandle {
         render_screen(&self.term, 0)
     }
 
+    /// 供终端读循环串行化输出/尺寸与挂接。
+    pub fn lock_feed_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.feed_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 挂接时一次性完成：在持有 VT 锁的情况下生成快照、把快照按块入队，
+    /// 再登记订阅者。这样 PTY 读线程在这几步之间广播出的输出不会既不在
+    /// 快照里、也赶不上订阅，造成客户端永久少一块内容。
+    pub fn attach_subscribed(
+        &self,
+        channel: u32,
+        tx: async_channel::Sender<Frame>,
+        history_rows: usize,
+        replay_images: bool,
+        chunk_bytes: usize,
+    ) -> u64 {
+        let history_rows = history_rows.min(MAX_ATTACH_HISTORY);
+        let _gate = self.lock_feed_gate();
+        let term = self.term.lock();
+        let snapshot = self.attach_paint_locked(&term, history_rows, replay_images);
+        let chunk_bytes = chunk_bytes.max(1);
+        for chunk in snapshot.chunks(chunk_bytes) {
+            let _ = tx.try_send(Frame::data(channel, chunk.to_vec()));
+        }
+        let id = self.hub.subscribe(channel, tx.clone());
+        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Ok(payload) = serde_json::to_vec(&meta) {
+            let _ = tx.try_send(Frame::new(channel, super::protocol::Kind::Meta, payload));
+        }
+        if self.state() == State::Finished {
+            let _ = tx.try_send(Frame::new(
+                channel,
+                super::protocol::Kind::Close,
+                b"{}".to_vec(),
+            ));
+        }
+        drop(term);
+        id
+    }
+
     /// 挂接时的完整重放序列：回滚历史 + 当前屏幕 + kitty 图像。
     ///
     /// 与 [`Self::snapshot`] 的区别只在"重连要不要看到断开前的历史"：
@@ -376,19 +434,18 @@ impl TerminalHandle {
     ///
     /// 图像回放放在文字**之后**：`a=p` 的普通放置靠光标定位，而文字重绘
     /// 会把光标放到程序当前的位置；先摆图再画字会被随后的逐行定位覆盖掉。
-    pub fn attach_paint(&self, history_rows: usize, replay_images: bool) -> Vec<u8> {
-        let history_rows = history_rows.min(MAX_ATTACH_HISTORY);
-        let mut out = render_screen(&self.term, history_rows);
+    fn attach_paint_locked(
+        &self,
+        term: &Term<ZedListenerShim>,
+        history_rows: usize,
+        replay_images: bool,
+    ) -> Vec<u8> {
+        let mut out = render_screen_locked(term, history_rows);
         if !replay_images {
             return out;
         }
 
-        // 行数取当前视口：回放只恢复看得见的放置（回滚区里的图需要把
-        // 负行号换成"历史第几行"，收益不抵复杂度，见 replay 模块文档）。
-        let rows = {
-            let term = self.term.lock();
-            term.grid().screen_lines()
-        };
+        let rows = term.grid().screen_lines();
         let storage = vt::kitty::storage::lock_unpoisoned(&self.kitty);
         let replay = vt::kitty::replay::encode(&storage, rows, KITTY_REPLAY_BUDGET);
         if !replay.bytes.is_empty() {
@@ -401,17 +458,18 @@ impl TerminalHandle {
                 replay.bytes.len()
             );
             out.extend_from_slice(&replay.bytes);
-            // 回放结束后把光标放回程序当前位置：`\x1b8` 恢复的是回放开始前
-            // 的位置，而文字重绘最后已经把光标设成了真实的那个。
-            let cursor = {
-                let term = self.term.lock();
-                term.grid().cursor.point
-            };
+            let cursor = term.grid().cursor.point;
             out.extend_from_slice(
                 format!("\x1b[{};{}H", cursor.line.0.max(0) + 1, cursor.column.0 + 1).as_bytes(),
             );
         }
         out
+    }
+
+    pub fn attach_paint(&self, history_rows: usize, replay_images: bool) -> Vec<u8> {
+        let history_rows = history_rows.min(MAX_ATTACH_HISTORY);
+        let term = self.term.lock();
+        self.attach_paint_locked(&term, history_rows, replay_images)
     }
 }
 
@@ -424,6 +482,12 @@ impl TerminalHandle {
 /// 这两件事只有守护进程能算，所以它探完用 [`Kind::Meta`] 推过来。
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TerminalMeta {
+    /// 终端窗口标题（程序设置的 OSC 0/2）。
+    #[serde(default)]
+    pub title: Option<String>,
+    /// 终端当前工作目录（OSC 7 / OSC 1337;CurrentDir）。
+    #[serde(default)]
+    pub cwd: Option<String>,
     /// 前台进程名（`None` = 前台就是 shell）。
     #[serde(default)]
     pub foreground: Option<String>,
@@ -467,13 +531,37 @@ pub struct AgentHookState {
     agent: Option<CLIAgent>,
     /// 最近一次事件驱动出的回合状态。没有 agent 时保持 `None`。
     session: Option<AgentSessionState>,
+    /// 终端窗口标题（OSC 0/2）。GUI 重连后靠它恢复标签/窗口标题。
+    title: Option<String>,
+    /// 终端当前工作目录（OSC 7 / OSC 1337;CurrentDir / OSC 633;P;Cwd=）。
+    cwd: Option<String>,
     /// 状态每变一次就加一，读循环据此决定是否广播 Meta。
     revision: u64,
 }
 
 impl AgentHookState {
     fn observe(&mut self, content: &[u8]) {
+        let mut changed = false;
+        if let Some(rest) = content
+            .strip_prefix(b"0;")
+            .or_else(|| content.strip_prefix(b"2;"))
+        {
+            let title = String::from_utf8_lossy(rest).into_owned();
+            let title = if title.is_empty() { None } else { Some(title) };
+            if self.title != title {
+                self.title = title;
+                changed = true;
+            }
+        } else if let Some(path) = parse_cwd_osc(content)
+            && self.cwd.as_deref() != Some(path.as_str())
+        {
+            self.cwd = Some(path);
+            changed = true;
+        }
         let Some(event) = agent::parse_agent_event(content) else {
+            if changed {
+                self.revision = self.revision.wrapping_add(1);
+            }
             return;
         };
         if event.agent.is_some() {
@@ -484,6 +572,9 @@ impl AgentHookState {
         }
         if let Some(session) = self.session.as_mut() {
             session.apply_event(&event);
+            changed = true;
+        }
+        if changed {
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -492,6 +583,48 @@ impl AgentHookState {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+}
+
+/// 从 OSC 7 / 1337;CurrentDir / 633;P;Cwd= 提取工作目录。
+fn parse_cwd_osc(content: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(content).ok()?.trim();
+    if let Some(uri) = text.strip_prefix("7;") {
+        let uri = uri.trim();
+        let path = uri.split_once("://").map(|(_, rest)| rest)?;
+        // file://host/path：取第一个 '/' 之后的部分；无路径部分则忽略。
+        let slash = path.find('/')?;
+        let path = &path[slash..];
+        let decoded = percent_decode(path);
+        return (!decoded.is_empty()).then_some(decoded);
+    }
+    if let Some(path) = text.strip_prefix("1337;CurrentDir=") {
+        let path = path.trim();
+        return (!path.is_empty()).then(|| path.to_string());
+    }
+    if let Some(path) = text.strip_prefix("633;P;Cwd=") {
+        let path = path.trim();
+        return (!path.is_empty()).then(|| path.to_string());
+    }
+    None
+}
+
+fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 把终端扫描器看到的 OSC 交给 [`AgentHookState`] 的 [`OscSink`]。
@@ -531,6 +664,12 @@ pub fn agent_hook_state() -> (
 /// `apply_agent_events` 的优先级一致。前台已经被确认是 shell 时，回合状态
 /// 也必须清掉——否则 agent 退出后 Tab 上会残留一个永远不会熄灭的状态点。
 pub fn compose_terminal_meta(mut probe: TerminalMeta, hook: &AgentHookState) -> TerminalMeta {
+    if hook.title.is_some() {
+        probe.title = hook.title.clone();
+    }
+    if hook.cwd.is_some() {
+        probe.cwd = hook.cwd.clone();
+    }
     if probe.foreground.is_none() {
         probe.agent = None;
         probe.agent_session = None;
@@ -613,6 +752,7 @@ pub fn probe_terminal_meta(
         argv: Some(argv),
         agent,
         agent_session: None,
+        ..Default::default()
     })
 }
 
@@ -653,7 +793,10 @@ pub fn probe_terminal_meta(
 /// （`crates/ghostty-vt/src/lib.rs`）：软重置 → 关掉全部模式 → 清屏 →
 /// 需要时进备用屏 → 画内容 → 恢复光标/标题。
 pub fn render_screen(term: &FairMutex<Term<ZedListenerShim>>, history_rows: usize) -> Vec<u8> {
-    let term = term.lock();
+    render_screen_locked(&term.lock(), history_rows)
+}
+
+fn render_screen_locked(term: &Term<ZedListenerShim>, history_rows: usize) -> Vec<u8> {
     let grid = term.grid();
     let rows = grid.screen_lines();
     let cols = grid.columns();
@@ -748,6 +891,19 @@ pub fn render_screen(term: &FairMutex<Term<ZedListenerShim>>, history_rows: usiz
         format!("\x1b[{};{}H", cursor.line.0.max(0) + 1, cursor.column.0 + 1).as_bytes(),
     );
     out.extend_from_slice(encode_terminal_modes(mode).as_bytes());
+    // 光标形状与闪烁（DECSCUSR）：1/2 闪烁/稳定方块，3/4 下划线，5/6 竖线。
+    let style = term.cursor_style();
+    let code = match (style.shape, style.blinking) {
+        (alacritty_terminal::vte::ansi::CursorShape::Block, true) => 1,
+        (alacritty_terminal::vte::ansi::CursorShape::Block, false) => 2,
+        (alacritty_terminal::vte::ansi::CursorShape::Underline, true) => 3,
+        (alacritty_terminal::vte::ansi::CursorShape::Underline, false) => 4,
+        (alacritty_terminal::vte::ansi::CursorShape::Beam, true) => 5,
+        (alacritty_terminal::vte::ansi::CursorShape::Beam, false) => 6,
+        (alacritty_terminal::vte::ansi::CursorShape::HollowBlock, _) => 2,
+        (alacritty_terminal::vte::ansi::CursorShape::Hidden, _) => 2,
+    };
+    out.extend_from_slice(format!("\x1b[{code} q").as_bytes());
 
     out
 }
@@ -809,21 +965,40 @@ fn push_line_text(
         alacritty_terminal::vte::ansi::Color,
         alacritty_terminal::vte::ansi::Color,
         alacritty_terminal::term::cell::Flags,
+        Option<alacritty_terminal::vte::ansi::Color>,
     )> = None;
+    let mut current_link: Option<(String, String)> = None;
     for col in 0..trailing_blank {
         let cell = &line[alacritty_terminal::index::Column(col)];
         // 占位格不输出：它的列宽已经由前一个宽字符占掉了。
         if cell.flags.intersects(spacer_flags) {
             continue;
         }
-        if current != Some((cell.fg, cell.bg, cell.flags)) {
-            sgr_into(out, &cell.fg, &cell.bg, cell.flags);
-            current = Some((cell.fg, cell.bg, cell.flags));
+        let underline = cell.underline_color();
+        let style = (cell.fg, cell.bg, cell.flags, underline);
+        if current != Some(style) {
+            sgr_into(out, &cell.fg, &cell.bg, cell.flags, underline);
+            current = Some(style);
+        }
+        let link = cell
+            .hyperlink()
+            .map(|link| (link.id().to_string(), link.uri().to_string()));
+        if link != current_link {
+            match &link {
+                Some((id, uri)) => {
+                    out.extend_from_slice(format!("\x1b]8;id={id};{uri}\x1b\\").as_bytes());
+                }
+                None => out.extend_from_slice(b"\x1b]8;;\x1b\\"),
+            }
+            current_link = link;
         }
         let mut buf = [0u8; 4];
         out.extend_from_slice(cell.c.encode_utf8(&mut buf).as_bytes());
     }
     let _ = history;
+    if current_link.is_some() {
+        out.extend_from_slice(b"\x1b]8;;\x1b\\");
+    }
     out.extend_from_slice(b"\x1b[0m");
 }
 
@@ -863,6 +1038,17 @@ fn encode_terminal_modes(mode: TermMode) -> String {
         set(mode.contains(TermMode::FOCUS_IN_OUT))
     ));
 
+    // 应用小键盘、插入模式、原点模式、换行模式、备用屏滚轮、UTF-8 鼠标。
+    out.push_str(&format!(
+        "\x1b[?66{}\x1b[4{}\x1b[?6{}\x1b[20{}\x1b[?1007{}\x1b[?1005{}",
+        set(mode.contains(TermMode::APP_KEYPAD)),
+        set(mode.contains(TermMode::INSERT)),
+        set(mode.contains(TermMode::ORIGIN)),
+        set(mode.contains(TermMode::LINE_FEED_NEW_LINE)),
+        set(mode.contains(TermMode::ALTERNATE_SCROLL)),
+        set(mode.contains(TermMode::UTF8_MOUSE)),
+    ));
+
     // 显示光标（放在最后：画内容期间光标不该乱跳）。
     out.push_str(&format!(
         "\x1b[?25{}",
@@ -874,6 +1060,29 @@ fn encode_terminal_modes(mode: TermMode) -> String {
         "\x1b[?7{}",
         set(mode.contains(TermMode::LINE_WRAP))
     ));
+
+    // kitty 键盘协议：daemon 的 Term 开启了 `kitty_keyboard`，程序在里面
+    // 切到 CSI u 时，GUI 重连后的本地 Term 仍停在默认的 legacy 模式，按键
+    // 编码会与实际程序期待不一致。用 `CSI > flags u` 恢复协议栈顶模式。
+    let mut flags: u32 = 0;
+    if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        flags |= 1;
+    }
+    if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+        flags |= 2;
+    }
+    if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        flags |= 4;
+    }
+    if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        flags |= 8;
+    }
+    if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+        flags |= 16;
+    }
+    if flags > 0 {
+        out.push_str(&format!("\x1b[>{flags}u"));
+    }
 
     out
 }
@@ -888,6 +1097,7 @@ fn sgr_into(
     fg: &alacritty_terminal::vte::ansi::Color,
     bg: &alacritty_terminal::vte::ansi::Color,
     flags: alacritty_terminal::term::cell::Flags,
+    underline: Option<alacritty_terminal::vte::ansi::Color>,
 ) {
     use alacritty_terminal::term::cell::Flags;
 
@@ -896,7 +1106,6 @@ fn sgr_into(
         (Flags::BOLD, ";1"),
         (Flags::DIM, ";2"),
         (Flags::ITALIC, ";3"),
-        (Flags::UNDERLINE, ";4"),
         (Flags::INVERSE, ";7"),
         (Flags::HIDDEN, ";8"),
         (Flags::STRIKEOUT, ";9"),
@@ -904,6 +1113,17 @@ fn sgr_into(
         if flags.contains(flag) {
             out.extend_from_slice(code.as_bytes());
         }
+    }
+    if flags.contains(Flags::UNDERCURL) {
+        out.extend_from_slice(b";4:3");
+    } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+        out.extend_from_slice(b";4:2");
+    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+        out.extend_from_slice(b";4:4");
+    } else if flags.contains(Flags::DASHED_UNDERLINE) {
+        out.extend_from_slice(b";4:5");
+    } else if flags.contains(Flags::UNDERLINE) {
+        out.extend_from_slice(b";4");
     }
     match fg {
         Color::Named(n) => push_named_sgr(out, *n, false),
@@ -933,6 +1153,32 @@ fn sgr_into(
         Color::Indexed(i) => {
             out.extend_from_slice(b";48;5;");
             push_u8(out, *i);
+        }
+    }
+    if let Some(color) = underline {
+        match color {
+            Color::Named(n) => {
+                // 命名色按 SGR 58 无法表达名称，用对应调色值。
+                let rgb = default_color_for(n as usize);
+                out.extend_from_slice(b";58;2;");
+                push_u8(out, rgb.r);
+                out.push(b';');
+                push_u8(out, rgb.g);
+                out.push(b';');
+                push_u8(out, rgb.b);
+            }
+            Color::Spec(rgb) => {
+                out.extend_from_slice(b";58;2;");
+                push_u8(out, rgb.r);
+                out.push(b';');
+                push_u8(out, rgb.g);
+                out.push(b';');
+                push_u8(out, rgb.b);
+            }
+            Color::Indexed(i) => {
+                out.extend_from_slice(b";58;5;");
+                push_u8(out, i);
+            }
         }
     }
     out.push(b'm');
@@ -993,15 +1239,78 @@ fn named_sgr_code(n: alacritty_terminal::vte::ansi::NamedColor, background: bool
     }
 }
 
-/// `Term` 的事件监听器。
-///
-/// 守护进程里不需要 `Event::Wakeup`（没有 UI），但 `Term::new` 要求一个
-/// 监听器。用一个什么都不做的实现。
+/// 由 `Term` 查询产生的应答（DA1/DSR/光标位置等）在守护进程没有 viewer 时
+/// 需要有人回答；`ZedListenerShim` 把这些 `PtyWrite` / 尺寸请求收进共享队列。
 #[derive(Clone)]
-pub struct ZedListenerShim(pub std::sync::mpsc::Sender<()>);
+pub struct ZedListenerShim {
+    pub tx: std::sync::mpsc::Sender<String>,
+    pub geometry: Arc<Mutex<WindowSize>>,
+}
 
 impl alacritty_terminal::event::EventListener for ZedListenerShim {
-    fn send_event(&self, _event: alacritty_terminal::event::Event) {}
+    fn send_event(&self, event: alacritty_terminal::event::Event) {
+        use alacritty_terminal::event::Event;
+        match event {
+            Event::PtyWrite(text) => {
+                let _ = self.tx.send(text);
+            }
+            Event::ClipboardLoad(_, format) => {
+                // 守护进程没有系统剪贴板；OSC 52 读请求返回空内容，避免
+                // 程序无限等待。
+                let _ = self.tx.send(format(""));
+            }
+            Event::ColorRequest(index, format) => {
+                // OSC 4 / 10 / 11 / 12 查询：没有 viewer 时用标准 ANSI
+                // 默认色回答（客户端自己的 VT 会按主题色回答）。
+                let _ = self.tx.send(format(default_color_for(index)));
+            }
+            Event::TextAreaSizeRequest(format) => {
+                let size = *self.geometry.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.tx.send(format(size));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn default_color_for(index: usize) -> Rgb {
+    // xterm 默认 16 色 + 前景/背景/光标；索引含义与 alacritty NamedColor 一致。
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0x00, 0x00, 0x00),
+        (0xcd, 0x00, 0x00),
+        (0x00, 0xcd, 0x00),
+        (0xcd, 0xcd, 0x00),
+        (0x00, 0x00, 0xee),
+        (0xcd, 0x00, 0xcd),
+        (0x00, 0xcd, 0xcd),
+        (0xe5, 0xe5, 0xe5),
+        (0x7f, 0x7f, 0x7f),
+        (0xff, 0x00, 0x00),
+        (0x00, 0xff, 0x00),
+        (0xff, 0xff, 0x00),
+        (0x5c, 0x5c, 0xff),
+        (0xff, 0x00, 0xff),
+        (0x00, 0xff, 0xff),
+        (0xff, 0xff, 0xff),
+    ];
+    let (r, g, b) = match index {
+        0..=15 => ANSI[index],
+        16..=231 => {
+            let n = index - 16;
+            let levels = [0u8, 95, 135, 175, 215, 255];
+            (levels[n / 36], levels[(n / 6) % 6], levels[n % 6])
+        }
+        232..=255 => {
+            let v = 8 + ((index - 232) as u8) * 10;
+            (v, v, v)
+        }
+        // Foreground / Background / Cursor
+        256 | 267 => (0xd0, 0xd0, 0xd0),
+        257 | 268 => (0x00, 0x00, 0x00),
+        258 => (0xd0, 0xd0, 0xd0),
+        _ => (0xd0, 0xd0, 0xd0),
+    };
+    Rgb { r, g, b }
 }
 
 impl TerminalHandle {
@@ -1035,6 +1344,7 @@ impl TerminalHandle {
         kitty_enabled: bool,
         shell_pgid: Option<i32>,
         waker: Option<Arc<polling::Poller>>,
+        geometry: Arc<Mutex<WindowSize>>,
     ) -> Self {
         Self {
             address,
@@ -1055,6 +1365,8 @@ impl TerminalHandle {
             shell_pgid,
             meta: Mutex::new(TerminalMeta::default()),
             hub: Arc::new(super::pump::Hub::new()),
+            feed_gate: Mutex::new(()),
+            geometry,
             waker,
         }
     }
@@ -1134,6 +1446,13 @@ impl TerminalHandle {
             shell_pgid: None,
             meta: Mutex::new(TerminalMeta::default()),
             hub: Arc::new(super::pump::Hub::new()),
+            feed_gate: Mutex::new(()),
+            geometry: Arc::new(Mutex::new(WindowSize {
+                num_lines: 4,
+                num_cols: 20,
+                cell_width: 9,
+                cell_height: 18,
+            })),
         }
     }
 
@@ -1184,7 +1503,15 @@ mod tests {
 
     fn test_term() -> Arc<FairMutex<Term<ZedListenerShim>>> {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let listener = ZedListenerShim(tx);
+        let listener = ZedListenerShim {
+            tx,
+            geometry: Arc::new(Mutex::new(WindowSize {
+                num_lines: 4,
+                num_cols: 20,
+                cell_width: 9,
+                cell_height: 18,
+            })),
+        };
         let bounds = alacritty_terminal::term::test::TermSize::new(20, 4);
         Arc::new(FairMutex::new(Term::new(
             Config::default(),
@@ -1242,7 +1569,15 @@ mod tests {
         let client = Arc::new(FairMutex::new(Term::new(
             Config::default(),
             &alacritty_terminal::term::test::TermSize::new(20, 4),
-            ZedListenerShim(std::sync::mpsc::channel().0),
+            ZedListenerShim {
+                tx: std::sync::mpsc::channel().0,
+                geometry: Arc::new(Mutex::new(WindowSize {
+                    num_lines: 4,
+                    num_cols: 20,
+                    cell_width: 9,
+                    cell_height: 18,
+                })),
+            },
         )));
         {
             let mut t = client.lock();
@@ -1385,6 +1720,132 @@ mod tests {
         assert!(
             snapshot.contains("\x1b[?1006h"),
             "要带 SGR 编码: {snapshot:?}"
+        );
+    }
+
+    /// **kitty 键盘协议模式也要随快照恢复。**
+    ///
+    /// 回归价值：daemon 的 Term 开启 `kitty_keyboard`，程序若在挂接前切到
+    /// CSI u，GUI 重连后的本地 Term 仍按 legacy 编码，修改键/Shift+Enter
+    /// 等按键会发错。
+    #[test]
+    fn snapshot_restores_kitty_keyboard_mode() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let listener = ZedListenerShim {
+            tx,
+            geometry: Arc::new(Mutex::new(WindowSize {
+                num_lines: 4,
+                num_cols: 20,
+                cell_width: 9,
+                cell_height: 18,
+            })),
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config {
+                kitty_keyboard: true,
+                ..Config::default()
+            },
+            &alacritty_terminal::term::test::TermSize::new(20, 4),
+            listener,
+        )));
+        let handle = TerminalHandle::new_for_tests("t1", term);
+        handle.feed_for_tests(b"\x1b[>1u");
+        let snapshot = String::from_utf8_lossy(&handle.snapshot()).into_owned();
+        assert!(
+            snapshot.contains("\x1b[>1u"),
+            "快照必须恢复 kitty 键盘协议标志: {snapshot:?}"
+        );
+    }
+
+    /// OSC 0/2 标题与 OSC 7 工作目录必须进入 `TerminalMeta`，GUI 重连后
+    /// 才能恢复窗口标题和标签目录。
+    #[test]
+    fn hook_state_records_title_and_cwd_for_meta() {
+        let (_, state) = agent_hook_state();
+        let mut hook = state.lock().unwrap();
+        hook.observe(b"2;build log");
+        hook.observe(b"7;file://host/tmp/my%20repo");
+        let meta = compose_terminal_meta(TerminalMeta::default(), &hook);
+        assert_eq!(meta.title.as_deref(), Some("build log"));
+        assert_eq!(meta.cwd.as_deref(), Some("/tmp/my repo"));
+    }
+
+    /// **快照还要恢复光标形状（DECSCUSR）**，且不能生成非法的参数。
+    #[test]
+    fn snapshot_restores_cursor_style() {
+        let term = test_term();
+        let handle = TerminalHandle::new_for_tests("t1", term);
+        handle.feed_for_tests(b"\x1b[5 q");
+        let snapshot = String::from_utf8_lossy(&handle.snapshot()).into_owned();
+        assert!(
+            snapshot.contains("\x1b[5 q"),
+            "快照必须恢复闪烁竖线光标: {snapshot:?}"
+        );
+    }
+
+    /// **快照必须把 OSC 8 超链接和带颜色的下划线也重放。**
+    #[test]
+    fn snapshot_restores_hyperlinks_and_underline_colour() {
+        let term = test_term();
+        let handle = TerminalHandle::new_for_tests("t1", term);
+        handle.feed_for_tests(
+            b"\x1b]8;id=abc;https://example.com\x1b\\link\x1b]8;;\x1b\\              \x1b[4:3m\x1b[58;2;1;2;3mcolor\x1b[0m",
+        );
+        let snapshot = String::from_utf8_lossy(&handle.snapshot()).into_owned();
+        assert!(
+            snapshot.contains("https://example.com"),
+            "快照必须保留 OSC 8 链接: {snapshot:?}"
+        );
+        assert!(
+            snapshot.contains("58;2;1;2;3"),
+            "快照必须保留下划线颜色: {snapshot:?}"
+        );
+        assert!(
+            snapshot.contains("4:3"),
+            "快照必须保留花式下划线: {snapshot:?}"
+        );
+    }
+
+    /// **没有 viewer 时 `Term` 的事件应答不能丢：DA1 / DSR / OSC 颜色查询。**
+    #[test]
+    fn listener_answers_terminal_queries_without_a_viewer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let geometry = Arc::new(Mutex::new(WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 9,
+            cell_height: 18,
+        }));
+        let listener = ZedListenerShim {
+            tx,
+            geometry: geometry.clone(),
+        };
+        let term = FairMutex::new(Term::new(
+            Config::default(),
+            &alacritty_terminal::term::test::TermSize::new(20, 4),
+            listener,
+        ));
+        let mut processor = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        {
+            let mut t = term.lock();
+            processor.advance(&mut *t, b"\x1b[c\x1b[6n\x1b]11;?\x1b\\\x1b[14t");
+        }
+        let replies: Vec<String> = rx.try_iter().collect();
+        let joined = replies.join("");
+        assert!(joined.contains("\x1b[?6c"), "DA1 必须有应答: {joined:?}");
+        assert!(
+            joined.contains("\x1b[1;1R"),
+            "DSR 光标位置必须有应答: {joined:?}"
+        );
+        assert!(
+            joined.contains("]11;rgb:0000/0000/0000"),
+            "OSC 11 背景色查询必须有应答: {joined:?}"
+        );
+        assert!(
+            joined.contains("\x1b[4;432;720t"),
+            "CSI 14 t 必须按当前几何回答像素尺寸: {joined:?}"
         );
     }
 
@@ -1776,6 +2237,7 @@ mod tests {
                 session_id: Some("session-1".into()),
                 ..Default::default()
             }),
+            ..Default::default()
         };
         handle.broadcast_meta(&meta);
 
@@ -1805,6 +2267,7 @@ mod tests {
                 cwd: Some(std::path::PathBuf::from("/repo")),
                 inferred: false,
             }),
+            ..Default::default()
         };
         let encoded = serde_json::to_vec(&meta).expect("meta should serialize");
         let decoded: TerminalMeta = serde_json::from_slice(&encoded).expect("meta should parse");
@@ -1892,6 +2355,7 @@ mod tests {
             argv: Some(vec!["nvim".into(), "src/main.rs".into()]),
             agent: None,
             agent_session: None,
+            ..Default::default()
         };
         let meta = compose_terminal_meta(probe, &hook);
 
@@ -1925,6 +2389,7 @@ mod tests {
             argv: Some(vec!["my-claude-wrapper".into()]),
             agent: None,
             agent_session: None,
+            ..Default::default()
         };
         let meta = compose_terminal_meta(probe, &hook);
         assert_eq!(

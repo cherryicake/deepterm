@@ -52,12 +52,32 @@ impl InstanceLock {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        #[cfg(not(windows))]
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&path)?;
+        #[cfg(windows)]
+        let file = {
+            // Windows 没有 flock：以 `share_mode(0)` 独占打开锁文件。第二个
+            // 实例会在 open 时收到 ERROR_SHARING_VIOLATION(32)，正好等价于
+            // “锁被别人持有”；进程崩溃时内核自动关闭句柄释放锁。
+            use std::os::windows::fs::OpenOptionsExt as _;
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(e) if e.raw_os_error() == Some(32) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
 
         if !try_lock(&file)? {
             return Ok(None);
@@ -96,16 +116,10 @@ fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
     }
 }
 
-/// Windows 上没有 `flock`，用"独占打开"模拟。
-///
-/// 独占打开（`share_mode(0)`）时，第二个进程的 `open` 会直接失败——语义
-/// 与 `flock` 等价，且同样由内核在进程退出时释放。
+/// Windows 上没有 `flock`，独占语义由 [`InstanceLock::acquire`] 里的
+/// `share_mode(0)` 打开保证；能走到这里就说明本进程已经持有唯一句柄。
 #[cfg(windows)]
-fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
-    // 文件已经以共享模式打开过了，这里改用句柄自身的排他语义：
-    // 如果另一个进程独占了同名文件，我们根本打不开它（在 `acquire` 里
-    // 就会失败），所以走到这里就说明我们是唯一持有者。
-    let _ = file;
+fn try_lock(_file: &std::fs::File) -> std::io::Result<bool> {
     Ok(true)
 }
 

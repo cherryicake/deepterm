@@ -170,6 +170,12 @@ pub enum Kind {
     /// 守护进程有 fd，探测之后用这条帧把结论推给客户端。只在**内容变化时**
     /// 发送，所以稳态下没有额外流量。
     Meta = 6,
+    /// 与 holder/上游的连接丢失：该 channel 暂时收不到数据，但程序未必退出。
+    ///
+    /// 与 [`Kind::Close`] 严格区分：Close 表示程序真的退出了（客户端应关闭
+    /// 终端），Lost 表示观看链路断了（客户端应尝试重新 attach）。旧客户端
+    /// 会在 `_ => {}` 里忽略它，行为退回原来的冻结；新客户端会触发重连。
+    Lost = 7,
 }
 
 impl Kind {
@@ -181,6 +187,7 @@ impl Kind {
             3 => Self::Resize,
             4 => Self::Credit,
             6 => Self::Meta,
+            7 => Self::Lost,
             _ => return None,
         })
     }
@@ -324,6 +331,17 @@ mod tests {
 
         let frame = read_frame(&mut Cursor::new(buf)).unwrap().unwrap();
         assert_eq!(frame, original);
+    }
+
+    /// 链路丢失帧可往返，且与普通 Close 区分。
+    #[test]
+    fn lost_frames_round_trip_with_their_kind() {
+        let original = Frame::new(4, Kind::Lost, b"{\"reason\":\"holder_lost\"}".to_vec());
+        let mut buf = Vec::new();
+        original.write_to(&mut buf).unwrap();
+        let frame = read_frame(&mut Cursor::new(buf)).unwrap().unwrap();
+        assert_eq!(frame, original);
+        assert_ne!(frame.kind, Kind::Close);
     }
 
     /// channel 0 上的 JSON 控制帧可往返。

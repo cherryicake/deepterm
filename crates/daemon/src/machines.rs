@@ -114,6 +114,25 @@ impl Machine {
     }
 }
 
+/// 机器配置不允许携带内联明文凭据（只接受 Keychain 引用 / Agent / Auto）。
+///
+/// `machines.json` 会被守护进程长期落盘并反复读写；虽然新版本用 0600 写，
+/// 但旧格式的 `Password { password }` / `PrivateKey { passphrase }` 仍然
+/// 是明文。GUI 早在 `ssh.json` 保存时就会阻断这类条目，这里再收一次口：
+/// 要么让上层先完成迁移，要么明确报错，不要静默把密码写到磁盘上。
+fn reject_inline_credentials(ssh: &SshConnectionConfig) -> Result<(), String> {
+    match &ssh.auth_method {
+        ssh::config::AuthMethod::Password { .. } => {
+            Err("拒绝保存机器配置：包含明文密码，请先完成 Keychain 迁移".into())
+        }
+        ssh::config::AuthMethod::PrivateKey {
+            passphrase: Some(_),
+            ..
+        } => Err("拒绝保存机器配置：包含明文私钥口令，请先完成 Keychain 迁移".into()),
+        _ => Ok(()),
+    }
+}
+
 /// 机器配置的落盘部分与运行时监督分开。
 pub struct MachineBook {
     path: std::path::PathBuf,
@@ -200,6 +219,7 @@ impl MachineBook {
         if let Some(session) = session.as_deref() {
             super::validate_session(session)?;
         }
+        reject_inline_credentials(&ssh)?;
         let mut machines = self.lock();
         if let Some(existing) = machines
             .iter_mut()
@@ -266,6 +286,10 @@ impl MachineBook {
     /// 昵称后再恢复标签，就会凭空多出一条机器记录。恢复路径手里有旧地址的
     /// 前缀（也就是条目名），那才是稳定的机器身份，用它定位才不会越同步越多。
     pub fn update_ssh(&self, target: &str, ssh: SshConnectionConfig) -> Option<Machine> {
+        if reject_inline_credentials(&ssh).is_err() {
+            log::warn!("拒绝同步机器 {target} 的配置：包含内联明文凭据");
+            return None;
+        }
         let mut machines = self.lock();
         let machine = machines
             .iter_mut()
@@ -309,7 +333,8 @@ impl MachineBook {
 
     fn save_locked(&self, machines: &[Machine]) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(machines).map_err(|e| e.to_string())?;
-        support::fs_atomic::atomic_write(&self.path, &bytes).map_err(|e| e.to_string())
+        support::fs_atomic::atomic_write_private(&self.path, &bytes, true)
+            .map_err(|e| e.to_string())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Machine>> {
@@ -1272,7 +1297,13 @@ impl MachineRuntime {
                 Ok(())
             }
             InstallOutcome::AlreadyInstalled { version, .. } => {
-                if active_kind == LinkKind::Updating && force {
+                if active_kind == LinkKind::Updating {
+                    // 版本不一致但磁盘上已是新版本：直接重启旧 core，否则
+                    // 监督线程会一直连回旧进程并重复走这条失败路径。
+                    deploy::restart_remote_core_only(&machine.ssh, machine.session.as_deref())?;
+                    return Ok(());
+                }
+                if force {
                     return Ok(());
                 }
                 Err(format!(
@@ -2023,11 +2054,15 @@ fn remote_connect_command(session: Option<&str>) -> String {
         // `session` 已由 `validate_session` 收口，这里仍然统一加引号：
         // 这是拼进 `sh -c` 的最后一道边，不该依赖上游一定校验过。
         Some(session) => {
-            let dir = shell_quote(&format!("$HOME/.local/share/deepterm/sessions/{session}"));
+            // `$HOME` 必须在远端展开：之前这里用 `shell_quote` 包成单引号，
+            // 远端收到的是字面量 `$HOME/...`，`[ -x ... ]` 永远为假，session
+            // 模式因此必然报 `deepcore is not installed here`。
+            // session 已由 `validate_session` 限制为 `[A-Za-z0-9._-]`。
             format!(
-                "export DEEPTERM_RUNTIME_DIR={dir}; \
-                 if [ -x {dir}/deepcore ]; then \
-                 exec {dir}/deepcore connect; \
+                "dir=\"$HOME/.local/share/deepterm/sessions/{session}\"; \
+                 export DEEPTERM_RUNTIME_DIR=\"$dir\"; \
+                 if [ -x \"$dir/deepcore\" ]; then \
+                 exec \"$dir/deepcore\" connect; \
                  else echo \"{MISSING_MARKER}\" >&2; exit 127; fi"
             )
         }
@@ -2039,14 +2074,6 @@ fn remote_connect_command(session: Option<&str>) -> String {
              else echo \"{MISSING_MARKER}\" >&2; exit 127; fi"
         ),
     }
-}
-
-/// POSIX 单引号转义。
-///
-/// 与 `deploy::shell_quote` 同一语义：单引号里的一切都是字面量，唯一的
-/// 特殊字符是单引号本身（闭合后接 `\'` 再重开）。
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn now_ms() -> u64 {
@@ -2246,6 +2273,76 @@ mod tests {
         assert!(!command.contains("%s"), "命令里不能留下未替换的格式占位符");
         assert!(command.contains(MISSING_MARKER));
         assert!(command.contains("connect"));
+    }
+
+    /// session 模式的远端命令必须让远端 shell 展开 `$HOME`。
+    ///
+    /// 回归价值：`shell_quote("$HOME/...")` 只会生成单引号字面量，远端
+    /// `[ -x '$HOME/.../deepcore' ]` 恒假，session 隔离模式完全连不上。
+    /// 这里用真实 `sh` 执行命令前缀，验证 `dir` 确实被展开成了家目录。
+    #[cfg(unix)]
+    #[test]
+    fn remote_session_command_expands_home_on_the_remote_shell() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "deepterm-remote-session-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let session_dir = dir.join(".local/share/deepterm/sessions/s1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let core = session_dir.join("deepcore");
+        std::fs::write(&core, b"#!/bin/sh\necho CONNECTED\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let command = remote_connect_command(Some("s1"));
+        // 把开头的 `dir=...; export ...; if [ -x ... ]; then exec ... connect`
+        // 截到 exec，避免真的启动一个长期进程；然后打印展开后的变量。
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("HOME", &dir)
+            .output()
+            .expect("run sh");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("CONNECTED") || stderr.contains("CONNECTED"),
+            "session 命令没有在展开后的 HOME 下找到 deepcore: stdout={stdout:?} stderr={stderr:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **`machines.json` 必须是 0600**，且不能把内联明文凭据落盘。
+    #[cfg(unix)]
+    #[test]
+    fn machine_file_is_private_and_inline_credentials_are_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (book1, path1) = book();
+        let ssh = SshConnectionConfig::new("private.example", "root", AuthMethod::Agent);
+        book1.ensure(ssh, Some("box".into()), None).unwrap();
+        let mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "machines.json 不能对同机其他用户可读");
+        let _ = std::fs::remove_file(&path1);
+
+        let (book2, path2) = book();
+        let inline = SshConnectionConfig::new(
+            "secret.example",
+            "root",
+            AuthMethod::Password {
+                password: "hunter2".into(),
+            },
+        );
+        assert!(
+            book2.ensure(inline, Some("bad".into()), None).is_err(),
+            "内联明文密码不能写进 machines.json"
+        );
+        assert!(!path2.exists(), "被拒绝的配置不应留下文件");
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::protocol::{CONTROL, Frame};
+use super::protocol::{CONTROL, Frame, Kind};
 use super::transport;
 
 /// 等 holder 起来的最长时间。
@@ -92,27 +92,12 @@ pub struct HolderClient {
     pending_replies: Arc<Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Frame>>>>,
     /// 与 holder 的连接是否已断。
     closed: Arc<std::sync::atomic::AtomicBool>,
-    /// holder 的 channel → 转发目标。
+    /// holder 的 channel → 转发目标与登记前缓冲。
     ///
-    /// reader 线程收到数据帧后**就地改写 channel 号并转发**，不再为每个
-    /// 挂接起一条 relay 线程。
-    ///
-    /// # 为什么要这么改
-    ///
-    /// 旧实现是"每个 attach 一条 relay 线程"，core 里常驻十几条这样的线程，
-    /// 每条都在 `recv_blocking` 上等。它们还各自持有一份 `outgoing` 克隆，
-    /// 于是连接断开时根本无法靠 sender 计数判断"该退出了没有"——线程必须
-    /// 等下一次 `try_send` 失败才退，而如果那个 channel 再没数据，它就永久
-    /// 挂着。
-    ///
-    /// 现在转发在已有的 reader 线程里做（它本来就在读 socket），零额外线程，
-    /// 断开时路由直接随 map 一起清掉。
-    routes: Arc<Mutex<std::collections::HashMap<u32, Route>>>,
-    /// 路由尚未登记时提前到达的帧（按 channel 攒着）。
-    ///
-    /// 见 reader 线程里的说明：`attach` 的快照总在回复之前到达，这段缓冲
-    /// 就是为了不让它丢掉。
-    pending: Arc<Mutex<std::collections::HashMap<u32, Pending>>>,
+    /// 路由表与 `pending` 共用一把锁：登记路由、补发 pending、写入 held
+    /// 必须是同一个原子步骤，否则 reader 线程可能把更新的帧排在旧快照前，
+    /// 或把旧快照排到新输出后面。
+    routes: Arc<Mutex<RouteTable>>,
 }
 
 impl HolderClient {
@@ -175,6 +160,14 @@ struct Pending {
     bytes: usize,
 }
 
+/// 路由表与登记前缓冲。两者必须在同一把锁下变更，否则 reader 线程会在
+/// “登记路由”和“搬 pending”之间插入新帧，导致快照顺序错乱。
+#[derive(Default)]
+struct RouteTable {
+    routes: std::collections::HashMap<u32, Route>,
+    pending: std::collections::HashMap<u32, Pending>,
+}
+
 /// 单个 channel 最多攒多少字节。
 ///
 /// 正常情况这些数据毫秒内就会被认领，这个上限只防"holder 推了一个没人
@@ -227,20 +220,83 @@ fn snapshot_clients() -> Vec<Arc<HolderClient>> {
 }
 
 fn prune_closed() {
+    let closed: Vec<(String, PathBuf)> = {
+        let guard = holders_guard();
+        let Some(set) = guard.as_ref() else {
+            return;
+        };
+        set.clients
+            .iter()
+            .filter(|client| client.is_closed())
+            .map(|client| (client.info.instance.clone(), client.info.socket.clone()))
+            .collect()
+    };
+
+    // 连接断开但 holder 进程还活着（socket 仍在）：尝试重新握手接管，
+    // 相当于 herdr 的 holder relink。已挂接的 GUI 已经收到 `Kind::Lost`
+    // 并会重新 attach；只要按地址映射换到新连接即可。失败的旧连接交给
+    // 下面统一清理。
+    if !closed.is_empty() {
+        let mut replacements = Vec::new();
+        for (instance, socket) in closed {
+            if !socket.exists() {
+                continue;
+            }
+            match connect_existing_holder(&socket) {
+                Ok(reconnected) => {
+                    log::info!(
+                        "重新连接 holder: socket={} instance={}",
+                        socket.display(),
+                        reconnected.info.instance
+                    );
+                    replacements.push((instance, Arc::new(reconnected)));
+                }
+                Err(error) => {
+                    log::debug!(
+                        "无法重新连接 holder {}（{}）: {error}",
+                        socket.display(),
+                        instance
+                    );
+                }
+            }
+        }
+        if !replacements.is_empty() {
+            let mut guard = holders_guard();
+            if let Some(set) = guard.as_mut() {
+                for (old_instance, fresh) in replacements {
+                    let Some(pos) = set.clients.iter().position(|client| {
+                        client.info.instance == old_instance && client.is_closed()
+                    }) else {
+                        continue;
+                    };
+                    set.clients[pos] = fresh.clone();
+                    for holder in set.by_address.values_mut() {
+                        if holder.info.instance == old_instance {
+                            *holder = fresh.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut guard = holders_guard();
     let Some(set) = guard.as_mut() else {
         return;
     };
-    let live: std::collections::HashSet<PathBuf> = set
+    let live: std::collections::HashSet<(PathBuf, String)> = set
         .clients
         .iter()
         .filter(|client| !client.is_closed())
-        .map(|client| client.info.socket.clone())
+        .map(|client| (client.info.socket.clone(), client.info.instance.clone()))
         .collect();
-    set.clients
-        .retain(|client| !client.is_closed() || live.contains(client.socket()));
-    set.by_address
-        .retain(|_, client| live.contains(client.socket()));
+    set.clients.retain(|client| {
+        !client.is_closed()
+            || live.contains(&(client.info.socket.clone(), client.info.instance.clone()))
+    });
+    set.by_address.retain(|_, client| {
+        live.contains(&(client.info.socket.clone(), client.info.instance.clone()))
+    });
 }
 
 /// 接管运行时目录里所有还活着的 holder。
@@ -589,10 +645,14 @@ pub fn call_for_address(request: &Value) -> Option<HolderCall> {
 }
 
 /// 起一个新终端。地址由 core 统一分配，避免多个 holder 各自从 `t1` 开始。
+///
+/// 两次尝试复用**同一个地址**：如果第一次 `spawn` 已经成功、只是回复在
+/// 半路丢失，第二次用新地址重试会在 holder 里凭空多出一个没人看的
+/// shell；沿用同一地址时 holder 会返回已有终端。
 pub fn spawn(request: &Value) -> Option<HolderCall> {
+    let address = allocate_address();
     for _ in 0..2 {
         let holder = current_holder()?;
-        let address = allocate_address();
         let mut request = request.clone();
         request["address"] = json!(address);
         match holder.call(request) {
@@ -714,17 +774,18 @@ impl Drop for PendingHolderReply {
 impl HolderClient {
     fn from_stream(stream: transport::Stream, socket: PathBuf) -> std::io::Result<Self> {
         let read_stream = transport::try_clone(&stream)?;
+        // 握手失败时用它半关闭连接，让持有 read_stream 的 reader 线程收到
+        // EOF 并退出，而不是永久阻塞。
+        let abort_stream = transport::try_clone(&stream)?;
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = closed.clone();
         let pending_replies: Arc<
             Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Frame>>>,
         > = Arc::default();
         let reader_replies = pending_replies.clone();
-        // 各终端 channel 的输出接收端（core 侧订阅 holder 的输出）。
-        let routes: Arc<Mutex<std::collections::HashMap<u32, Route>>> = Arc::default();
+        // 路由与 pending 共用一把锁，保证登记路由/补发的原子性。
+        let routes: Arc<Mutex<RouteTable>> = Arc::default();
         let reader_routes = routes.clone();
-        let pending: Arc<Mutex<std::collections::HashMap<u32, Pending>>> = Arc::default();
-        let pending_rx = pending.clone();
 
         std::thread::Builder::new()
             .name("holder-reader".into())
@@ -780,16 +841,14 @@ impl HolderClient {
                             enum Action {
                                 Send(async_channel::Sender<Frame>, Frame),
                                 Hold,
-                                Buffer(Frame),
                             }
                             let kind = frame.kind;
                             let payload = frame.payload;
                             let action = {
-                                let mut routes = reader_routes
+                                let mut table = reader_routes
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-                                match routes.get_mut(&channel) {
+                                match table.routes.get_mut(&channel) {
                                     Some(route) if route.paused => {
                                         // 还没开闸（attach 的回复还在路上）：
                                         // 攒着，等 `resume` 按序放行。
@@ -804,7 +863,16 @@ impl HolderClient {
                                         route.tx.clone(),
                                         Frame::new(route.local_channel, kind, payload),
                                     ),
-                                    None => Action::Buffer(Frame::new(channel, kind, payload)),
+                                    None => {
+                                        let buf = table.pending.entry(channel).or_default();
+                                        // 上限保护：没人来认领的 channel 不该
+                                        // 无限吃内存（正常会在毫秒内被取走）。
+                                        if buf.bytes + payload.len() <= MAX_PENDING {
+                                            buf.bytes += payload.len();
+                                            buf.frames.push(Frame::new(channel, kind, payload));
+                                        }
+                                        Action::Hold
+                                    }
                                 }
                             };
                             match action {
@@ -813,35 +881,11 @@ impl HolderClient {
                                         reader_routes
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .routes
                                             .remove(&channel);
                                     }
                                 }
                                 Action::Hold => {}
-                                Action::Buffer(frame) => {
-                                    // 路由还没登记：**不能丢**。
-                                    //
-                                    // `attach` 的流程是 holder 先把整屏快照
-                                    // 推过来、再回复 channel 号，而转发层拿到
-                                    // channel 号之后才登记路由。中间这段窗口里
-                                    // 的帧（正是那份快照）到这里时路由还不存在。
-                                    //
-                                    // 丢掉它的后果非常具体：客户端收不到
-                                    // `?1049h`，本地 VT 停在主屏，画面被当成
-                                    // 普通输出追加、滚轮能整体滚走——也就是
-                                    // "nvim 不再像全屏程序"。
-                                    //
-                                    // 先攒着，登记路由时补发。
-                                    let mut p = pending_rx
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let buf = p.entry(channel).or_default();
-                                    // 上限保护：没人来认领的 channel 不该
-                                    // 无限吃内存（正常会在毫秒内被取走）。
-                                    if buf.bytes + frame.payload.len() <= MAX_PENDING {
-                                        buf.bytes += frame.payload.len();
-                                        buf.frames.push(frame);
-                                    }
-                                }
                             }
                         }
                         Ok(None) => break,
@@ -851,7 +895,32 @@ impl HolderClient {
                         }
                     }
                 }
-                reader_routes
+                let lost: Vec<(async_channel::Sender<Frame>, Frame)> = {
+                    let mut table = reader_routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let lost = table
+                        .routes
+                        .values()
+                        .map(|route| {
+                            (
+                                route.tx.clone(),
+                                Frame::new(
+                                    route.local_channel,
+                                    Kind::Lost,
+                                    b"{\"reason\":\"holder_lost\"}".to_vec(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    table.routes.clear();
+                    table.pending.clear();
+                    lost
+                };
+                for (tx, frame) in lost {
+                    let _ = tx.try_send(frame);
+                }
+                reader_replies
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
@@ -863,6 +932,7 @@ impl HolderClient {
         {
             let mut buf = std::io::BufWriter::new(stream);
             let closed_flag = closed.clone();
+            let pending_replies_for_writer = pending_replies.clone();
             std::thread::Builder::new()
                 .name("holder-writer".into())
                 .spawn(move || {
@@ -872,6 +942,10 @@ impl HolderClient {
                         }
                     }
                     let _ = std::io::Write::flush(&mut buf);
+                    pending_replies_for_writer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                     closed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 })
                 // 创建失败必须上报：否则 `send` 在一个没有消费者的无界
@@ -890,9 +964,14 @@ impl HolderClient {
             pending_replies,
             closed,
             routes,
-            pending,
         };
-        client.info = client.handshake(&socket)?;
+        client.info = match client.handshake(&socket) {
+            Ok(info) => info,
+            Err(error) => {
+                let _ = transport::shutdown_both(&abort_stream);
+                return Err(error);
+            }
+        };
         client.info.current = holder_is_current(&client.info.build, client.info.draining);
         client
             .draining
@@ -924,6 +1003,12 @@ impl HolderClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(0, tx);
+        // 和其它 call 一样加清理守卫：超时/失败时摘掉 id=0，避免僵尸等待者
+        // 抢走后续不带 id 的旧 holder 回复。
+        let _pending = PendingHolderReply {
+            map: self.pending_replies.clone(),
+            id: 0,
+        };
         self.send(Frame::json(serde_json::to_vec(&request)?))?;
 
         match rx.recv_timeout(HOLDER_STARTUP) {
@@ -1028,56 +1113,43 @@ impl HolderClient {
         paused: bool,
     ) -> u64 {
         let ticket = next_ticket();
-        // 登记路由与取 pending 分两次加锁，不嵌套（与 reader 的加锁顺序一致，
-        // 避免 AB/BA 死锁形态）。
-        {
-            let mut routes = self
-                .routes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            routes.insert(
-                holder_channel,
-                Route {
-                    tx: tx.clone(),
-                    local_channel,
-                    held: Vec::new(),
-                    paused,
-                    ticket,
-                },
-            );
-        }
-        let buffered = self
-            .pending
+        let mut table = self
+            .routes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&holder_channel);
-        if let Some(pending) = buffered
-            && !pending.frames.is_empty()
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 搬运 pending 与插入路由在同一把锁里完成：否则 reader 线程可能在
+        // 两步之间把新帧塞进新路由的 held，或让更早的 pending 落到新帧后。
+        let buffered = table.pending.remove(&holder_channel);
+        let mut held = Vec::new();
+        if let Some(pending) = buffered {
             if paused {
-                // 还没开闸：先攒在路由里，等 `resume` 时一并发出。
-                let mut routes = self
-                    .routes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(route) = routes.get_mut(&holder_channel) {
-                    route.held.extend(
-                        pending
-                            .frames
-                            .into_iter()
-                            .map(|f| Frame::new(local_channel, f.kind, f.payload)),
-                    );
-                }
+                held.extend(
+                    pending
+                        .frames
+                        .into_iter()
+                        .map(|f| Frame::new(local_channel, f.kind, f.payload)),
+                );
             } else {
                 log::debug!(
                     "补发 {holder_channel} 的 {} 字节（登记前到达）",
                     pending.bytes
                 );
-                for f in pending.frames {
-                    let _ = tx.try_send(Frame::new(local_channel, f.kind, f.payload));
+                for frame in pending.frames {
+                    let _ = tx.try_send(Frame::new(local_channel, frame.kind, frame.payload));
                 }
             }
         }
+        table.routes.insert(
+            holder_channel,
+            Route {
+                tx,
+                local_channel,
+                held,
+                paused,
+                ticket,
+            },
+        );
+        drop(table);
         ticket
     }
 
@@ -1086,14 +1158,12 @@ impl HolderClient {
     /// 与 [`Self::resume`] 一样按 **holder 的** channel 号索引——那是路由表
     /// 的键，不是对端的本地编号。
     pub fn drop_route(&self, holder_channel: u32) {
-        self.routes
+        let mut table = self
+            .routes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&holder_channel);
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&holder_channel);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.routes.remove(&holder_channel);
+        table.pending.remove(&holder_channel);
     }
 
     /// 开闸：把压住的帧按序发出去。
@@ -1104,32 +1174,34 @@ impl HolderClient {
         if tickets.is_empty() {
             return;
         }
-        let drained: Vec<(async_channel::Sender<Frame>, u32, Vec<Frame>)> = {
-            let mut routes = self
-                .routes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            routes
-                .values_mut()
-                .filter(|r| tickets.contains(&r.ticket) && r.paused)
-                .map(|r| {
-                    r.paused = false;
-                    let held = std::mem::take(&mut r.held);
-                    (r.tx.clone(), r.local_channel, held)
-                })
-                .collect()
-        };
-        for (tx, local, held) in drained {
+        // 在持有路由表锁期间放行 held：一旦把 paused 置 false，reader 线程
+        // 就会开始把新帧直接投给 tx；如果先解锁再发 held，新帧会抢在旧帧
+        // 前面，画面顺序被打乱。
+        let mut table = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dropped = Vec::new();
+        for (&holder_channel, route) in table.routes.iter_mut() {
+            if !route.paused || !tickets.contains(&route.ticket) {
+                continue;
+            }
+            route.paused = false;
+            let held = std::mem::take(&mut route.held);
             if held.is_empty() {
                 continue;
             }
             let total: usize = held.iter().map(|f| f.payload.len()).sum();
-            log::info!("开闸 channel {local}：放行 {total} 字节");
+            log::info!("开闸 channel {}：放行 {total} 字节", route.local_channel);
             for frame in held {
-                if tx.try_send(frame).is_err() {
+                if route.tx.try_send(frame).is_err() {
+                    dropped.push(holder_channel);
                     break;
                 }
             }
+        }
+        for channel in dropped {
+            table.routes.remove(&channel);
         }
     }
 
@@ -1200,7 +1272,6 @@ impl HolderClient {
             pending_replies: Arc::default(),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             routes: Arc::default(),
-            pending: Arc::default(),
         }
     }
 }

@@ -91,13 +91,12 @@ fn install_signal_handlers() {
 #[cfg(not(unix))]
 fn install_signal_handlers() {}
 
-/// 启动守护进程的监听循环（阻塞）。
+/// 守护进程不能因空闲退出：PTY 在 holder 与远端机器里，core 的本地 registry
+/// 恒为空；旧逻辑会在关闭 GUI 五分钟后连带停掉 holder、远端 line 与隧道。
 pub fn run() -> std::io::Result<()> {
-    // core 不亲自持有 PTY：它随时可能被重启（升级、崩溃恢复），
-    // 亲自建 PTY 会让终端跟着一起死。转给 holder。
     run_at(
         super::socket_path(),
-        true,
+        false,
         super::connection::Backend::Holder,
         Machines::load_default(),
     )
@@ -106,8 +105,8 @@ pub fn run() -> std::io::Result<()> {
 /// 在指定 socket 上跑监听循环。
 ///
 /// 抽出来是为了让 holder 复用同一套接受/分发逻辑（它只是换了个地址）。
-/// `idle_exit` 控制"没终端时是否自行退出"：core 该退（用户关掉 deepterm
-/// 就别留空进程），holder 在有终端时要一直活着。
+/// `idle_exit` 控制"没终端时是否自行退出"：core 不退出（它的终端在 holder
+/// 与远端机器里，本地 registry 恒为空），holder 在终端清空后自行退出。
 pub fn run_at(
     socket: std::path::PathBuf,
     idle_exit: bool,
@@ -389,10 +388,32 @@ fn process_is_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY:`OpenProcess` 只请求查询权限，不改变目标进程；成功返回的句柄
+    // 由本函数通过 `CloseHandle` 归还。
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let mut code = 0u32;
+            // SAFETY:句柄有效，`code` 是本栈上可写出参。
+            let queried = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
+            // SAFETY:句柄由上面的 OpenProcess 返回，且只关闭一次。
+            let _ = unsafe { CloseHandle(handle) };
+            queried && code == STILL_ACTIVE.0 as u32
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn process_is_alive(_pid: u32) -> bool {
-    // Windows 上无法用信号探测：按"已残留"处理，交由 `create_new` 之外的
-    // 命名管道探测兜底。
     true
 }
 

@@ -51,12 +51,12 @@ pub struct Client {
     /// 一次性通道；谁的回复归谁，谁也不会吃别人的。
     pending_replies:
         Arc<std::sync::Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Frame>>>>,
-    /// 各终端 channel 的输出接收端。
+    /// 各终端 channel 的输出接收端与登记前缓冲。
     ///
     /// 挂接（attach）时在这里登记一个新 channel；reader 线程看到属于它的
-    /// 数据帧就投进对应的 `Sender`。没有登记的输出直接丢弃（那是别的
-    /// 连接留下的，或已经 detach 的）。
-    routes: Arc<std::sync::Mutex<std::collections::HashMap<u32, async_channel::Sender<Frame>>>>,
+    /// 数据帧就投进对应的 `Sender`。没有登记的输出先攒在同一个锁下的
+    /// `pending` 里，等 `attach_channel` 原子地排空并登记路由，避免漏帧。
+    routes: Arc<std::sync::Mutex<ClientRoutes>>,
     /// reader 线程是否已退出（守护进程没了）。
     closed: Arc<AtomicBool>,
     /// 建立连接的时刻，与 `last_rx_ms` 一起计算这条 line 已经静默多久。
@@ -68,8 +68,6 @@ pub struct Client {
     /// 只要还有终端输出或 status 回复在流动，line 就不算死；完全没有任何
     /// 字节超过上限，supervisor 才主动重拨。
     last_rx_ms: Arc<AtomicU64>,
-    /// 路由尚未登记时提前到达的帧（见 `attach_channel`）。
-    pending: Arc<std::sync::Mutex<std::collections::HashMap<u32, Pending>>>,
     next_id: AtomicU64,
     /// 由本进程启动的 `deepcore connect` 子进程。
     ///
@@ -175,40 +173,54 @@ impl Client {
             .ok()
             .and_then(|text| text.trim().parse::<i32>().ok());
 
-        // 先删 socket：即使旧 core 的 SIGTERM 处理慢，新 core 也能立刻 bind
-        // （`listen::run_at` 本来就会清理残留，这里提前做是为了少等一轮）。
-        let _ = std::fs::remove_file(socket);
-
         let Some(pid) = pid else {
+            // 没有 pid 文件：只清理残留 socket/pid，交给新 core 重新 bind。
             log::warn!(
                 "没有可用的 pid 文件（{}），直接重新拉起",
                 pid_file.display()
             );
+            let _ = std::fs::remove_file(socket);
             let _ = std::fs::remove_file(&pid_file);
             return Ok(());
         };
 
+        // 先确认 pid 仍然是 deepcore：pid 文件可能过期后命中了复用的无关
+        // 进程，盲目 SIGTERM 会杀掉用户别的程序。
+        if !Self::is_core_process(pid) {
+            log::warn!("pid 文件里的进程 {pid} 已不是 deepcore，按残留处理并清理 socket");
+            let _ = std::fs::remove_file(socket);
+            let _ = std::fs::remove_file(&pid_file);
+            return Ok(());
+        }
+
         #[cfg(unix)]
         {
-            // SAFETY:`kill` 只是向指定 pid 发信号；pid 来自我们自己写的 pid
-            // 文件，且这是本地单用户场景。
+            // SAFETY:`kill` 只是向指定 pid 发信号；前面已经核对过进程身份。
             unsafe {
                 if libc::kill(pid, libc::SIGTERM) != 0 {
                     let err = std::io::Error::last_os_error();
                     log::warn!("结束旧守护进程 {pid} 失败: {err}");
+                    // 进程可能刚好退出；只有确实不在了才清理文件。
+                    if !Self::pid_alive(pid) {
+                        let _ = std::fs::remove_file(socket);
+                        let _ = std::fs::remove_file(&pid_file);
+                    }
                     return Ok(());
                 }
             }
-            // 等它真的退出：socket 文件已删，这里看的是进程是否还活着，避免
-            // 新旧两个 core 同时往同一个 socket 上写。
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
-                // SAFETY:信号 0 只做存在性检查，不投递。
-                let alive = unsafe { libc::kill(pid, 0) == 0 };
-                if !alive {
+                if !Self::pid_alive(pid) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
+            }
+            if Self::pid_alive(pid) {
+                log::warn!("旧守护进程 {pid} 在 3 秒内没有退出，放弃重启");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("旧守护进程 {pid} 没有响应 SIGTERM，请手动结束后重试"),
+                ));
             }
             log::info!("旧守护进程 {pid} 已退出，准备用新版本重启");
         }
@@ -223,8 +235,69 @@ impl Client {
             log::info!("旧守护进程 {pid} 已结束");
         }
 
+        let _ = std::fs::remove_file(socket);
         let _ = std::fs::remove_file(&pid_file);
         Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn pid_alive(pid: i32) -> bool {
+        #[cfg(unix)]
+        {
+            // SAFETY:信号 0 只做存在性检查，不投递。
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            if pid <= 0 {
+                return false;
+            }
+            // SAFETY:只请求查询权限；成功时句柄交给 CloseHandle 归还。
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) } {
+                Ok(handle) => {
+                    let mut code = 0u32;
+                    // SAFETY:句柄有效，`code` 是栈上有效出参。
+                    let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
+                    // SAFETY:句柄由上面的 OpenProcess 返回，只关闭一次。
+                    let _ = unsafe { CloseHandle(handle) };
+                    ok && code == STILL_ACTIVE.0 as u32
+                }
+                // 打不开通常是刚退出或权限不足；前者之后会广泛复用 pid，
+                // 返回 false 更保守。
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    /// pid 是否看着像 deepcore core（用于避免 PID 复用误杀）。
+    ///
+    /// 只依赖内核给出的进程路径；读取不到时保守返回 `false`，让调用方按
+    /// 残留文件处理，而不是向一个无法确认身份的进程发信号。
+    #[cfg(not(test))]
+    fn is_core_process(pid: i32) -> bool {
+        #[cfg(unix)]
+        let argv0 = vt::foreground_argv::foreground_argv(pid as u32)
+            .and_then(|argv| argv.into_iter().next());
+        #[cfg(windows)]
+        let argv0 = windows_process_image(pid);
+        #[cfg(not(any(unix, windows)))]
+        let argv0: Option<String> = None;
+
+        let Some(argv0) = argv0 else {
+            return false;
+        };
+        let base = argv0.rsplit(['/', '\\']).next().unwrap_or(&argv0);
+        let base = base.trim_start_matches('-');
+        base == DAEMON_BIN || base.eq_ignore_ascii_case("deepcore") || base.starts_with("deepcore-")
     }
 
     /// 只连已有的守护进程，不拉起。
@@ -251,15 +324,10 @@ impl Client {
         write_stream: impl Write + Send + 'static,
         bridge: Option<BridgeProcess>,
     ) -> std::io::Result<Self> {
-        let routes: Arc<
-            std::sync::Mutex<std::collections::HashMap<u32, async_channel::Sender<Frame>>>,
-        > = Arc::default();
+        let routes: Arc<std::sync::Mutex<ClientRoutes>> = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
         let closed_flag = closed.clone();
         let reader_routes = routes.clone();
-        let pending: Arc<std::sync::Mutex<std::collections::HashMap<u32, Pending>>> =
-            Arc::default();
-        let pending_for_client = pending.clone();
         let pending_replies: Arc<
             std::sync::Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Frame>>>,
         > = Arc::default();
@@ -315,19 +383,14 @@ impl Client {
                             }
                             // 终端输出：交给登记过这个 channel 的接收端。
                             let channel = frame.channel;
-                            let sender = reader_routes
+                            let mut table = reader_routes
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get(&channel)
-                                .cloned();
-                            match sender {
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match table.routes.get(&channel).cloned() {
                                 Some(tx) => {
                                     if tx.try_send(frame).is_err() {
                                         // 接收端没了：删掉登记，免得一直投递。
-                                        reader_routes
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .remove(&channel);
+                                        table.routes.remove(&channel);
                                     }
                                 }
                                 None => {
@@ -338,11 +401,9 @@ impl Client {
                                     // 客户端要等回复解析出 channel 号才调
                                     // `attach_channel` 登记路由，中间这段窗口
                                     // 里的帧（正是那份快照）到这里时查不到。
-                                    //
-                                    // 与 `core_holder` 侧是同一个问题、同一个
-                                    // 修法：先攒着，登记时补发。
-                                    let mut p = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    let buf = p.entry(channel).or_default();
+                                    // 与 `attach_channel` 共用同一把锁，杜绝
+                                    // “检查无路由→写 pending”之间被登记抢跑丢帧。
+                                    let buf = table.pending.entry(channel).or_default();
                                     if buf.bytes + frame.payload.len() <= MAX_PENDING {
                                         buf.bytes += frame.payload.len();
                                         buf.frames.push(frame);
@@ -375,7 +436,18 @@ impl Client {
                 // 只置 `closed` 标志是不够的：泵任务阻塞在 `recv()` 上，
                 // 它不会被那个标志唤醒，于是终端静默冻结在最后一屏——
                 // 用户看到的是"程序卡住了"，而实际是连接早就断了。
-                reader_routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                {
+                    let mut table = reader_routes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    table.routes.clear();
+                    table.pending.clear();
+                }
+                // 让等待中的控制调用立刻收到“连接断开”，而不是各自等满超时。
+                reader_replies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 closed_flag.store(true, Ordering::SeqCst);
             })?;
 
@@ -394,6 +466,7 @@ impl Client {
             let mut buf = BufWriter::new(write_stream);
             let closed_flag = closed.clone();
             let writer_routes = routes.clone();
+            let pending_replies_for_writer = pending_replies.clone();
             std::thread::Builder::new()
                 .name("daemon-client-w".into())
                 .spawn(move || {
@@ -413,6 +486,11 @@ impl Client {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear();
+                    // 写端也断了：等待者同样立刻失败，不能等满超时。
+                    pending_replies_for_writer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                     closed_flag.store(true, Ordering::SeqCst);
                 })
                 // **创建失败必须上报。** 吞掉它的话：闭包被丢弃 → `out_rx`
@@ -422,7 +500,6 @@ impl Client {
                 .map_err(|e| std::io::Error::other(format!("无法启动客户端写线程: {e}")))?;
         }
         let client = Self {
-            pending: pending_for_client,
             outbox: out_tx,
             pending_replies: pending_replies_for_client,
             routes,
@@ -552,21 +629,13 @@ impl Client {
     pub fn attach_channel(&self, channel: u32) -> async_channel::Receiver<Frame> {
         let (tx, rx) = async_channel::unbounded();
 
-        // **必须在一把锁里完成"排空 pending → 登记路由"。**
-        //
-        // reader 线程投递前也要拿 `routes`。若先登记再排空，它就能在两步
-        // 之间塞进一段实时增量，随后又被更早的整屏快照覆盖——客户端 VT
-        // 先应用新状态、再被旧画面盖掉。持锁期间 reader 只是等锁，不会丢
-        // 帧（`pending` 由它自己写入，与 `routes` 加锁顺序一致）。
-        let mut routes = self
+        // 排空 pending 与登记路由在同一把锁里完成：reader 线程投递前也拿
+        // 这把锁，不会出现“检查无路由 → 写入 pending”发生在排空之后而丢帧。
+        let mut table = self
             .routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let buffered = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&channel);
+        let buffered = table.pending.remove(&channel);
         if let Some(pending) = buffered
             && !pending.frames.is_empty()
         {
@@ -577,8 +646,8 @@ impl Client {
                 let _ = tx.try_send(frame);
             }
         }
-        routes.insert(channel, tx);
-        drop(routes);
+        table.routes.insert(channel, tx);
+        drop(table);
         rx
     }
 
@@ -587,6 +656,7 @@ impl Client {
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .routes
             .remove(&channel);
     }
 
@@ -757,6 +827,54 @@ impl Drop for BridgeProcess {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Windows 进程映像的完整 Win32 路径（QueryFullProcessImageNameW）。
+#[cfg(all(windows, not(test)))]
+fn windows_process_image(pid: i32) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY:只查询进程映像路径，不改动目标进程。
+    let handle: HANDLE =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()? };
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY:`buf` 在调用期间独占且容量由 `len` 描述；返回的 `len` 是写入字符数。
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    // SAFETY:句柄由上面的 OpenProcess 返回，只关闭一次。
+    let _ = unsafe { CloseHandle(handle) };
+    result.ok()?;
+    let text = String::from_utf16_lossy(&buf[..len as usize]);
+    Some(text)
+}
+
+/// 路由表与登记前缓冲。必须共用一把锁，reader 的“查路由/写 pending”与
+/// `attach_channel` 的“排空 pending/登记路由”才是原子的。
+#[derive(Default)]
+struct ClientRoutes {
+    routes: std::collections::HashMap<u32, async_channel::Sender<Frame>>,
+    pending: std::collections::HashMap<u32, Pending>,
+}
+
+impl ClientRoutes {
+    fn clear(&mut self) {
+        self.routes.clear();
+        self.pending.clear();
     }
 }
 

@@ -407,7 +407,14 @@ pub fn serve_connection(
                 }
             }
 
-            Kind::Close => break,
+            // 协议里的 Close 是“某个 channel 关闭”，不是整条连接关闭。
+            // control 通道上的 Close 才表示客户端要断开整条连接。
+            Kind::Close => {
+                if frame.channel == CONTROL {
+                    break;
+                }
+                detach_channel(&conn, &registry, frame.channel);
+            }
             _ => {}
         }
     }
@@ -734,8 +741,11 @@ fn dispatch_with(
             if let Some(call) = super::core_holder::spawn(request) {
                 return call.reply;
             }
-            log::warn!("holder 不可用，spawn 退回 core 本地 PTY（失去重启保活）");
-            return dispatch_local(registry, request, conn);
+            // **不能退回 core 本地 PTY。** PTY 建在 core 里意味着 core 一重启
+            // 程序就跟着死（两进程模型失效），而且 `list_all()` 合并 holder
+            // 清单时还会把它漏掉。明确报错让客户端决定重试。
+            log::warn!("holder 不可用，拒绝在 core 本地创建 PTY");
+            return holder_unavailable_reply();
         }
 
         if holder_op == "attach" {
@@ -786,8 +796,9 @@ fn dispatch_with(
                 }
                 return reply;
             }
-            log::warn!("找不到终端，attach 退回本地 registry");
-            return dispatch_local(registry, request, conn);
+            // 与 spawn 同理：core 的本地 registry 恒为空，退回本地只会
+            // 得到 not_found；这里直接给出一致的答复，不碰本地实现。
+            return json!({"ok": false, "error": "没有这个终端", "kind": "not_found"});
         }
 
         if holder_op == "detach"
@@ -910,13 +921,9 @@ fn dispatch_local(registry: &Arc<Registry>, request: &Value, conn: &Connection) 
             // 而协议里没有任何补发路径——重连回来的面板会一直空白。
             //
             // 切成小帧在 VT 语义上完全等价：终端字节本来就是流。
-            let snapshot = handle.attach_paint(history, replay_images);
-            for chunk in snapshot.chunks(ATTACH_CHUNK_BYTES) {
-                let _ = conn.outgoing.try_send(Frame::data(channel, chunk.to_vec()));
-            }
-
             let tx = conn.outgoing.clone();
-            let id = handle.subscribe(channel, tx);
+            let id =
+                handle.attach_subscribed(channel, tx, history, replay_images, ATTACH_CHUNK_BYTES);
             lock(&conn.attachments).insert(channel, (address.to_string(), id));
 
             json!({
@@ -1206,6 +1213,44 @@ mod tests {
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["kind"], "not_found");
     }
+
+    /// core 后端在 holder 不可用时不能退回本地 PTY：那会绕过两进程保活模型。
+    #[test]
+    fn holder_spawn_unavailable_error_is_explicit() {
+        let reply = holder_unavailable_reply();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["kind"], "holder_unavailable");
+        assert!(reply["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+}
+
+/// holder 不可用时 `spawn` 的明确错误（不退回 core 本地 PTY）。
+fn holder_unavailable_reply() -> Value {
+    json!({
+        "ok": false,
+        "error": "终端 holder 不可用，无法创建可保活的终端",
+        "kind": "holder_unavailable",
+    })
+}
+
+/// 退掉连接上的一个终端 channel（不结束进程）。
+fn detach_channel(conn: &Connection, registry: &Arc<Registry>, channel: u32) {
+    lock(&conn.channels).remove(&channel);
+    lock(&conn.paused).remove(&channel);
+
+    if let Some(remote) = lock(&conn.remote_channels).remove(&channel) {
+        remote.detach();
+    }
+
+    if let Some((address, id)) = lock(&conn.attachments).remove(&channel)
+        && let Some(handle) = registry.get(&address)
+    {
+        handle.unsubscribe(id);
+    }
+
+    if let Some(route) = lock(&conn.holder_channels).remove(&channel) {
+        detach_from_holder(&route.holder, route.channel);
+    }
 }
 
 /// 退掉 holder 上的一个订阅，并清掉它的转发路由。
@@ -1222,7 +1267,10 @@ mod tests {
 /// `not_found`，两种都当成功。
 fn detach_from_holder(holder: &Arc<super::core_holder::HolderClient>, holder_channel: u32) {
     holder.drop_route(holder_channel);
-    let _ = holder.call(json!({"op": "detach", "channel": holder_channel}));
+    // 连接已经断开时不必再花 10 秒等一次必然超时的控制调用。
+    if !holder.is_closed() {
+        let _ = holder.call(json!({"op": "detach", "channel": holder_channel}));
+    }
 }
 
 /// 把 holder 上 `holder_channel` 的输出转给本连接。
@@ -1265,8 +1313,16 @@ fn authenticate(
         }
     };
 
+    // 连接建立后首帧读取必须有上限：否则一个连上不发 hello 的客户端能
+    // 永久占住一条连接线程（以及它背后的 writer 线程）。长连接本身仍保持
+    // 阻塞读，所以认证完成后立刻清掉超时。
+    const AUTH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let _ = super::transport::set_read_timeout(reader, Some(AUTH_READ_TIMEOUT));
     let frame = match read_frame(reader) {
-        Ok(Some(frame)) => frame,
+        Ok(Some(frame)) => {
+            let _ = super::transport::set_read_timeout(reader, None);
+            frame
+        }
         _ => return false,
     };
     if frame.channel != CONTROL || frame.kind != Kind::Json {

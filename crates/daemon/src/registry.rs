@@ -205,6 +205,12 @@ impl Registry {
             Some(address) => {
                 let id = parse_address_id(address)
                     .ok_or_else(|| format!("无效的终端地址: {address}"))?;
+                // core 重试同一个 spawn 时地址相同：返回已有终端而不是报
+                // “已被占用”，否则“第一次成功但回复丢失”的重试会失败，或
+                // 调用方换地址后留下一个孤儿 shell。
+                if let Some(existing) = self.get(address) {
+                    return Ok(existing);
+                }
                 // **先预留地址。**
                 //
                 // 控制请求各自跑在自己的线程上，而地址可以来自请求。旧写法
@@ -293,8 +299,17 @@ impl Registry {
         };
 
         let pty = tty::new(&options, size, 0).map_err(|e| format!("无法创建 PTY: {e}"))?;
-        let (event_tx, _event_rx) = std::sync::mpsc::channel();
-        let listener = ZedListenerShim(event_tx);
+        let geometry = Arc::new(Mutex::new(WindowSize {
+            num_lines: request.rows,
+            num_cols: request.cols,
+            cell_width: 0,
+            cell_height: 0,
+        }));
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<String>();
+        let listener = ZedListenerShim {
+            tx: event_tx,
+            geometry: geometry.clone(),
+        };
         let bounds = TermBounds {
             cols: request.cols,
             rows: request.rows,
@@ -320,7 +335,11 @@ impl Registry {
         // （见 `TerminalHandle::waker`）。它同时与终端线程同寿。
         let poller = Arc::new(Poller::new().map_err(|e| format!("无法创建 poller: {e}"))?);
 
-        let (input_tx, input_rx) = async_channel::bounded::<Input>(256);
+        // 输入通道必须无界：`write_input` / `resize` / `request_close` 都是
+        // 非阻塞投递，有界队列满时 `try_send` 会静默丢掉键入、resize，甚至
+        // `Input::Shutdown`（用户关标签却杀不掉程序）。真正需要限流的是
+        // PTY 写入积压，那里由 `MAX_PENDING_INPUT` 限制并丢最旧字节。
+        let (input_tx, input_rx) = async_channel::unbounded::<Input>();
         let handle = Arc::new(TerminalHandle::new(
             address.to_string(),
             // holder 侧的 argv 只用于回答"这条终端的 shell 叫什么"
@@ -340,6 +359,7 @@ impl Registry {
             // "前台是 shell" 和 "前台是 opencode"。
             Some(pty.child().id() as i32),
             Some(poller.clone()),
+            geometry,
         ));
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -356,6 +376,7 @@ impl Registry {
                     input_rx,
                     thread_term,
                     thread_handle,
+                    event_rx,
                     shutdown,
                 );
             })
@@ -416,6 +437,7 @@ fn run_terminal(
     input_rx: async_channel::Receiver<Input>,
     term: Arc<FairMutex<Term<ZedListenerShim>>>,
     handle: Arc<TerminalHandle>,
+    listener_rx: std::sync::mpsc::Receiver<String>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut processor = Processor::<StdSyncHandler>::new();
@@ -543,7 +565,6 @@ fn run_terminal(
                     pty.on_resize(size);
 
                     // **把几何交给扫描器。**
-                    //
                     // TUI 靠 `CSI 16 t`（cell 像素尺寸）与 in-band size
                     // reports（DECSET 2048）算图像尺寸、图片缩放、布局比例。
                     // 扫描器没有几何时对这两类查询**静默不答**——程序只能
@@ -566,6 +587,9 @@ fn run_terminal(
                     //
                     // 这正是"重启 deepterm 后 TUI 布局全乱"的根因。
                     if size.num_cols > 0 && size.num_lines > 0 {
+                        // 与 attach 生成快照共用闸门：避免 resize 的 VT reflow
+                        // 插进“快照 → 登记订阅”之间，使快照尺寸与新会话不一致。
+                        let _gate = handle.lock_feed_gate();
                         {
                             let mut t = term.lock();
                             t.resize(alacritty_terminal::term::test::TermSize::new(
@@ -573,6 +597,7 @@ fn run_terminal(
                                 size.num_lines as usize,
                             ));
                         }
+                        drop(_gate);
                         // resize 之后必须整屏重画推给挂接者。
                         //
                         // reflow 会把每一行的折行位置都改掉；客户端虽然也
@@ -615,6 +640,11 @@ fn run_terminal(
                                     if delivered {
                                         replies.discard_since(mark);
                                     }
+                                    drain_listener_replies(
+                                        &listener_rx,
+                                        delivered,
+                                        &mut pending_write,
+                                    );
                                 }
                                 Err(_) => break,
                             }
@@ -649,6 +679,7 @@ fn run_terminal(
                             if delivered {
                                 replies.discard_since(mark);
                             }
+                            drain_listener_replies(&listener_rx, delivered, &mut pending_write);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -709,16 +740,17 @@ fn run_terminal(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .revision();
-        if last_probe.is_some()
-            && (last_meta_sent.is_none() || probe_changed || hook_revision != last_hook_revision)
-        {
+        if last_meta_sent.is_none() || probe_changed || hook_revision != last_hook_revision {
+            let probe = last_probe
+                .clone()
+                .unwrap_or_else(|| super::terminal::TerminalMeta {
+                    shell: handle.shell_name().map(str::to_owned),
+                    ..Default::default()
+                });
             let hook = agent_state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let meta = super::terminal::compose_terminal_meta(
-                last_probe.clone().expect("刚判过 is_some"),
-                &hook,
-            );
+            let meta = super::terminal::compose_terminal_meta(probe, &hook);
             drop(hook);
             if last_meta_sent.as_ref() != Some(&meta) {
                 handle.broadcast_meta(&meta);
@@ -884,6 +916,21 @@ fn resize_viewer(
     pending_write.extend_from_slice(&replies.take_since(mark));
 }
 
+/// 把 `Term` 事件监听器收集到的应答（DA1/DSR/OSC 颜色/尺寸查询等）写回
+/// PTY。只在这块输出没有送达任何 viewer 时写回：送达了由客户端自己回答，
+/// 避免一问两答。
+fn drain_listener_replies(
+    listener_rx: &std::sync::mpsc::Receiver<String>,
+    delivered: bool,
+    pending_write: &mut Vec<u8>,
+) {
+    while let Ok(reply) = listener_rx.try_recv() {
+        if !delivered {
+            pending_write.extend_from_slice(reply.as_bytes());
+        }
+    }
+}
+
 /// 待回写的探测应答上限（字节）。
 const MAX_PENDING_REPLIES: usize = 64 * 1024;
 
@@ -907,6 +954,9 @@ fn feed_output(
     term: &Arc<FairMutex<Term<ZedListenerShim>>>,
     handle: &TerminalHandle,
 ) -> bool {
+    // 与 attach_subscribed 共用同一把闸：否则“喂进 VT → 广播”之间挂接
+    // 生成快照时，这段字节既不在快照里也不会被新订阅者收到。
+    let _gate = handle.lock_feed_gate();
     let mut guard = term.lock();
     {
         // 两个闭包都借用同一份 `Term`/`Processor`。扫描器是顺序调用它们的
@@ -943,7 +993,7 @@ fn feed_output(
         kitty.scan(chunk, apc_pending, &mut emit, &mut grid, &mut move_cursor);
     }
     drop(guard);
-    handle.broadcast(chunk)
+    handle.broadcast_inner(chunk)
 }
 
 /// 能一次写出的输入上限。
@@ -1326,7 +1376,16 @@ mod tests {
 
         let poller = Arc::new(Poller::new().expect("poller"));
         let (input_tx, _input_rx) = async_channel::bounded::<Input>(8);
-        let listener = ZedListenerShim(std::sync::mpsc::channel().0);
+        let geometry = Arc::new(Mutex::new(WindowSize {
+            num_lines: 4,
+            num_cols: 20,
+            cell_width: 0,
+            cell_height: 0,
+        }));
+        let listener = ZedListenerShim {
+            tx: std::sync::mpsc::channel().0,
+            geometry: geometry.clone(),
+        };
         let term = Arc::new(FairMutex::new(Term::new(
             term_config(1),
             &TermBounds { cols: 20, rows: 4 },
@@ -1345,6 +1404,7 @@ mod tests {
             // 测试用手搭的 handle 没有真实 PTY 子进程。
             None,
             Some(poller.clone()),
+            geometry,
         ));
 
         let woke = Arc::new(AtomicBool::new(false));

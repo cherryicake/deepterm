@@ -137,6 +137,13 @@ pub(super) fn pump_into(
                                 });
                                 break 'outer;
                             }
+                            Kind::Lost => {
+                                // 与 holder 的观看链路断了：终端里的程序未必退出，
+                                // 走下面的重连分支重新 attach（而不是当成程序退出）。
+                                log::warn!("终端 {address} 的 holder 连接丢失，尝试重新挂接");
+                                stream_lost = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }
