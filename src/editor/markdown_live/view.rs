@@ -42,6 +42,7 @@ use crate::editor::markdown_live::element::{
 use crate::editor::markdown_live::highlight::HighlightCache;
 use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
 use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
+use crate::editor::markdown_live::image_resize::{self, Width as ImageWidth};
 use crate::editor::markdown_live::images::{assets_dir, format_extension, unique_file_name};
 use crate::editor::markdown_live::inline;
 use crate::editor::markdown_live::interactions::{
@@ -309,6 +310,8 @@ pub struct LiveMarkdownView {
     /// `<details>` 折叠状态：键为 `(HTML 块源码哈希, details id)`，值为是否展开。
     /// 缺省取 `<details open>` 属性的值；不含行号，编辑别处导致行漂移不会重置。
     html_details: HashMap<(u64, usize), bool>,
+    /// 图片拖拽缩放中的状态（拖动预览宽度 / 松手改写源文本）。
+    image_resize: Option<ImageResizeState>,
     /// 状态条字数缓存：全文档字符统计每帧 O(n)，命中缓存后为 O(1)。
     stat_cache: Option<StatCache>,
     /// 已发出的 `Change` 对应的 `text_version`：`edit` 不再直接发射，
@@ -439,6 +442,7 @@ impl LiveMarkdownView {
             virt_hi: 0,
             virt_top_off: 0,
             html_details: HashMap::new(),
+            image_resize: None,
             stat_cache: None,
             emitted_version: 0,
             image_cache,
@@ -511,6 +515,7 @@ impl LiveMarkdownView {
         self.suggest_index = 0;
         self.suggest_suppress = None;
         self.suggest_basis = None;
+        self.image_resize = None;
         // 按块首行记账的 UI 状态只对**上一份文档**有意义：新文本在同一个行号
         // 上可能是另一个块，留着旧状态会把它错误地撑成全宽/缩放。收帧裁剪挡不住
         // 这种情况（行号仍命中某个锚点），只有这里能兜住。
@@ -4621,14 +4626,234 @@ impl LiveMarkdownView {
         MarkdownElementBuilder::image_card_slot(url, alt, None, state, cx)
     }
 
+    /// 查询图片缓存里已解码的自然尺寸（未就绪返回 None）。
+    fn image_natural_size(&mut self, url: &str, cx: &mut Context<Self>) -> Option<(u32, u32)> {
+        use crate::editor::md_image::{ImageContext, SlotState};
+        let cache = self.image_cache.clone();
+        let doc_dir = self
+            .doc_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let mut ctx = ImageContext::from_doc_dir(doc_dir);
+        ctx.roots = self.image_roots.clone();
+        let state = cache.update(cx, |cache, cx| cache.slot(url, &ctx, cx));
+        match state {
+            SlotState::Ready(_, size) => Some(size),
+            _ => None,
+        }
+    }
+
+    /// 当前正文栏可用宽度（与窄栏 780px − px_8 内边距大致一致）。
+    fn image_resize_max_width(&self) -> f32 {
+        let w = f32::from(self.scroll.bounds().size.width);
+        if w > 100.0 {
+            (w - 64.0).clamp(200.0, 780.0)
+        } else {
+            716.0
+        }
+    }
+
+    fn begin_image_resize(
+        &mut self,
+        target: ImageResizeTarget,
+        x: f32,
+        start_width: f32,
+        ratio: f32,
+    ) {
+        self.image_resize = Some(ImageResizeState {
+            target,
+            start_x: x,
+            start_width,
+            ratio: ratio.max(0.05),
+            width: start_width,
+            dragging: false,
+            pointer: gpui::point(px(x), px(0.0)),
+        });
+    }
+
+    fn update_image_resize(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let max_w = self.image_resize_max_width();
+        if let Some(r) = self.image_resize.as_mut() {
+            let delta = f32::from(position.x) - r.start_x;
+            r.width = (r.start_width + delta).clamp(24.0, max_w);
+            r.dragging = true;
+            r.pointer = position;
+            cx.notify();
+        }
+    }
+
+    fn finish_image_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.image_resize.take() else {
+            return;
+        };
+        if r.dragging && (r.width - r.start_width).abs() >= 1.0 {
+            let width = ImageWidth::Px(r.width.round().max(1.0) as u32);
+            self.apply_image_width(r.target, Some(width), cx);
+        }
+        cx.notify();
+    }
+
+    fn resize_image_to_percent(
+        &mut self,
+        target: ImageResizeTarget,
+        percent: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let width = (percent > 0).then_some(ImageWidth::Percent(percent * 100));
+        self.apply_image_width(target, width, cx);
+    }
+
+    /// 把图片宽度写回源码（保留光标/选区，一步撤销）。
+    fn apply_image_width(
+        &mut self,
+        target: ImageResizeTarget,
+        width: Option<ImageWidth>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let line_no = match target {
+            ImageResizeTarget::Markdown { line, .. }
+            | ImageResizeTarget::Html { line, .. } => line,
+        };
+        let Some(old_line) = self.buffer.line(line_no).map(str::to_string) else {
+            return;
+        };
+        let new_line = match target {
+            ImageResizeTarget::Markdown { index, .. } => {
+                let Some((_, offset)) = image_body_span(&old_line) else {
+                    return;
+                };
+                // 只有纯图片行（可选缩进，无列表/引用/标题前缀）改写为 HTML
+                // 块；带前缀的行改成行内 HTML 不会渲染成图片。
+                if !old_line[..offset].trim().is_empty() {
+                    return;
+                }
+                let Some(images) = parse_image_line_multi(&old_line) else {
+                    return;
+                };
+                if index >= images.len() {
+                    return;
+                }
+                let tags: Vec<String> = images
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (alt, url))| {
+                        image_resize::img_tag(url, alt, if i == index { width } else { None })
+                    })
+                    .collect();
+                format!("{}{}", &old_line[..offset], tags.join(" "))
+            }
+            ImageResizeTarget::Html { start, end, .. } => {
+                let Some(tag) = old_line.get(start..end) else {
+                    return;
+                };
+                let Some(new_tag) = image_resize::resize_html_img_tag(tag, width) else {
+                    return;
+                };
+                match image_resize::replace_range(&old_line, start..end, &new_tag) {
+                    Some(line) => line,
+                    None => return,
+                }
+            }
+        };
+        if new_line == old_line {
+            return;
+        }
+        let saved_cursor = self.buffer.cursor();
+        let saved_sel = self.buffer.selection();
+        let old_chars = old_line.chars().count();
+        self.edit(cx, |m| {
+            m.move_to(line_no, 0, false);
+            m.move_to(line_no, old_chars, true);
+            m.insert(&new_line);
+            match saved_sel {
+                Some((s, e)) => {
+                    m.move_to(s.line, s.col, false);
+                    m.move_to(e.line, e.col, true);
+                }
+                None => m.move_to(saved_cursor.line, saved_cursor.col, false),
+            }
+        });
+        self.after_edit(cx);
+    }
+
+    /// 图片右侧拖拽把手：hover 图片显现；按下记录起点，拖动经
+    /// `on_drag_move` 更新宽度，松手由根节点 `on_drop` 改写源码。
+    fn image_resize_handle(
+        &self,
+        target: ImageResizeTarget,
+        start_width: f32,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let ui = cx.theme().ui;
+        let id = match target {
+            ImageResizeTarget::Markdown { line, index } => {
+                format!("live-img-handle-{line}-{index}")
+            }
+            ImageResizeTarget::Html { line, start, .. } => {
+                format!("live-img-handle-{line}-{start}")
+            }
+        };
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(|| "live-image-resize-handle".into())
+            .absolute()
+            .right(px(-7.0))
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .invisible()
+            .group_hover("live-md-image", |s| s.visible())
+            .cursor_ew_resize()
+            .child(
+                div()
+                    .w(px(4.0))
+                    .h(px(28.0))
+                    .rounded_full()
+                    .bg(ui.accent.opacity(0.5))
+                    .hover(|s| s.bg(ui.accent.opacity(0.85))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.begin_image_resize(
+                        target,
+                        f32::from(e.position.x),
+                        start_width,
+                        ratio,
+                    );
+                }),
+            )
+            .on_drag(ImageResizeDrag, move |_, _, window, cx| {
+                cx.stop_propagation();
+                cx.new(|_| ImageResizeGhost)
+            })
+            .into_any_element()
+    }
+
     /// 一行里的多张图片：横向排布（`README` 徽章风格），自动换行。
     ///
     /// 单张也走这里，保证「纯图片行」的间距/宽度上限只有一处口径。
     fn image_strip(
         &mut self,
         images: &[(String, String)],
+        line: usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let ent = cx.entity();
+        let src_line = self
+            .buffer
+            .line(line)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let pure = image_body_span(&src_line)
+            .is_some_and(|(_, offset)| src_line[..offset].trim().is_empty());
         let mut strip = gpui::div()
             .w_full()
             .flex()
@@ -4636,13 +4861,36 @@ impl LiveMarkdownView {
             .flex_wrap()
             .items_start()
             .gap_2();
-        for (alt, url) in images {
-            strip = strip.child(
-                gpui::div()
-                    .flex_shrink_0()
-                    .max_w(px(320.0))
-                    .child(self.image_card_cached(url, alt, cx)),
-            );
+        for (idx, (alt, url)) in images.iter().enumerate() {
+            let card = self.image_card_cached(url, alt, cx);
+            let mut wrap = gpui::div()
+                .flex_shrink_0()
+                .max_w(px(320.0))
+                .relative()
+                .group("live-md-image")
+                .child(card);
+            if pure
+                && !self.read_only
+                && let Some((w, h)) = self.image_natural_size(url, cx)
+            {
+                let ratio = w as f32 / h.max(1) as f32;
+                let start_width = (w as f32).min(320.0);
+                let target = ImageResizeTarget::Markdown { line, index: idx };
+                let handle = self.image_resize_handle(target, start_width, ratio, cx);
+                let ent_clone = ent.clone();
+                let el = wrap
+                    .child(handle)
+                    .context_menu(
+                        SharedString::from(format!("live-img-menu-{line}-{idx}")),
+                        move |menu, _window, _cx| {
+                            image_resize_menu(menu, ent_clone.clone(), target)
+                        },
+                    )
+                    .into_any_element();
+                strip = strip.child(el);
+                continue;
+            }
+            strip = strip.child(wrap);
         }
         strip.into_any_element()
     }
@@ -4922,7 +5170,7 @@ impl LiveMarkdownView {
             // 弹性容器对百分比 flex item 的解析。
             let sub = *next_id;
             *next_id += 1;
-            let el = self.html_image_element(image, click_line, sub, cx);
+            let el = self.html_image_element(image, block_line, click_line, sub, cx);
             return div().w_full().flex_shrink_0().child(el).into_any_element();
         }
         if !has_image {
@@ -4975,7 +5223,7 @@ impl LiveMarkdownView {
                     buf.clear();
                     let sub = *next_id;
                     *next_id += 1;
-                    let el = self.html_image_element(image, click_line, sub, cx);
+                    let el = self.html_image_element(image, block_line, click_line, sub, cx);
                     row = row.child(el);
                 }
             }
@@ -5276,6 +5524,7 @@ impl LiveMarkdownView {
     fn html_image_element(
         &mut self,
         img: &HImage,
+        block_line: usize,
         click_line: usize,
         sub_id: usize,
         cx: &mut Context<Self>,
@@ -5301,11 +5550,25 @@ impl LiveMarkdownView {
                 "live-html-img-{click_line}-{sub_id}"
             )))
             .flex_shrink_0();
+        let mut natural: Option<(f32, f32)> = None;
         match state {
             SlotState::Ready(image, (w, h)) => {
                 let nw = w.max(1) as f32;
                 let nh = h.max(1) as f32;
                 let ratio = nw / nh;
+                let column_w = self.image_resize_max_width();
+                let initial_width = match (img.width, img.height) {
+                    (Some(HLength::Px(pw)), _) => pw as f32,
+                    (Some(HLength::Percent(bp)), _) => {
+                        column_w * (bp as f32 / 10_000.0)
+                    }
+                    (None, Some(HLength::Px(ph))) => nw * (ph as f32 / nh),
+                    (None, Some(HLength::Percent(bp))) => {
+                        column_w * (bp as f32 / 10_000.0)
+                    }
+                    (None, None) => nw.min(640.0),
+                };
+                natural = Some((initial_width, ratio));
                 match (img.width, img.height) {
                     (Some(HLength::Px(pw)), Some(HLength::Px(ph))) => {
                         el = el.w(px(pw as f32)).h(px(ph as f32));
@@ -5360,6 +5623,20 @@ impl LiveMarkdownView {
                     .child(alt);
             }
         }
+        let mut resize_target = None;
+        if let Some((start_width, ratio)) = natural
+            && !self.read_only
+            && img.tag_range.end > img.tag_range.start
+        {
+            let target = ImageResizeTarget::Html {
+                line: block_line + img.line,
+                start: img.tag_range.start,
+                end: img.tag_range.end,
+            };
+            let handle = self.image_resize_handle(target, start_width, ratio, cx);
+            el = el.relative().group("live-md-image").child(handle);
+            resize_target = Some(target);
+        }
         if let Some(href) = img.link.clone() {
             el = el.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
@@ -5388,7 +5665,20 @@ impl LiveMarkdownView {
                 }),
             );
         }
-        el.into_any_element()
+        if let Some(target) = resize_target {
+            let ent = cx.entity();
+            el.context_menu(
+                SharedString::from(format!(
+                    "live-html-img-menu-{}-{}",
+                    block_line + img.line,
+                    img.tag_range.start
+                )),
+                move |menu, _window, _cx| image_resize_menu(menu, ent.clone(), target),
+            )
+            .into_any_element()
+        } else {
+            el.into_any_element()
+        }
     }
 }
 
@@ -5789,6 +6079,28 @@ enum TableMenuOp {
     AlignNone,
     Prettify,
     DeleteTable,
+}
+
+/// 图片右键菜单「图片大小」：比例预设 + 原始尺寸（移除 written width）。
+fn image_resize_menu(
+    menu: PopupMenu,
+    ent: Entity<LiveMarkdownView>,
+    target: ImageResizeTarget,
+) -> PopupMenu {
+    let mut menu = menu;
+    for (label, percent) in [
+        ("25%", 25u32),
+        ("50%", 50),
+        ("75%", 75),
+        ("100%", 100),
+        ("原始尺寸", 0),
+    ] {
+        let ent = ent.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            ent.update(cx, |v, cx| v.resize_image_to_percent(target, percent, cx));
+        }));
+    }
+    menu
 }
 
 /// 表格菜单条目（右键菜单与工具栏 More▾ **共用一套**，保证两处都与
@@ -6416,6 +6728,38 @@ pub(crate) struct RowLayoutInfo {
     /// many rows).
     pub doc_top: f32,
     pub doc_bottom: f32,
+}
+
+/// 可调整宽度的图片来源：Markdown 纯图片行（整行改写为 `<img>`）或 HTML
+/// `<img>` 标签（按字节范围改写属性）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageResizeTarget {
+    Markdown { line: usize, index: usize },
+    Html { line: usize, start: usize, end: usize },
+}
+
+/// 正在拖动图片右侧把手时的状态（当前宽度/尺寸预览）。
+#[derive(Debug, Clone)]
+struct ImageResizeState {
+    target: ImageResizeTarget,
+    start_x: f32,
+    start_width: f32,
+    ratio: f32,
+    width: f32,
+    dragging: bool,
+    pointer: gpui::Point<Pixels>,
+}
+
+/// GPUI 拖拽载荷（类型标识即可；状态存在视图的 `image_resize`）。
+#[derive(Clone, Copy)]
+struct ImageResizeDrag;
+
+/// 拖拽跟随视图：真正的尺寸预览胶囊由视图 overlay 绘制，这里返回空元素。
+struct ImageResizeGhost;
+impl Render for ImageResizeGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// 行虚拟化调参：超过该 group 数即只建视口内元素（`OVERSCAN_GROUPS`
@@ -7461,8 +7805,24 @@ impl Render for LiveMarkdownView {
             } else {
                 f32::from(p0.x) + 24.0
             };
-            // 锚点是工具栏底边中心：放在选区首行上方 6px。
-            Some(gpui::point(px(x), px(f32::from(p0.y) - 6.0)))
+            // 优先放在选区首行上方 6px；但若选区贴近内容视口顶部（滚动后
+            // 常见），上方空间会被标签栏/工具栏标题区占掉——浮层会盖住 Tab
+            // 的关闭按钮导致点不到 x。此时改放到选区下方 6px；工具栏总高约
+            // 30px，这里按 34px 留余量。
+            let vp_top = f32::from(self.scroll.bounds().top());
+            let above_y = f32::from(p0.y) - 6.0;
+            let line_h = f32::from(info.layout.line_height()).max(1.0);
+            if above_y >= vp_top + 34.0 {
+                Some((
+                    gpui::point(px(x), px(above_y)),
+                    gpui::Anchor::BottomCenter,
+                ))
+            } else {
+                Some((
+                    gpui::point(px(x), px(f32::from(p0.y) + line_h + 6.0)),
+                    gpui::Anchor::TopCenter,
+                ))
+            }
         });
 
         // Highlight colors are baked into cached runs; a theme/base-style
@@ -7984,7 +8344,7 @@ impl Render for LiveMarkdownView {
                                 .then(|| parse_image_line_multi(src))
                                 .flatten()
                             {
-                                Some(images) => self.image_strip(&images, cx),
+                                Some(images) => self.image_strip(&images, row.line, cx),
                                 None => {
                                     live_line(pi, &mut paints, &entity, &colors).into_any_element()
                                 }
@@ -8086,7 +8446,7 @@ impl Render for LiveMarkdownView {
                                 .then(|| parse_image_line_multi(src_line))
                                 .flatten()
                             {
-                                Some(images) => self.image_strip(&images, cx),
+                                Some(images) => self.image_strip(&images, row.line, cx),
                                 None => {
                                     live_line(pi, &mut paints, &entity, &colors).into_any_element()
                                 }
@@ -9188,7 +9548,7 @@ impl Render for LiveMarkdownView {
                             .flatten()
                         {
                             // 徽章式一行多图横排；单图也走这条路。
-                            Some(images) => d = d.child(self.image_strip(&images, cx)),
+                            Some(images) => d = d.child(self.image_strip(&images, rows[*pi].line, cx)),
                             None => d = d.child(live_line(*pi, &mut paints, &entity, &colors)),
                         }
                     }
@@ -9282,7 +9642,7 @@ impl Render for LiveMarkdownView {
                             .then(|| parse_image_line_multi(src))
                             .flatten()
                         {
-                            Some(images) => self.image_strip(&images, cx),
+                            Some(images) => self.image_strip(&images, rows[*pi].line, cx),
                             None => {
                                 live_line(*pi, &mut paints, &entity, &colors).into_any_element()
                             }
@@ -10481,7 +10841,7 @@ impl Render for LiveMarkdownView {
 
         // 选区格式工具栏浮层（Bold/Italic/Strike/Code/Highlight/Link），
         // 只在视图聚焦且有**单行选区**时出现；按钮不抢焦点、不打开新撤销步。
-        let selection_toolbar = selection_toolbar_pos.map(|position| {
+        let selection_toolbar = selection_toolbar_pos.map(|(position, anchor)| {
             let mk_fmt = |label: &'static str, sel: &'static str, mark: &'static str| {
                 let ent = entity.clone();
                 let mark = mark.to_string();
@@ -10549,13 +10909,47 @@ impl Render for LiveMarkdownView {
             gpui::deferred(
                 gpui::anchored()
                     .position(position)
-                    .anchor(gpui::Anchor::BottomCenter)
+                    .anchor(anchor)
                     .snap_to_window_with_margin(px(8.0))
                     .child(bar),
             )
             .with_priority(100)
             .into_any_element()
         });
+
+        // 图片拖拽缩放时的尺寸预览胶囊（跟随鼠标）。
+        let image_resize_preview = self
+            .image_resize
+            .as_ref()
+            .filter(|r| r.dragging)
+            .map(|r| {
+                let w = r.width.round().max(1.0) as u32;
+                let h = (r.width / r.ratio).round().max(1.0) as u32;
+                let pill = div()
+                    .id("live-image-resize-preview")
+                    .debug_selector(|| "live-image-resize-preview".into())
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(ui.accent)
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::white())
+                    .child(format!("{w} × {h}"));
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(gpui::point(
+                            px(f32::from(r.pointer.x)),
+                            px(f32::from(r.pointer.y) - 12.0),
+                        ))
+                        .anchor(gpui::Anchor::BottomCenter)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(pill),
+                )
+                .with_priority(100)
+                .into_any_element()
+            });
 
         // 工具栏 More▾ 的手动表格菜单浮层（右键菜单由 ContextMenu 自带浮层，
         // 这里是 `open_table_menu` 手动模式的挂载点）。
@@ -10646,6 +11040,17 @@ impl Render for LiveMarkdownView {
                     this.after_edit(cx);
                 }
             }))
+            // 图片拖拽缩放：拖动中实时更新预览宽度，松手（落在视图内）改写源。
+            .on_drag_move::<ImageResizeDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<ImageResizeDrag>, _window, cx| {
+                    this.update_image_resize(event.event.position, cx);
+                },
+            ))
+            .on_drop(cx.listener(
+                |this, _drag: &ImageResizeDrag, _window, cx| {
+                    this.finish_image_resize(cx);
+                },
+            ))
             .on_action(cx.listener(|this, _: &Copy, _window, cx| {
                 if let Some(t) = this.selected_source_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(t));
@@ -10779,6 +11184,7 @@ impl Render for LiveMarkdownView {
             .when_some(table_menu_overlay, |this, menu| this.child(menu))
             .when_some(code_lang_overlay, |this, menu| this.child(menu))
             .when_some(selection_toolbar, |this, bar| this.child(bar))
+            .when_some(image_resize_preview, |this, el| this.child(el))
     }
 }
 
@@ -17991,6 +18397,100 @@ mod suggest_view_tests {
         assert_eq!(
             view.read_with(&*cx, |v, _| v.buffer.line(4).unwrap().to_string()),
             "[x](#second)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod image_resize_view_tests {
+    use super::*;
+
+    struct Host(gpui::Entity<LiveMarkdownView>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    fn open<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        doc: &str,
+    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn markdown_image_resize_rewrites_to_html_img(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "![icon](assets/icon.png)\n");
+        let target = ImageResizeTarget::Markdown { line: 0, index: 0 };
+        view.update(&mut *cx, |v, cx| v.resize_image_to_percent(target, 50, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "<img src=\"assets/icon.png\" alt=\"icon\" width=\"50%\">\n"
+        );
+        // 「原始尺寸」去掉 width。
+        let html_target = ImageResizeTarget::Html {
+            line: 0,
+            start: 0,
+            end: "<img src=\"assets/icon.png\" alt=\"icon\" width=\"50%\">".len(),
+        };
+        view.update(&mut *cx, |v, cx| {
+            v.resize_image_to_percent(html_target, 0, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "<img src=\"assets/icon.png\" alt=\"icon\">\n"
+        );
+    }
+
+    #[gpui::test]
+    fn image_drag_resize_updates_width_and_finishes(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "<img src=\"a.png\" alt=\"x\" width=\"100\">\n");
+        let target = ImageResizeTarget::Html {
+            line: 0,
+            start: 0,
+            end: 37,
+        };
+        view.update(&mut *cx, |v, cx| {
+            v.begin_image_resize(target, 100.0, 100.0, 0.5);
+            v.update_image_resize(gpui::point(px(180.0), px(40.0)), cx);
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("live-image-resize-preview").is_some());
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.image_resize.as_ref().map(|r| r.width.round() as u32)),
+            Some(180)
+        );
+        view.update(&mut *cx, |v, cx| v.finish_image_resize(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "<img src=\"a.png\" alt=\"x\" width=\"180\">\n"
+        );
+        assert!(view.read_with(&*cx, |v, _| v.image_resize.is_none()));
+    }
+
+    #[gpui::test]
+    fn multiline_image_resize_menu_writes_html_tags(cx: &mut gpui::TestAppContext) {
+        // 多图行：只改目标图宽度，其余图片转成无 width 的 <img> 标签。
+        let (view, cx) = open(cx, "![one](1.png) ![two](2.png)\n");
+        let target = ImageResizeTarget::Markdown { line: 0, index: 1 };
+        view.update(&mut *cx, |v, cx| v.resize_image_to_percent(target, 75, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "<img src=\"1.png\" alt=\"one\"> <img src=\"2.png\" alt=\"two\" width=\"75%\">\n"
         );
     }
 }

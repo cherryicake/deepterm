@@ -2085,10 +2085,15 @@ impl TabBar {
                         })
                         .path(Icon::WindowClose.path()),
                 )
-                // 用 click 而不是 mouse_down：mouse_down 里 stop_propagation
-                // 会把父标签的 click 候选一起掐掉，正中点击反而选不中这个标签。
-                .on_click(
-                    cx.listener(move |_this, _event: &gpui::ClickEvent, window, cx| {
+                // 必须在 mouse_down 上直接关闭并停冒泡：标签整块挂了
+                // `.on_drag`，按下后只要指针抖动超过 2px（1x 屏上是 2 个
+                // 物理像素）就会升级成拖标签，`on_click` 被取消、松手落在
+                // 原标签又按「拖拽回原位补点击」处理，于是关闭按钮点不动。
+                // 在按下时停传播并触发关闭，既阻止父标签进入拖拽候选，也
+                // 避免抖动导致关闭失效。
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |_this, _event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         if let Some(ref callback) = on_tab_close {
                             callback(tab_id.clone(), window, cx);
@@ -2729,10 +2734,11 @@ impl TabBar {
                     .text_color(if is_active { tray.text } else { tray.muted })
                     .path(Icon::XmarkCircleFill.path()),
             )
-            // 用 click 而不是 mouse_down：mouse_down 里 stop_propagation 会把
-            // 父标签的 click 候选一起掐掉，正中点击反而选不中这个标签。
-            .on_click(
-                cx.listener(move |_this, _event: &gpui::ClickEvent, window, cx| {
+            // 在 mouse_down 上直接关闭并停冒泡：标签挂了 `.on_drag`，按下后
+            // 指针轻微抖动就会升级成拖拽并取消 click，导致关闭按钮偶发失灵。
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |_this, _event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if let Some(ref callback) = on_tab_close {
                         callback(tab_id.clone(), window, cx);

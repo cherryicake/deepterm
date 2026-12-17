@@ -17,6 +17,7 @@ pub mod emoji;
 pub mod format;
 pub mod highlight;
 pub mod html;
+pub mod image_resize;
 pub mod images;
 pub mod inline;
 pub mod interactions;

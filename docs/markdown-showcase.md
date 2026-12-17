@@ -219,6 +219,8 @@ let very_long_line = "This is a very long line that should trigger horizontal sc
 ![带 alt 的图片](https://example.com/not-found.png "Title text")
 *↑ 失效/加载中的图片显示占位卡片与状态提示，下方另有 Notion 风格 caption 行*
 
+> 图片缩放（live 模式）：鼠标悬停在图片上时右侧出现竖向把手，拖动时显示 `宽 × 高` 尺寸胶囊预览，松手把源文本改写为 `<img src="…" alt="…" width="…">`（一步撤销）；右键图片菜单可选 `25%` / `50%` / `75%` / `100%` / `原始尺寸`（百分比写入 `width="NN%"`，原始尺寸去掉宽度属性）。Markdown 纯图片行与 HTML `<img>` 都支持；带列表/引用/标题前缀的图片行暂不显示把手。
+
 ---
 
 ## 9. 行内混合与转义

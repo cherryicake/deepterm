@@ -63,6 +63,10 @@ pub struct HImage {
     pub height: Option<HLength>,
     /// `<a href>` wrapping this image, if any.
     pub link: Option<String>,
+    /// 0-based source line offset inside the HTML block.
+    pub line: usize,
+    /// `<img ...>` 标签在该行内的字节范围（含尖括号），用于宽度改写。
+    pub tag_range: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,8 +250,13 @@ impl<'a> Parser<'a> {
             {
                 let tag = &self.src[self.pos + 1..end - 1];
                 let tag_pos = self.pos;
+                let tag_line = self.line_at(tag_pos);
+                let line_start = self.src[..tag_pos]
+                    .rfind('\n')
+                    .map_or(0, |i| i + 1);
+                let tag_range = tag_pos - line_start..end - line_start;
                 self.pos = end;
-                self.tag(tag, tag_pos);
+                self.tag(tag, tag_pos, tag_line, tag_range);
                 continue;
             }
             // Text up to the next `<`. Skip one char first so a literal `<`
@@ -464,7 +473,12 @@ impl<'a> Parser<'a> {
         });
     }
 
-    fn parse_image(&mut self, tag: &str) -> HImage {
+    fn parse_image(
+        &mut self,
+        tag: &str,
+        line: usize,
+        tag_range: std::ops::Range<usize>,
+    ) -> HImage {
         let style = attribute(tag, "style")
             .map(|s| css_size(&s))
             .unwrap_or_default();
@@ -487,10 +501,18 @@ impl<'a> Parser<'a> {
             width,
             height,
             link: self.current_link(),
+            line,
+            tag_range,
         }
     }
 
-    fn tag(&mut self, tag: &str, tag_pos: usize) {
+    fn tag(
+        &mut self,
+        tag: &str,
+        tag_pos: usize,
+        tag_line: usize,
+        tag_range: std::ops::Range<usize>,
+    ) {
         let trimmed = tag.trim();
         let closing = trimmed.starts_with('/');
         let self_closing = trimmed.trim_end().ends_with('/');
@@ -506,15 +528,14 @@ impl<'a> Parser<'a> {
                 self.push_break();
             }
             ("img", false) => {
-                let image = self.parse_image(tag);
+                let image = self.parse_image(tag, tag_line, tag_range);
                 self.push_inline(HInline::Image(image));
             }
             ("a", false) => {
                 if let Some(id) = attribute(tag, "id").or_else(|| attribute(tag, "name"))
                     && !id.is_empty()
                 {
-                    self.anchors
-                        .push((id.to_lowercase(), self.line_at(tag_pos)));
+                    self.anchors.push((id.to_lowercase(), tag_line));
                 }
                 if self_closing {
                     return;

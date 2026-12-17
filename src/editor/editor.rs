@@ -12224,3 +12224,147 @@ mod lsp_signature_tests {
         assert_eq!(char_before(&e, 3), Some('a'));
     }
 }
+
+#[cfg(test)]
+mod md_tab_close_tests {
+    use super::*;
+
+    struct Host {
+        editor: gpui::Entity<Editor>,
+    }
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.editor.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn sole_md_tab_close_button_closes_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+            crate::file_manager::watcher::init(cx);
+            crate::vim::init(cx);
+            crate::keymap::init(cx);
+        });
+        cx.update(|cx| crate::editor::lsp::LspManager::init(cx));
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| Editor::new(window, cx));
+            editor.update(cx, |editor, _| editor.suppress_open_animation = true);
+            Host { editor }
+        });
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.open_file_with_content(
+                    OpenFileRequest {
+                        tab_id: "editor-notes.md#live".into(),
+                        path_str: "notes.md".into(),
+                        content: "# hi\n".into(),
+                        path: std::path::PathBuf::from("notes.md"),
+                        ssh_config: None,
+                        encoding: FileEncoding::Utf8,
+                        read_only: false,
+                        is_loading: false,
+                        live_mode: true,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        // 模拟用户在首行选中文字后，选区工具栏出现；点标签 x 仍应关闭标签。
+        let live = editor.read_with(cx, |e, _| e.open_files[0].live().unwrap().clone());
+        cx.update(|window, cx| {
+            window.focus(&live.read(cx).focus_handle(), cx);
+            live.update(cx, |v, cx| {
+                v.edit(cx, |m| {
+                    m.move_to(0, 0, false);
+                    m.move_to(0, 4, true);
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let tab = cx
+            .debug_bounds("editor-notes.md#live")
+            .expect("md tab bounds");
+        let toolbar = cx
+            .debug_bounds("live-selection-toolbar")
+            .expect("selection toolbar bounds");
+        assert!(
+            toolbar.origin.y >= tab.origin.y + tab.size.height,
+            "选区工具栏不得盖住标签栏：toolbar={toolbar:?} tab={tab:?}"
+        );
+        let close_at = gpui::point(
+            tab.origin.x + tab.size.width - px(17.0),
+            tab.origin.y + tab.size.height / 2.0,
+        );
+        cx.simulate_mouse_down(close_at, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(
+            gpui::point(close_at.x + px(4.0), close_at.y + px(1.0)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            gpui::point(close_at.x + px(4.0), close_at.y + px(1.0)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let open_files = editor.read_with(cx, |e, _| e.open_files.len());
+        assert_eq!(
+            open_files, 0,
+            "sole md tab close button click with slight pointer jitter must still close the tab"
+        );
+    }
+
+    #[gpui::test]
+    fn sole_md_tab_opened_from_disk_closes_with_x(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+            crate::file_manager::watcher::init(cx);
+            crate::vim::init(cx);
+            crate::keymap::init(cx);
+            crate::editor::lsp::LspManager::init(cx);
+        });
+        let dir = std::env::temp_dir().join(format!("dt-md-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("note.md");
+        std::fs::write(&doc, "# hello\n\nworld\n").unwrap();
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| Editor::new(window, cx));
+            editor.update(cx, |e, _| e.suppress_open_animation = true);
+            Host { editor }
+        });
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| e.open_file(doc.clone(), window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let id = Box::leak(format!("editor-{}#live", doc.display()).into_boxed_str());
+        let tab = cx.debug_bounds(id).expect("md tab bounds");
+        let close_at = gpui::point(
+            tab.origin.x + tab.size.width - px(17.0),
+            tab.origin.y + tab.size.height / 2.0,
+        );
+        cx.simulate_click(close_at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let n = editor.read_with(cx, |e, _| e.open_files.len());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(n, 0, "sole md tab opened from disk should close via x");
+    }
+}
