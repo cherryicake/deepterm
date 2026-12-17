@@ -6,6 +6,7 @@
 //! guise `markdown/editor.rs` (`on_key`/`on_mouse_down`/checkbox/link).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use gpui::{
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
     Pixels, Render, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, TextRun, UTF16Selection, Window, div, px, rems, svg,
+    StyledText, Subscription, TextAlign, TextRun, UTF16Selection, Window, div, px, rems, svg,
 };
 
 use crate::assets::Icon;
@@ -39,16 +40,19 @@ use crate::editor::markdown_live::element::{
     runs_for_row,
 };
 use crate::editor::markdown_live::highlight::HighlightCache;
+use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
 use crate::editor::markdown_live::images::{assets_dir, format_extension, unique_file_name};
+use crate::editor::markdown_live::inline;
 use crate::editor::markdown_live::interactions::{
     OrderedCounter, SLASH_COMMANDS, backspace_marker, cell_content_cols, classify_alone,
-    insert_link, line_selection, list_cols, on_enter, on_tab, pos_of_offset, slash_items,
+    insert_link, line_selection, list_cols, on_enter_block, on_tab, pos_of_offset, slash_items,
     slash_query_for, table_cell_at, table_cell_bounds, table_goto_cell, table_insert_row_below,
     table_last_row_line, table_nav, table_row_line, toggle_task, toggle_wrap,
 };
 use crate::editor::markdown_live::layout::{
     RowKind, byte_for_col, col_for_byte, plan_cell, src_for_vis, vis_for_src,
 };
+use crate::editor::markdown_live::links::{LinkTarget, Slugger, classify as classify_link};
 use crate::editor::markdown_live::mermaid::{
     MAX_DISPLAY_W, MermaidBody, MermaidColors, MermaidState, ZOOM_MAX, ZOOM_STEP, zoom_label,
     zoomed_size,
@@ -283,6 +287,9 @@ pub struct LiveMarkdownView {
     virt_lo: usize,
     virt_hi: usize,
     virt_top_off: usize,
+    /// `<details>` 折叠状态：键为 `(HTML 块源码哈希, details id)`，值为是否展开。
+    /// 缺省取 `<details open>` 属性的值；不含行号，编辑别处导致行漂移不会重置。
+    html_details: HashMap<(u64, usize), bool>,
     /// 状态条字数缓存：全文档字符统计每帧 O(n)，命中缓存后为 O(1)。
     stat_cache: Option<StatCache>,
     /// 已发出的 `Change` 对应的 `text_version`：`edit` 不再直接发射，
@@ -402,6 +409,7 @@ impl LiveMarkdownView {
             virt_lo: 0,
             virt_hi: 0,
             virt_top_off: 0,
+            html_details: HashMap::new(),
             stat_cache: None,
             emitted_version: 0,
             image_cache,
@@ -1073,6 +1081,128 @@ impl LiveMarkdownView {
     fn cancel_caret_scroll(&mut self) {
         self.scroll_to_cursor = false;
         self.caret_scroll_passes = 0;
+    }
+
+    // ---- in-document jumps (anchors / footnotes) ------------------------
+
+    /// Move the caret to `line` (column 0) and scroll it into view. Reuses
+    /// the outline-click path (`edit` arms the caret scroll).
+    fn jump_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if line < self.buffer.model().line_count() {
+            self.edit(cx, |m| m.move_to(line, 0, false));
+        }
+    }
+
+    /// Jump to the heading whose GitHub-style slug equals `slug` (without `#`).
+    /// Returns false when no heading matches.
+    pub fn jump_to_anchor(&mut self, slug: &str, cx: &mut Context<Self>) -> bool {
+        let target = slug.trim().trim_start_matches('#').to_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        let mut slugger = Slugger::new();
+        let mut found = None;
+        let rows = &self.planned;
+        let mut i = 0;
+        while i < rows.len() {
+            if matches!(rows[i].block, Block::Html) {
+                let start = i;
+                let mut lines = Vec::new();
+                while i < rows.len() && matches!(rows[i].block, Block::Html) {
+                    lines.push(self.buffer.line(rows[i].line).unwrap_or(""));
+                    i += 1;
+                }
+                let end_i = i - 1;
+                let doc = html::parse(&lines.join("\n"));
+                if let Some(&(_, off)) = doc.anchors.iter().find(|(id, _)| *id == target) {
+                    let idx = (start + off).min(end_i);
+                    found = Some(rows[idx].line);
+                    break;
+                }
+                for (off, _level, text) in &doc.headings {
+                    if slugger.slug(text) == target {
+                        let idx = (start + *off).min(end_i);
+                        found = Some(rows[idx].line);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if let Block::Heading { content, .. } = &rows[i].block {
+                // Preview plans already hide inline markers; a revealed heading
+                // (the caret's line) shows raw source, so strip markers by hand.
+                let text = if rows[i].plan.revealed {
+                    let src = self.buffer.line(rows[i].line).unwrap_or("");
+                    let start = if *content > 0 { *content } else { 0 };
+                    plain_inline_text(src.get(start..).unwrap_or(""))
+                } else {
+                    rows[i].plan.visible.to_string()
+                };
+                if slugger.slug(&text) == target {
+                    found = Some(rows[i].line);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some(line) = found else {
+            return false;
+        };
+        self.jump_to_line(line, cx);
+        true
+    }
+
+    /// Jump to the `[^label]: ...` definition line. Returns false when absent.
+    pub fn jump_to_footnote_def(&mut self, label: &str, cx: &mut Context<Self>) -> bool {
+        let Some(line) = self.footnote_def_line(label) else {
+            return false;
+        };
+        self.jump_to_line(line, cx);
+        true
+    }
+
+    /// Jump back to the first reference of `label` (definition `↩` button).
+    pub fn jump_to_footnote_ref(&mut self, label: &str, cx: &mut Context<Self>) -> bool {
+        let Some(line) = self.footnote_ref_line(label) else {
+            return false;
+        };
+        self.jump_to_line(line, cx);
+        true
+    }
+
+    fn footnote_def_line(&self, label: &str) -> Option<usize> {
+        let want = inline::norm_label(label);
+        for row in self.planned.iter() {
+            if let Block::FootnoteDef {
+                label_start,
+                label_end,
+                ..
+            } = &row.block
+            {
+                let Some(src) = self.buffer.line(row.line) else {
+                    continue;
+                };
+                let got = src.get(*label_start..*label_end).unwrap_or("");
+                if inline::norm_label(got) == want {
+                    return Some(row.line);
+                }
+            }
+        }
+        None
+    }
+
+    fn footnote_ref_line(&self, label: &str) -> Option<usize> {
+        let want = inline::norm_label(label);
+        self.planned.iter().find_map(|row| {
+            row.plan
+                .footnotes
+                .iter()
+                .any(|(_, l)| inline::norm_label(l) == want)
+                .then_some(row.line)
+        })
     }
 
     /// 统一的可打印文本写入路径（平台 `EntityInputHandler` 与快捷键兜底
@@ -3287,7 +3417,7 @@ impl LiveMarkdownView {
             return;
         };
         // Snapshot the plan mapping before the mutable edit borrow.
-        let (vis_len, segs, link) = match self.planned.iter().find(|r| r.line == line) {
+        let (vis_len, segs, link, footnote) = match self.planned.iter().find(|r| r.line == line) {
             Some(row) => {
                 let vis = raw.min(row.plan.visible.len());
                 let src = src_for_vis(&row.plan.segs, vis);
@@ -3295,6 +3425,7 @@ impl LiveMarkdownView {
                     row.plan.visible.len(),
                     row.plan.segs.clone(),
                     row.plan.link_at(src).map(str::to_string),
+                    row.plan.footnote_at(src).map(str::to_string),
                 )
             }
             None => return,
@@ -3305,7 +3436,23 @@ impl LiveMarkdownView {
         if (platform || self.read_only)
             && let Some(target) = link
         {
-            cx.emit(LiveViewEvent::LinkClick(target));
+            match classify_link(&target) {
+                // In-document heading anchors jump inside the view; every
+                // other target is handled by the editor (external URL or
+                // document-relative local file).
+                LinkTarget::Anchor(slug) => {
+                    self.jump_to_anchor(&slug, cx);
+                }
+                _ => cx.emit(LiveViewEvent::LinkClick(target)),
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if (platform || self.read_only)
+            && let Some(label) = footnote
+        {
+            self.jump_to_footnote_def(&label, cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -3798,12 +3945,8 @@ impl LiveMarkdownView {
                     .iter()
                     .find(|r| r.line == cur.line)
                     .map(|r| r.block.clone());
-                let in_code = matches!(
-                    planned_block,
-                    Some(Block::CodeLine | Block::Fence { .. } | Block::FrontMatter)
-                );
                 self.edit(cx, |m| {
-                    on_enter(m, &text, in_code);
+                    on_enter_block(m, &text, planned_block.as_ref());
                 });
                 self.after_edit(cx);
             }
@@ -4223,6 +4366,706 @@ impl LiveMarkdownView {
         })
         .detach();
     }
+
+    // ---- HTML 块渲染（README 风格的居中头图 / 徽章 / details） -----------
+
+    /// 激活 HTML 里的链接（`<a href>` / 图片链接）：锚点走文档内跳转，
+    /// 其余交给编辑器处理（外链安全打开 / 文档相对路径）。
+    fn html_activate_link(&mut self, href: &str, cx: &mut Context<Self>) {
+        if href.is_empty() {
+            return;
+        }
+        match classify_link(href) {
+            LinkTarget::Anchor(slug) => {
+                self.jump_to_anchor(&slug, cx);
+            }
+            _ => cx.emit(LiveViewEvent::LinkClick(href.to_string())),
+        }
+        cx.notify();
+    }
+
+    /// 给 HTML 子块套一层「点击把光标落到对应源行」的外壳（进入源码态）。
+    fn html_clickable_block(
+        &self,
+        id: SharedString,
+        line: usize,
+        inner: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .w_full()
+            .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if e.modifiers.platform {
+                        return;
+                    }
+                    window.focus(&this.focus, cx);
+                    this.edit_no_scroll(cx, |m| m.move_to(line, 0, false));
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(inner)
+    }
+
+    /// 一段行内文本（可含链接）→ StyledText / InteractiveText 元素。
+    /// 空文本返回 None。
+    fn html_text_piece(
+        &self,
+        items: &[&HInline],
+        base: &gpui::TextStyle,
+        block_line: usize,
+        style: &MarkdownStyle,
+        colors: &LiveColors,
+        cx: &mut Context<Self>,
+        next_id: &mut usize,
+    ) -> Option<gpui::AnyElement> {
+        let (text, runs, links) = html_text_runs(items, base, style, colors);
+        if text.is_empty() {
+            return None;
+        }
+        if links.is_empty() {
+            return Some(
+                div()
+                    .child(StyledText::new(text).with_runs(runs))
+                    .into_any_element(),
+            );
+        }
+        let idx = *next_id;
+        *next_id += 1;
+        let entity = cx.entity();
+        let ranges: Vec<std::ops::Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+        let targets: Vec<String> = links.into_iter().map(|(_, href)| href).collect();
+        let interactive = gpui::InteractiveText::new(
+            SharedString::from(format!("live-html-text-{block_line}-{idx}")),
+            StyledText::new(text).with_runs(runs),
+        )
+        .on_click(ranges, move |ix, window, cx| {
+            if !window.modifiers().platform {
+                return;
+            }
+            if let Some(href) = targets.get(ix).cloned() {
+                let _ = entity.update(cx, |this, cx| this.html_activate_link(&href, cx));
+            }
+        });
+        Some(interactive.into_any_element())
+    }
+
+    /// 渲染一行（Break 拆分后的）HTML 行内序列：纯文本用对齐的
+    /// StyledText；含图片时用 flex-wrap 行排列（居中徽章/截图）。
+    #[allow(clippy::too_many_arguments)]
+    fn html_inline_line(
+        &mut self,
+        items: &[&HInline],
+        base: &gpui::TextStyle,
+        align: Align,
+        block_line: usize,
+        click_line: usize,
+        style: &MarkdownStyle,
+        colors: &LiveColors,
+        cx: &mut Context<Self>,
+        next_id: &mut usize,
+    ) -> gpui::AnyElement {
+        let has_image = items
+            .iter()
+            .any(|inline| matches!(inline, HInline::Image(_)));
+        if has_image
+            && items.len() == 1
+            && let HInline::Image(image) = items[0]
+            && image
+                .width
+                .and_then(HLength::fraction)
+                .is_some_and(|frac| frac >= 0.999)
+        {
+            // 100% 宽图片走块级容器：百分比宽度直接相对正文栏宽，不依赖
+            // 弹性容器对百分比 flex item 的解析。
+            let sub = *next_id;
+            *next_id += 1;
+            let el = self.html_image_element(image, click_line, sub, cx);
+            return div().w_full().flex_shrink_0().child(el).into_any_element();
+        }
+        if !has_image {
+            let ta = match align {
+                Align::Center => TextAlign::Center,
+                Align::Right => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            let mut line = div().w_full().flex_shrink_0().text_align(ta);
+            if let Some(piece) =
+                self.html_text_piece(items, base, block_line, style, colors, cx, next_id)
+            {
+                line = line.child(piece);
+            } else {
+                line = line.h(px(10.));
+            }
+            return line.into_any_element();
+        }
+        let mut row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
+        row = match align {
+            Align::Center => row.justify_center(),
+            Align::Right => row.justify_end(),
+            _ => row.justify_start(),
+        };
+        let mut buf: Vec<&HInline> = Vec::new();
+        for inline in items {
+            match inline {
+                HInline::Text { .. } => buf.push(*inline),
+                HInline::Break => {
+                    if let Some(piece) =
+                        self.html_text_piece(&buf, base, block_line, style, colors, cx, next_id)
+                    {
+                        row = row.child(div().flex_shrink_0().min_w_0().child(piece));
+                    }
+                    buf.clear();
+                }
+                HInline::Image(image) => {
+                    if let Some(piece) =
+                        self.html_text_piece(&buf, base, block_line, style, colors, cx, next_id)
+                    {
+                        row = row.child(div().flex_shrink_0().min_w_0().child(piece));
+                    }
+                    buf.clear();
+                    let sub = *next_id;
+                    *next_id += 1;
+                    let el = self.html_image_element(image, click_line, sub, cx);
+                    row = row.child(el);
+                }
+            }
+        }
+        if let Some(piece) =
+            self.html_text_piece(&buf, base, block_line, style, colors, cx, next_id)
+        {
+            row = row.child(div().flex_shrink_0().min_w_0().child(piece));
+        }
+        row.into_any_element()
+    }
+
+    /// 渲染一个 HTML 块：遵守 align/heading 样式、图片按 px / 百分比
+    /// 缩放，`<details>` 用 `html_details` 记住折叠状态。
+    #[allow(clippy::too_many_arguments)]
+    fn render_html_blocks(
+        &mut self,
+        blocks: &[HBlock],
+        block_line: usize,
+        block_last: usize,
+        doc_hash: u64,
+        style: &MarkdownStyle,
+        colors: &LiveColors,
+        cx: &mut Context<Self>,
+        next_id: &mut usize,
+    ) -> gpui::Div {
+        let mut out = div().w_full().flex().flex_col();
+        let base_body = style.base_text_style.clone();
+        for block in blocks {
+            match block {
+                HBlock::Paragraph { align, line, inlines } => {
+                    let click_line = (block_line + *line).min(block_last);
+                    let lines = html_split_lines(inlines);
+                    let mut para = div().w_full().flex().flex_col().my_1();
+                    for items in lines {
+                        let el = self.html_inline_line(
+                            &items, &base_body, *align, block_line, click_line, style, colors, cx,
+                            next_id,
+                        );
+                        para = para.child(el);
+                    }
+                    let id = *next_id;
+                    *next_id += 1;
+                    let wrapper = self.html_clickable_block(
+                        SharedString::from(format!("live-html-p-{block_line}-{id}")),
+                        click_line,
+                        para,
+                        cx,
+                    );
+                    out = out.child(wrapper);
+                }
+                HBlock::Heading {
+                    level,
+                    align,
+                    line,
+                    inlines,
+                } => {
+                    let level = (*level).clamp(1, 6);
+                    let click_line = (block_line + *line).min(block_last);
+                    let mut head = match level {
+                        1 => div().mt_8().mb_4().pb_2(),
+                        2 => div().mt_7().mb_3().pb_2(),
+                        3 => div().mt_6().mb_3(),
+                        4 => div().mt_6().mb_2(),
+                        _ => div().mt_4().mb_2(),
+                    };
+                    head = head.w_full().flex_shrink_0().flex().flex_col();
+                    head.style().refine(&style.heading);
+                    let level_ref = style
+                        .heading_level_styles
+                        .get(level as usize - 1)
+                        .cloned()
+                        .flatten();
+                    if let Some(r) = level_ref.clone() {
+                        head.style().refine(&gpui::StyleRefinement {
+                            text: r,
+                            ..Default::default()
+                        });
+                    }
+                    if level <= 2
+                        && let Some(color) = style.heading_border_color
+                    {
+                        head = head.border_b_1().border_color(color);
+                    }
+                    let mut base = base_body.clone();
+                    if let Some(r) = &level_ref {
+                        base.refine(r);
+                    }
+                    for items in html_split_lines(inlines) {
+                        let el = self.html_inline_line(
+                            &items, &base, *align, block_line, click_line, style, colors, cx,
+                            next_id,
+                        );
+                        head = head.child(el);
+                    }
+                    let id = *next_id;
+                    *next_id += 1;
+                    let wrapper = self.html_clickable_block(
+                        SharedString::from(format!("live-html-h-{block_line}-{id}")),
+                        click_line,
+                        head,
+                        cx,
+                    );
+                    out = out.child(wrapper);
+                }
+                HBlock::Rule => {
+                    let inner = div()
+                        .w_full()
+                        .my_3()
+                        .h(px(1.))
+                        .rounded_full()
+                        .bg(colors.rule);
+                    let id = *next_id;
+                    *next_id += 1;
+                    let wrapper = self.html_clickable_block(
+                        SharedString::from(format!("live-html-rule-{block_line}-{id}")),
+                        block_line,
+                        inner,
+                        cx,
+                    );
+                    out = out.child(wrapper);
+                }
+                HBlock::Details {
+                    id: details_id,
+                    open: open_attr,
+                    summary,
+                    blocks: body_blocks,
+                    line,
+                } => {
+                    let key = (doc_hash, *details_id);
+                    let is_open = *self.html_details.entry(key).or_insert(*open_attr);
+                    let click_line = (block_line + *line).min(block_last);
+                    let mut card = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .my_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(cx.theme().ui.border.opacity(0.6))
+                        .bg(cx.theme().ui.panel_background)
+                        .overflow_hidden();
+                    let sid = *next_id;
+                    *next_id += 1;
+                    let mut summary_base = base_body.clone();
+                    summary_base.font_weight = gpui::FontWeight(600.);
+                    let summary_refs: Vec<&HInline> = summary.iter().collect();
+                    let summary_piece = self.html_text_piece(
+                        &summary_refs,
+                        &summary_base,
+                        block_line,
+                        style,
+                        colors,
+                        cx,
+                        next_id,
+                    );
+                    let initial_open = *open_attr;
+                    let mut head = div()
+                        .id(SharedString::from(format!(
+                            "live-html-details-{block_line}-{sid}"
+                        )))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().ui.tab_hover_background))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, window, cx| {
+                                let cur = *this
+                                    .html_details
+                                    .entry(key)
+                                    .or_insert(initial_open);
+                                this.html_details.insert(key, !cur);
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().ui.text_muted)
+                                .child(if is_open { "▾" } else { "▸" }),
+                        );
+                    if let Some(piece) = summary_piece {
+                        head = head.child(div().flex_1().min_w_0().child(piece));
+                    } else {
+                        head = head.child(div().flex_1().min_w_0().child("Details"));
+                    }
+                    card = card.child(head);
+                    if is_open && !body_blocks.is_empty() {
+                        let body = self.render_html_blocks(
+                            body_blocks,
+                            block_line,
+                            block_last,
+                            doc_hash,
+                            style,
+                            colors,
+                            cx,
+                            next_id,
+                        );
+                        let bid = *next_id;
+                        *next_id += 1;
+                        let body = self.html_clickable_block(
+                            SharedString::from(format!("live-html-details-body-{block_line}-{bid}")),
+                            click_line,
+                            body,
+                            cx,
+                        )
+                        .px_3()
+                        .pb_2();
+                        card = card.child(body);
+                    }
+                    out = out.child(card);
+                }
+                HBlock::Code { lang, text } => {
+                    let mut card = div().w_full().flex().flex_col();
+                    card.style().refine(&style.code_block);
+                    if let Some(lang) = lang
+                        && !lang.is_empty()
+                    {
+                        card = card.child(
+                            div()
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .font_weight(gpui::FontWeight(600.))
+                                .text_color(colors.dim)
+                                .mb_1()
+                                .child(lang.clone()),
+                        );
+                    }
+                    for line in if text.is_empty() {
+                        vec![""]
+                    } else {
+                        text.lines().collect()
+                    } {
+                        card = card.child(div().child(SharedString::from(line.to_string())));
+                    }
+                    let id = *next_id;
+                    *next_id += 1;
+                    let wrapper = self.html_clickable_block(
+                        SharedString::from(format!("live-html-code-{block_line}-{id}")),
+                        block_line,
+                        card,
+                        cx,
+                    );
+                    out = out.child(wrapper);
+                }
+                HBlock::Raw { tag, text } => {
+                    let mut card = div()
+                        .w_full()
+                        .my_2()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(cx.theme().ui.border.opacity(0.4))
+                        .bg(colors.elevated_bg)
+                        .px_3()
+                        .py_2()
+                        .text_size(px(12.))
+                        .line_height(rems(1.5))
+                        .text_color(colors.dim);
+                    if let Some(family) = &style.inline_code.font_family {
+                        card = card.font_family(family.clone());
+                    }
+                    card = card.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(colors.dim.opacity(0.8))
+                            .child(*tag),
+                    );
+                    for line in text.lines() {
+                        card = card.child(div().child(SharedString::from(line.to_string())));
+                    }
+                    let id = *next_id;
+                    *next_id += 1;
+                    let wrapper = self.html_clickable_block(
+                        SharedString::from(format!("live-html-raw-{block_line}-{id}")),
+                        block_line,
+                        card,
+                        cx,
+                    );
+                    out = out.child(wrapper);
+                }
+            }
+        }
+        out
+    }
+
+    /// HTML 图片：与只读预览共用文档级图片缓存，但按 HTML 的
+    /// width/height（px 或百分比）排版，不加 Notion 卡片外框。
+    fn html_image_element(
+        &mut self,
+        img: &HImage,
+        click_line: usize,
+        sub_id: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::editor::md_image::{ImageContext, SlotState};
+        let cache = self.image_cache.clone();
+        let doc_dir = self
+            .doc_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let mut ctx = ImageContext::from_doc_dir(doc_dir);
+        ctx.roots = self.image_roots.clone();
+        let state = cache.update(cx, |cache, cx| cache.slot(&img.url, &ctx, cx));
+        let ui = cx.theme().ui;
+        let alt = if img.alt.is_empty() {
+            img.url.clone()
+        } else {
+            img.alt.clone()
+        };
+        let mut el = div()
+            .id(SharedString::from(format!(
+                "live-html-img-{click_line}-{sub_id}"
+            )))
+            .flex_shrink_0();
+        match state {
+            SlotState::Ready(image, (w, h)) => {
+                let nw = w.max(1) as f32;
+                let nh = h.max(1) as f32;
+                let ratio = nw / nh;
+                match (img.width, img.height) {
+                    (Some(HLength::Px(pw)), Some(HLength::Px(ph))) => {
+                        el = el.w(px(pw as f32)).h(px(ph as f32));
+                    }
+                    (Some(HLength::Px(pw)), Some(HLength::Percent(bp))) => {
+                        el = el
+                            .w(px(pw as f32))
+                            .h(gpui::relative(bp as f32 / 10_000.0));
+                    }
+                    (Some(HLength::Px(pw)), None) => {
+                        let pw_f = pw as f32;
+                        el = el.w(px(pw_f)).h(px((pw_f / ratio).max(1.0)));
+                    }
+                    (Some(HLength::Percent(bp)), Some(HLength::Px(ph))) => {
+                        el = el
+                            .w(gpui::relative(bp as f32 / 10_000.0))
+                            .h(px(ph as f32));
+                    }
+                    (Some(HLength::Percent(bp)), _) => {
+                        el = el
+                            .w(gpui::relative(bp as f32 / 10_000.0))
+                            .aspect_ratio(ratio);
+                    }
+                    (None, Some(HLength::Px(ph))) => {
+                        let wpx = (nw * (ph as f32 / nh)).min(16_384.0);
+                        el = el.w(px(wpx)).h(px(ph as f32));
+                    }
+                    (None, Some(HLength::Percent(bp))) => {
+                        el = el
+                            .w(px(nw.min(640.)))
+                            .h(gpui::relative(bp as f32 / 10_000.0));
+                    }
+                    (None, None) => {
+                        let w_px = nw.min(640.0);
+                        el = el.w(px(w_px)).h(px((w_px / ratio).max(1.0)));
+                    }
+                }
+                el = el.child(
+                    gpui::img(image)
+                        .w_full()
+                        .h_full()
+                        .object_fit(gpui::ObjectFit::Contain),
+                );
+            }
+            SlotState::Loading | SlotState::Failed | SlotState::Unsupported => {
+                el = el
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .text_size(px(11.))
+                    .text_color(ui.text_muted)
+                    .child(alt);
+            }
+        }
+        if let Some(href) = img.link.clone() {
+            el = el.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if e.modifiers.platform || this.read_only {
+                        this.html_activate_link(&href, cx);
+                    } else {
+                        this.edit_no_scroll(cx, |m| m.move_to(click_line, 0, false));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        } else {
+            el = el.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if e.modifiers.platform {
+                        return;
+                    }
+                    window.focus(&this.focus, cx);
+                    this.edit_no_scroll(cx, |m| m.move_to(click_line, 0, false));
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
+        }
+        el.into_any_element()
+    }
+}
+
+/// HTML 内联序列按 `<br>` 拆成视觉行，每行保留该行内的 Text/Image 引用。
+fn html_split_lines(inlines: &[HInline]) -> Vec<Vec<&HInline>> {
+    let mut lines: Vec<Vec<&HInline>> = vec![Vec::new()];
+    for inline in inlines {
+        match inline {
+            HInline::Break => lines.push(Vec::new()),
+            other => {
+                if let Some(last) = lines.last_mut() {
+                    last.push(other);
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn html_rgba_hsla(c: [u8; 4]) -> Hsla {
+    Hsla::from(gpui::Rgba {
+        r: c[0] as f32 / 255.0,
+        g: c[1] as f32 / 255.0,
+        b: c[2] as f32 / 255.0,
+        a: c[3] as f32 / 255.0,
+    })
+}
+
+/// 把一行里的 Text 片段编成可见字符串 + `TextRun`s + 可点击链接区间。
+fn html_text_runs(
+    items: &[&HInline],
+    base: &gpui::TextStyle,
+    style: &MarkdownStyle,
+    colors: &LiveColors,
+) -> (
+    String,
+    Vec<TextRun>,
+    Vec<(std::ops::Range<usize>, String)>,
+) {
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for item in items {
+        let HInline::Text {
+            text: t,
+            style: hs,
+            link,
+        } = item
+        else {
+            continue;
+        };
+        if t.is_empty() {
+            continue;
+        }
+        let mut ts = base.clone();
+        if hs.strong {
+            ts.font_weight = gpui::FontWeight::BOLD;
+        }
+        if hs.emphasis {
+            ts.font_style = gpui::FontStyle::Italic;
+        }
+        if hs.code {
+            if let Some(family) = &style.inline_code.font_family {
+                ts.font_family = family.clone();
+            }
+            if let Some(fallbacks) = &style.inline_code.font_fallbacks {
+                ts.font_fallbacks = Some(fallbacks.clone());
+            }
+            if let Some(bg) = style.inline_code.background_color {
+                ts.background_color = Some(bg);
+            }
+        }
+        if hs.mark {
+            ts.background_color = Some(colors.highlight_bg);
+        }
+        if hs.sup || hs.sub {
+            ts.color = colors.accent;
+        }
+        if let Some(c) = hs.fg {
+            ts.color = html_rgba_hsla(c);
+        }
+        if let Some(c) = hs.bg {
+            ts.background_color = Some(html_rgba_hsla(c));
+        }
+        if link.is_some() {
+            if hs.fg.is_none() {
+                ts.color = colors.accent;
+            }
+            ts.underline = Some(gpui::UnderlineStyle {
+                thickness: px(1.),
+                color: Some(ts.color),
+                wavy: false,
+            });
+        } else if hs.underline {
+            ts.underline = Some(gpui::UnderlineStyle {
+                thickness: px(1.),
+                color: Some(ts.color),
+                wavy: false,
+            });
+        }
+        if hs.strike {
+            ts.strikethrough = Some(gpui::StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(ts.color),
+            });
+        }
+        let start = text.len();
+        text.push_str(t);
+        let end = text.len();
+        runs.push(ts.to_run(t.len()));
+        if let Some(href) = link {
+            links.push((start..end, href.clone()));
+        }
+    }
+    (text, runs, links)
 }
 
 /// Fingerprint of the style inputs baked into highlighted runs: a change
@@ -4278,14 +5121,98 @@ fn line_may_be_refdef(line: &str) -> bool {
     rest.starts_with('[') && !rest.starts_with("[^")
 }
 
+/// Plain (rendered) text of one line's inline markdown, used for heading
+/// slugs when the heading's source line is revealed.
+fn plain_inline_text(text: &str) -> String {
+    let parsed = inline::parse(text);
+    let mut out = String::new();
+    for span in &parsed.spans {
+        if !span.marker {
+            out.push_str(&text[span.range.clone()]);
+        }
+    }
+    html::decode_entities(&out)
+}
+
+/// First-reference-order footnote numbers: only labels with a matching
+/// definition are numbered, in order of first reference; unreferenced
+/// definitions follow in document order. Keys are normalized labels
+/// (`inline::norm_label`).
+fn footnote_number_map(
+    rows: &[Rc<PlannedRow>],
+    buffer: &crate::editor::markdown_live::buffer::LiveBuffer,
+) -> HashMap<String, usize> {
+    let mut defined: Vec<String> = Vec::new();
+    let mut is_defined = HashSet::new();
+    for row in rows {
+        let Block::FootnoteDef {
+            label_start,
+            label_end,
+            ..
+        } = &row.block
+        else {
+            continue;
+        };
+        let Some(src) = buffer.line(row.line) else {
+            continue;
+        };
+        let key = inline::norm_label(src.get(*label_start..*label_end).unwrap_or(""));
+        if is_defined.insert(key.clone()) {
+            defined.push(key);
+        }
+    }
+    let mut map = HashMap::new();
+    let mut next = 1usize;
+    for row in rows {
+        for (_, label) in &row.plan.footnotes {
+            let key = inline::norm_label(label);
+            if is_defined.contains(&key)
+                && let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key)
+            {
+                slot.insert(next);
+                next += 1;
+            }
+        }
+    }
+    for key in defined {
+        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key) {
+            slot.insert(next);
+            next += 1;
+        }
+    }
+    map
+}
+
 /// Outline entries `(source line, level, title)` in document order.
 fn outline_entries(rows: &[Rc<PlannedRow>]) -> Vec<(usize, u8, String)> {
-    rows.iter()
-        .filter_map(|r| match &r.block {
-            Block::Heading { level, .. } => Some((r.line, *level, outline_title(&r.plan.visible))),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        match &rows[i].block {
+            Block::Heading { level, .. } => {
+                out.push((rows[i].line, *level, outline_title(&rows[i].plan.visible)));
+                i += 1;
+            }
+            Block::Html => {
+                let start = i;
+                let mut src = String::new();
+                while i < rows.len() && matches!(rows[i].block, Block::Html) {
+                    if i > start {
+                        src.push('\n');
+                    }
+                    src.push_str(&rows[i].plan.visible);
+                    i += 1;
+                }
+                let doc = html::parse(&src);
+                for (off, level, text) in doc.headings {
+                    let idx = (start + off).min(i - 1);
+                    out.push((rows[idx].line, level, outline_title(&text)));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// Outline display title: single line, max 42 chars.
@@ -5075,6 +6002,9 @@ pub(crate) enum Group {
     Para(Vec<usize>),
     Quote(Vec<usize>),
     Table(Vec<usize>),
+    /// Consecutive raw-HTML rows (`Block::Html`): rendered as rich HTML when
+    /// not revealed, or as a run of source lines when the block is revealed.
+    Html(Vec<usize>),
 }
 
 /// Document-shape geometry derived from the plan: everything the render loop
@@ -5193,6 +6123,15 @@ impl PlanGeometry {
                     }
                     groups.push(Group::Table(v));
                 }
+                Block::Html => {
+                    let mut v = vec![i];
+                    i += 1;
+                    while i < rows.len() && matches!(rows[i].block, Block::Html) {
+                        v.push(i);
+                        i += 1;
+                    }
+                    groups.push(Group::Html(v));
+                }
                 _ => {
                     groups.push(Group::One(i));
                     i += 1;
@@ -5237,7 +6176,7 @@ impl PlanGeometry {
                         *slot = gi;
                     }
                 }
-                Group::Para(v) | Group::Quote(v) | Group::Table(v) => {
+                Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => {
                     for pi in v {
                         if let Some(slot) = group_of_row.get_mut(*pi) {
                             *slot = gi;
@@ -5365,7 +6304,7 @@ impl PlanGeometry {
                     .unwrap_or(*open)
                     .max(*open),
             ),
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) => {
+            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => {
                 (*v.first().unwrap_or(&0), *v.last().unwrap_or(&0))
             }
         })
@@ -5404,7 +6343,7 @@ impl Group {
         match self {
             Group::One(_) => 1,
             Group::Fence { code, .. } => code.len() + 2,
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) => v.len(),
+            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => v.len(),
         }
     }
 
@@ -5425,12 +6364,13 @@ impl Group {
             Group::Quote(_) => 3,
             Group::Table(_) => 6,
             Group::Fence { .. } => 4,
+            Group::Html(_) => 4,
             Group::One(pi) => match rows.get(*pi).map(|r| &r.plan.kind) {
                 Some(RowKind::Heading(_)) => 0,
-                Some(RowKind::Paragraph) => 1,
+                Some(RowKind::Paragraph | RowKind::FootnoteDef) => 1,
                 Some(RowKind::Bullet { .. } | RowKind::Ordered { .. } | RowKind::Task { .. }) => 2,
                 Some(RowKind::Quote { .. }) => 3,
-                Some(RowKind::Fence { .. } | RowKind::Code { .. }) => 4,
+                Some(RowKind::Fence { .. } | RowKind::Code { .. } | RowKind::Html) => 4,
                 Some(RowKind::Rule) => 5,
                 Some(RowKind::Table) => 6,
                 Some(RowKind::Math | RowKind::MathDelim { .. }) => 7,
@@ -5455,7 +6395,7 @@ impl Group {
                 let b = rows.get(last_pi).map(|r| r.line).unwrap_or(a);
                 (a, b)
             }
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) => {
+            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => {
                 let a = v
                     .first()
                     .and_then(|pi| rows.get(*pi))
@@ -6024,6 +6964,7 @@ impl Render for LiveMarkdownView {
         // no per-frame deep copy of the document's planned rows.
         let rows: Rc<Vec<Rc<PlannedRow>>> = self.planned_rows(focused);
         let last_line = rows.len().saturating_sub(1);
+        let footnote_numbers = footnote_number_map(&rows, &self.buffer);
         let entity = cx.entity();
 
         // ---- geometry (cached by text version; NOT rebuilt per frame) -----
@@ -6682,12 +7623,79 @@ impl Render for LiveMarkdownView {
                         RowKind::Code { .. }
                         | RowKind::Fence { .. }
                         | RowKind::Table
-                        | RowKind::FrontMatter => {
+                        | RowKind::FrontMatter
+                        | RowKind::Html => {
                             // Ungrouped source-only rows (revealed blocks,
-                            // lone fences, frontmatter): plain mono lines.
+                            // lone fences, frontmatter, html): plain mono lines.
                             div()
                                 .flex_shrink_0()
                                 .child(live_line(pi, &mut paints, &entity, &colors))
+                                .into_any_element()
+                        }
+                        RowKind::FootnoteDef => {
+                            let line = row.line;
+                            let label = match &row.block {
+                                Block::FootnoteDef {
+                                    label_start,
+                                    label_end,
+                                    ..
+                                } => self
+                                    .buffer
+                                    .line(line)
+                                    .and_then(|s| s.get(*label_start..*label_end))
+                                    .map(str::to_string)
+                                    .unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                            let number = footnote_numbers
+                                .get(&inline::norm_label(&label))
+                                .copied();
+                            let revealed = row.plan.revealed;
+                            let body = live_line(pi, &mut paints, &entity, &colors);
+                            let mut row_el = div()
+                                .id(("live-footnote-def", line))
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_start()
+                                .gap_1()
+                                .py(px(2.));
+                            if !revealed && let Some(n) = number {
+                                row_el = row_el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(4.))
+                                        .mt(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(colors.accent.opacity(0.12))
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(colors.accent)
+                                        .child(format!("[{n}]")),
+                                );
+                            }
+                            row_el
+                                .child(div().flex_1().min_w_0().child(body))
+                                .child(
+                                    div()
+                                        .id(("live-footnote-back", line))
+                                        .flex_shrink_0()
+                                        .px(px(4.))
+                                        .rounded(px(4.))
+                                        .text_size(px(13.))
+                                        .text_color(colors.accent.opacity(0.8))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(ui.tab_hover_background))
+                                        .child("↩")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _e, window, cx| {
+                                                window.focus(&this.focus, cx);
+                                                this.jump_to_footnote_ref(&label, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                )
                                 .into_any_element()
                         }
                         RowKind::Paragraph => {
@@ -7219,6 +8227,89 @@ impl Render for LiveMarkdownView {
                         wide_rows.insert(row_els.len());
                     }
                     row_els.push(card.into_any_element());
+                }
+                Group::Html(idxs) => {
+                    let first_line = rows[idxs[0]].line;
+                    let last_block_line = rows[*idxs.last().unwrap()].line;
+                    let is_first = first_line == 0;
+                    let is_last = last_block_line == last_line;
+                    let revealed = idxs.iter().any(|pi| rows[*pi].plan.revealed);
+                    if revealed {
+                        // 源码态：整块逐行 LiveLine（等宽弱化），光标行带 caret。
+                        let mut src = div().w_full().flex_shrink_0().flex().flex_col();
+                        for &pi in idxs {
+                            if rows[pi].line == cursor.line {
+                                caret_el_ix = Some(row_els.len());
+                            }
+                            src = src.child(live_line(pi, &mut paints, &entity, &colors));
+                        }
+                        self.row_targets.push((first_line, last_block_line));
+                        row_els.push(src.into_any_element());
+                    } else {
+                        let src_lines: Vec<&str> = idxs
+                            .iter()
+                            .map(|pi| self.buffer.line(rows[*pi].line).unwrap_or(""))
+                            .collect();
+                        let src_text = src_lines.join("\n");
+                        let doc = html::parse(&src_text);
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        src_text.hash(&mut hasher);
+                        let doc_hash = hasher.finish();
+                        let mut next_id = 0usize;
+                        let content = self.render_html_blocks(
+                            &doc.blocks,
+                            first_line,
+                            last_block_line,
+                            doc_hash,
+                            &style,
+                            &colors,
+                            cx,
+                            &mut next_id,
+                        );
+                        let mut block_el = div()
+                            .id(("live-html", first_line))
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .my_3()
+                            .text_size(px(15.))
+                            .line_height(style.paragraph_line_height_value())
+                            .text_color(colors.text)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    if e.modifiers.platform {
+                                        return;
+                                    }
+                                    window.focus(&this.focus, cx);
+                                    this.edit_no_scroll(cx, |m| {
+                                        m.move_to(first_line, 0, false)
+                                    });
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            );
+                        if is_first {
+                            block_el = block_el.mt_0();
+                        }
+                        if is_last {
+                            block_el = block_el.mb_0();
+                        }
+                        if doc.blocks.is_empty() {
+                            let placeholder = self.html_clickable_block(
+                                SharedString::from(format!("live-html-empty-{first_line}")),
+                                first_line,
+                                div().w_full().h(px(8.)),
+                                cx,
+                            );
+                            block_el = block_el.child(placeholder);
+                        } else {
+                            block_el = block_el.child(content);
+                        }
+                        self.row_targets.push((first_line, last_block_line));
+                        row_els.push(block_el.into_any_element());
+                    }
                 }
                 Group::Para(idxs) => {
                     // Consecutive paragraphs render as ONE block (preview
@@ -15172,5 +16263,306 @@ mod hscroll_and_wide_tests {
             !view.read_with(&vc, |v, _| v.is_wide_block(0)),
             "再点一次应取消"
         );
+    }
+}
+
+#[cfg(test)]
+mod links_and_footnotes_tests {
+    use super::*;
+    use crate::editor::markdown_live::buffer::LiveBuffer;
+    use crate::editor::markdown_live::model::lines_from_text;
+    use crate::editor::markdown_live::reveal::{Reveal, plan_document};
+
+    fn footnote_numbers(doc: &str) -> HashMap<String, usize> {
+        let buffer = LiveBuffer::new(doc);
+        let lines = lines_from_text(doc);
+        let rows: Vec<Rc<PlannedRow>> = plan_document(&lines, Reveal::default())
+            .into_iter()
+            .map(Rc::new)
+            .collect();
+        footnote_number_map(&rows, &buffer)
+    }
+
+    #[test]
+    fn footnote_numbers_follow_resolved_first_references() {
+        let map = footnote_numbers(
+            "见 [^b] 与 [^a]，未解析 [^ghost]。\n\n\
+             [^c]: 未被引用但先定义\n\
+             [^a]: A\n\
+             [^b]: B\n\
+             [^b]: B 重复定义\n",
+        );
+        // Only references with a definition take numbers; first reference
+        // order wins (b → 1, a → 2), unreferenced definitions follow (c → 3).
+        assert_eq!(map.get("b"), Some(&1));
+        assert_eq!(map.get("a"), Some(&2));
+        assert_eq!(map.get("c"), Some(&3));
+        assert!(!map.contains_key("ghost"));
+
+        // Duplicate references share one number.
+        let map = footnote_numbers("a[^x] b[^x] c[^y]\n[^y]: Y\n[^x]: X\n");
+        assert_eq!(map.get("x"), Some(&1));
+        assert_eq!(map.get("y"), Some(&2));
+    }
+
+    #[test]
+    fn heading_anchor_text_strips_inline_markup() {
+        let src = "**Hello** `code` [link](https://x.dev) 世界";
+        let plain = plain_inline_text(src);
+        assert_eq!(plain, "Hello code link 世界");
+        assert_eq!(
+            crate::editor::markdown_live::links::slugify(&plain),
+            "hello-code-link-世界"
+        );
+    }
+
+    #[test]
+    fn showcase_anchor_links_resolve_to_headings() {
+        let doc = include_str!("../../../docs/markdown-showcase.md");
+        let lines = lines_from_text(doc);
+        let rows = plan_document(&lines, Reveal::default());
+        let mut slugger = crate::editor::markdown_live::links::Slugger::new();
+        let slugs: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match &row.block {
+                Block::Heading { .. } => Some(slugger.slug(&row.plan.visible)),
+                _ => None,
+            })
+            .collect();
+        for want in ["1-标题层级--含悬停锚点", "10-脚注-footnote"] {
+            assert!(
+                slugs.iter().any(|s| s == want),
+                "showcase anchor `#{want}` missing from {slugs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn readme_header_plans_as_five_html_groups() {
+        let readme = include_str!("../../../README.md");
+        let text = readme
+            .lines()
+            .take(23)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines = lines_from_text(&text);
+        let rows: Vec<Rc<PlannedRow>> = plan_document(&lines, Reveal::default())
+            .into_iter()
+            .map(Rc::new)
+            .collect();
+        let geo = PlanGeometry::build_owned(&rows, &lines);
+        let mut docs = Vec::new();
+        for gi in 0..geo.group_count() {
+            match geo.group_at(gi) {
+                Some(Group::Html(idxs)) => {
+                    let src = idxs
+                        .iter()
+                        .map(|pi| lines[rows[*pi].line].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    docs.push(html::parse(&src));
+                }
+                Some(Group::One(pi)) => {
+                    assert!(
+                        matches!(rows[*pi].block, Block::Blank),
+                        "README header line {} should be blank",
+                        rows[*pi].line
+                    );
+                }
+                _ => panic!("unexpected non-html group in README header"),
+            }
+        }
+        assert_eq!(docs.len(), 5, "README 1-23 should be five HTML blocks");
+
+        // 块 1：居中图标（width=88）。
+        let HBlock::Paragraph { align, inlines, .. } = &docs[0].blocks[0] else {
+            panic!("block 1 not paragraph");
+        };
+        assert_eq!(*align, Align::Center);
+        let HInline::Image(icon) = &inlines[0] else {
+            panic!("block 1 not image");
+        };
+        assert_eq!(icon.url, "assets/icon.png");
+        assert_eq!(icon.alt, "DeepTerm");
+        assert_eq!(icon.width, Some(HLength::Px(88)));
+
+        // 块 2：居中 H1。
+        let HBlock::Heading {
+            level, align, inlines, ..
+        } = &docs[1].blocks[0]
+        else {
+            panic!("block 2 not heading");
+        };
+        assert_eq!((*level, *align), (1, Align::Center));
+        assert_eq!(html::plain_text(inlines), "DeepTerm");
+
+        // 块 3：粗体 + <br/> + 普通行。
+        let HBlock::Paragraph { align, inlines, .. } = &docs[2].blocks[0] else {
+            panic!("block 3 not paragraph");
+        };
+        assert_eq!(*align, Align::Center);
+        assert!(matches!(
+            &inlines[0],
+            HInline::Text { text, style, .. }
+                if text == "Rust + GPUI 打造的现代终端模拟器" && style.strong
+        ));
+        assert_eq!(inlines[1], HInline::Break);
+        assert!(matches!(
+            &inlines[2],
+            HInline::Text { text, .. }
+                if text == "终端、SSH/SFTP、编辑器与 AI CLI Agent，一站式工作台"
+        ));
+
+        // 块 4：四个徽章（首个带外链），无显式尺寸 → 自然像素宽。
+        let HBlock::Paragraph { align, inlines, .. } = &docs[3].blocks[0] else {
+            panic!("block 4 not paragraph");
+        };
+        assert_eq!(*align, Align::Center);
+        let images: Vec<&HImage> = inlines
+            .iter()
+            .filter_map(|i| match i {
+                HInline::Image(img) => Some(img),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 4);
+        assert_eq!(
+            images[0].link.as_deref(),
+            Some("https://github.com/cherryicake/deepterm/actions/workflows/ci.yml")
+        );
+        assert_eq!(images[0].alt, "CI");
+        assert_eq!(images[1].alt, "Rust 1.95+");
+        assert_eq!(images[2].alt, "GPUI");
+        assert_eq!(images[3].alt, "macOS | Linux | Windows");
+        assert!(images.iter().all(|i| i.width.is_none() && i.height.is_none()));
+
+        // 块 5：100% 宽截图。
+        let HBlock::Paragraph { align, inlines, .. } = &docs[4].blocks[0] else {
+            panic!("block 5 not paragraph");
+        };
+        assert_eq!(*align, Align::Center);
+        let HInline::Image(shot) = &inlines[0] else {
+            panic!("block 5 not image");
+        };
+        assert_eq!(shot.url, "assets/screenshot.png");
+        assert_eq!(shot.width, Some(HLength::Percent(10_000)));
+    }
+
+    #[test]
+    fn outline_includes_html_headings() {
+        let text = "<h1 align=\"center\">DeepTerm</h1>\n\n## 简介\n";
+        let lines = lines_from_text(text);
+        let rows: Vec<Rc<PlannedRow>> = plan_document(&lines, Reveal::default())
+            .into_iter()
+            .map(Rc::new)
+            .collect();
+        let outline = outline_entries(&rows);
+        assert_eq!(
+            outline,
+            vec![
+                (0, 1, "DeepTerm".to_string()),
+                (2, 2, "简介".to_string())
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn readme_header_renders_html_without_panicking(cx: &mut gpui::TestAppContext) {
+        struct Host(gpui::Entity<LiveMarkdownView>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.0.clone()
+            }
+        }
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let readme = include_str!("../../../README.md");
+        let header = readme.lines().take(23).collect::<Vec<_>>().join("\n");
+        let text = format!("{header}\n\n## tail\n");
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(&text, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        view.update(cx, |v, cx| {
+            v.edit_no_scroll(cx, |m| m.move_to(24, 0, false));
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn jumps_to_html_anchor_and_heading(cx: &mut gpui::TestAppContext) {
+        struct Host(gpui::Entity<LiveMarkdownView>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.0.clone()
+            }
+        }
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        const DOC: &str = "<a id=\"intro\"></a>\n\n<h1 align=\"center\">Guide</h1>\n\n<h2 align=\"center\">Part</h2>\n";
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(DOC, cx))));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        view.update(cx, |v, cx| {
+            v.planned_rows(false);
+            assert!(v.jump_to_anchor("intro", cx));
+            assert_eq!(v.buffer.cursor().line, 0);
+            assert!(v.jump_to_anchor("guide", cx));
+            assert_eq!(v.buffer.cursor().line, 2);
+            assert!(v.jump_to_anchor("part", cx));
+            assert_eq!(v.buffer.cursor().line, 4);
+        });
+    }
+
+    #[gpui::test]
+    fn jumps_move_cursor_to_anchors_and_footnotes(cx: &mut gpui::TestAppContext) {
+        struct Host(gpui::Entity<LiveMarkdownView>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.0.clone()
+            }
+        }
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        const DOC: &str = "# Intro\n\n## Section\n\n## Section\n\nsee [^n].\n\n[^n]: note\n";
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(DOC, cx))));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        view.update(cx, |v, cx| {
+            v.planned_rows(false);
+            // Duplicate headings get the GFM `-1` suffix.
+            assert!(v.jump_to_anchor("section", cx));
+            assert_eq!(v.buffer.cursor().line, 2);
+            assert!(v.jump_to_anchor("section-1", cx));
+            assert_eq!(v.buffer.cursor().line, 4);
+            assert!(!v.jump_to_anchor("missing", cx));
+            // Footnote reference → definition and back.
+            assert!(v.jump_to_footnote_def("n", cx));
+            assert_eq!(v.buffer.cursor().line, 8);
+            assert!(v.jump_to_footnote_ref("n", cx));
+            assert_eq!(v.buffer.cursor().line, 6);
+        });
     }
 }

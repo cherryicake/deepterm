@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use crate::editor::markdown_live::html;
 use crate::editor::markdown_live::model::Line;
 use std::ops::Range;
 
@@ -86,6 +87,14 @@ pub struct InlineStyle {
     pub emoji: bool,
     /// `[^label]` footnote reference (accent, brackets hidden).
     pub footnote: bool,
+    /// `<u>` / `<ins>` underline.
+    pub underline: bool,
+    /// `<small>`.
+    pub small: bool,
+    /// `<span style="color:…">` / `<font color>` foreground (RGBA bytes).
+    pub fg: Option<[u8; 4]>,
+    /// `<span style="background…">` background (RGBA bytes).
+    pub bg: Option<[u8; 4]>,
 }
 
 /// One run of bytes sharing a style. `marker` bytes are markdown syntax;
@@ -185,6 +194,10 @@ impl Inline {
                 && !s.emoji
                 && !s.footnote
                 && !s.link
+                && !s.underline
+                && !s.small
+                && s.fg.is_none()
+                && s.bg.is_none()
         };
         if link.is_none() && is_default(&style) {
             return Some(self.spans[idx].range.clone());
@@ -274,6 +287,10 @@ struct Attrs {
     sub: Vec<bool>,
     emoji: Vec<bool>,
     footnote: Vec<bool>,
+    underline: Vec<bool>,
+    small: Vec<bool>,
+    fg: Vec<Option<[u8; 4]>>,
+    bg: Vec<Option<[u8; 4]>>,
 }
 
 /// Parse one line's inline markup (no reference definitions: `[t][r]`
@@ -370,6 +387,10 @@ fn parse_slow(text: &str, refs: &HashMap<String, String>) -> Inline {
         sub: vec![false; n],
         emoji: vec![false; n],
         footnote: vec![false; n],
+        underline: vec![false; n],
+        small: vec![false; n],
+        fg: vec![None; n],
+        bg: vec![None; n],
     };
     let mut links = Vec::new();
 
@@ -377,6 +398,7 @@ fn parse_slow(text: &str, refs: &HashMap<String, String>) -> Inline {
     mark_code_spans(text, &mut a);
     mark_links(text, &mut a, &mut links);
     mark_reflinks(text, &mut a, &mut links, refs);
+    mark_html_tags(text, &mut a, &mut links);
     mark_autolinks(text, &mut a, &mut links);
     mark_footnotes(text, &mut a);
     mark_sup_sub(text, &mut a);
@@ -399,6 +421,10 @@ fn parse_slow(text: &str, refs: &HashMap<String, String>) -> Inline {
             sub: a.sub[i],
             emoji: a.emoji[i],
             footnote: a.footnote[i],
+            underline: a.underline[i],
+            small: a.small[i],
+            fg: a.fg[i],
+            bg: a.bg[i],
         };
         let link = (a.link_idx[i] != NO_LINK).then_some(a.link_idx[i]);
         match spans.last_mut() {
@@ -505,7 +531,10 @@ fn mark_links(text: &str, a: &mut Attrs, links: &mut Vec<String>) {
                     None => (&text[inner.clone()], inner.clone()),
                 };
                 let idx = links.len();
-                links.push(target.to_string());
+                links.push(format!(
+                    "{}{target}",
+                    crate::editor::markdown_live::links::WIKILINK_PREFIX
+                ));
                 set(&mut a.marker, i..vis.start);
                 set(&mut a.marker, end..end + 2);
                 set(&mut a.link_text, vis);
@@ -630,6 +659,243 @@ fn mark_reflinks(
             .iter_mut()
             .for_each(|l| *l = idx);
         i = ref_end + 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HtmlPatch {
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    Underline,
+    Highlight,
+    Sup,
+    Sub,
+    Small,
+    Fg([u8; 4]),
+    Bg([u8; 4]),
+}
+
+struct HtmlTagFrame {
+    name: String,
+    /// 开标签结束后第一个内容字节。
+    content_start: usize,
+    /// 开标签在行内的字节起点。
+    open_start: usize,
+    patches: Vec<HtmlPatch>,
+    link: Option<usize>,
+}
+
+fn is_html_void(name: &str) -> bool {
+    matches!(
+        name,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
+            | "source" | "track" | "wbr"
+    )
+}
+
+fn apply_html_patches(a: &mut Attrs, frame: &HtmlTagFrame, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    for patch in &frame.patches {
+        match *patch {
+            HtmlPatch::Bold => set(&mut a.bold, start..end),
+            HtmlPatch::Italic => set(&mut a.italic, start..end),
+            HtmlPatch::Strike => set(&mut a.strike, start..end),
+            HtmlPatch::Code => set(&mut a.code, start..end),
+            HtmlPatch::Underline => set(&mut a.underline, start..end),
+            HtmlPatch::Highlight => set(&mut a.highlight, start..end),
+            HtmlPatch::Sup => set(&mut a.sup, start..end),
+            HtmlPatch::Sub => set(&mut a.sub, start..end),
+            HtmlPatch::Small => set(&mut a.small, start..end),
+            HtmlPatch::Fg(c) => {
+                for slot in &mut a.fg[start..end] {
+                    if slot.is_none() {
+                        *slot = Some(c);
+                    }
+                }
+            }
+            HtmlPatch::Bg(c) => {
+                for slot in &mut a.bg[start..end] {
+                    if slot.is_none() {
+                        *slot = Some(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 行内 HTML 标签（白名单样式别名 / `<br>` / `<a href>` / `<img>`）。
+///
+/// 所有标签本身都是 marker（预览隐藏、揭示态以弱化源码显示）；未知标签
+/// 只隐藏标签本身，内部文字保留。`script`/`style` 整段作为 marker 原样
+/// 弱化，不解析内部。标签本身不执行任何脚本；样式只映射到 `InlineStyle`
+/// 的有限字段（颜色来自受限的 CSS 子集解析）。
+fn mark_html_tags(text: &str, a: &mut Attrs, links: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut frames: Vec<HtmlTagFrame> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<'
+            || a.code[i]
+            || a.escaped[i]
+            || a.marker[i]
+            || a.link_idx[i] != NO_LINK
+        {
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        if rest.starts_with("<!--") {
+            let end = rest[4..].find("-->").map_or(text.len(), |off| i + 4 + off + 3);
+            set(&mut a.marker, i..end);
+            i = end;
+            continue;
+        }
+        if !html::opens_tag(&text[i + 1..]) {
+            i += 1;
+            continue;
+        }
+        let Some(end) = html::tag_end(text, i + 1) else {
+            i += 1;
+            continue;
+        };
+        if a.code[i..end].iter().any(|&c| c) {
+            i += 1;
+            continue;
+        }
+        let inner = &text[i + 1..end - 1];
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            set(&mut a.marker, i..end);
+            i = end;
+            continue;
+        }
+        let closing = trimmed.starts_with('/');
+        let body = trimmed.trim_start_matches('/').trim_start();
+        let name_len = body
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        if name_len == 0 || !body.as_bytes()[0].is_ascii_alphabetic() {
+            // `<!doctype ...>` / `<?...?>` / 非标签尖括号：仅隐藏标签本身。
+            set(&mut a.marker, i..end);
+            i = end;
+            continue;
+        }
+        let name = body[..name_len].to_ascii_lowercase();
+        let after = &body[name_len..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| !(c.is_whitespace() || c == '/'))
+        {
+            // `<https://…>` 之类的 autolink 不是 HTML 标签，留给
+            // `mark_autolinks`。
+            i += 1;
+            continue;
+        }
+        if !closing && matches!(name.as_str(), "script" | "style") {
+            // 整段原样弱化（预览态隐藏，揭示态看到原始源码）。
+            let lower = text[end..].to_ascii_lowercase();
+            let close_pat = format!("</{name}");
+            let raw_end = match lower.find(&close_pat) {
+                Some(off) => {
+                    let close_at = end + off;
+                    html::tag_end(text, close_at + 1).unwrap_or(text.len())
+                }
+                None => text.len(),
+            };
+            set(&mut a.marker, i..raw_end);
+            i = raw_end;
+            continue;
+        }
+        let self_closing = trimmed.ends_with('/') || is_html_void(&name);
+        // 标签本身在预览态隐藏；揭示态显示弱化源码。
+        set(&mut a.marker, i..end);
+        if closing {
+            if let Some(pos) = frames.iter().rposition(|f| f.name == name) {
+                while frames.len() > pos {
+                    let matched = frames.len() - 1 == pos;
+                    let frame = frames.pop().unwrap();
+                    apply_html_patches(a, &frame, frame.content_start, i);
+                    if let Some(idx) = frame.link {
+                        set(&mut a.link_text, frame.content_start..i);
+                        let range_end = if matched { end } else { i };
+                        for slot in &mut a.link_idx[frame.open_start..range_end] {
+                            if *slot == NO_LINK {
+                                *slot = idx;
+                            }
+                        }
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        if self_closing {
+            i = end;
+            continue;
+        }
+        let patches: Vec<HtmlPatch> = match name.as_str() {
+            "b" | "strong" => vec![HtmlPatch::Bold],
+            "i" | "em" => vec![HtmlPatch::Italic],
+            "s" | "del" | "strike" => vec![HtmlPatch::Strike],
+            "code" | "kbd" | "tt" | "samp" => vec![HtmlPatch::Code],
+            "u" | "ins" => vec![HtmlPatch::Underline],
+            "mark" => vec![HtmlPatch::Highlight],
+            "sup" => vec![HtmlPatch::Sup],
+            "sub" => vec![HtmlPatch::Sub],
+            "small" => vec![HtmlPatch::Small],
+            "span" | "font" => {
+                let (fg, bg) = html::tag_colors(inner, name == "font");
+                let mut p = Vec::new();
+                if let Some(c) = fg {
+                    p.push(HtmlPatch::Fg(c));
+                }
+                if let Some(c) = bg {
+                    p.push(HtmlPatch::Bg(c));
+                }
+                p
+            }
+            _ => Vec::new(),
+        };
+        let link = if name == "a" {
+            html::attribute(inner, "href")
+                .filter(|h| !h.trim().is_empty())
+                .map(|href| {
+                    let idx = links.len();
+                    links.push(href);
+                    idx
+                })
+        } else {
+            None
+        };
+        if !patches.is_empty() || link.is_some() {
+            frames.push(HtmlTagFrame {
+                name,
+                content_start: end,
+                open_start: i,
+                patches,
+                link,
+            });
+        }
+        i = end;
+    }
+    // 未闭合的标签：样式延续到行尾，链接范围到行尾。
+    while let Some(frame) = frames.pop() {
+        apply_html_patches(a, &frame, frame.content_start, text.len());
+        if let Some(idx) = frame.link {
+            set(&mut a.link_text, frame.content_start..text.len());
+            for slot in &mut a.link_idx[frame.open_start..text.len()] {
+                if *slot == NO_LINK {
+                    *slot = idx;
+                }
+            }
+        }
     }
 }
 
@@ -778,10 +1044,10 @@ pub fn find_bare_url(text: &str, from: usize) -> Option<(Range<usize>, String)> 
     Some((from..end, dest))
 }
 
-/// `[^label]` footnote references (Typora renders them as superscript
-/// chips; here the brackets hide and the label takes the footnote style).
-/// Definitions (`[^label]: ...`) are left alone. No click target: unlike
-/// links there is nowhere external to open.
+/// `[^label]` footnote references (rendered as accent chips with brackets
+/// hidden; the label text stays verbatim so the visible↔source byte mapping
+/// remains exact). Definitions (`[^label]: ...`) are classified at block
+/// level and left alone here.
 fn mark_footnotes(text: &str, a: &mut Attrs) {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -920,7 +1186,7 @@ fn mark_math(text: &str, a: &mut Attrs) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != b'$' || a.code[i] || a.escaped[i] {
+        if bytes[i] != b'$' || a.code[i] || a.escaped[i] || a.marker[i] {
             i += 1;
             continue;
         }
@@ -935,7 +1201,7 @@ fn mark_math(text: &str, a: &mut Attrs) {
         let mut j = open_end;
         let mut close: Option<usize> = None;
         while j < bytes.len() {
-            if bytes[j] == b'$' && !a.code[j] && !a.escaped[j] {
+            if bytes[j] == b'$' && !a.code[j] && !a.escaped[j] && !a.marker[j] {
                 if double {
                     if bytes.get(j + 1) == Some(&b'$') {
                         close = Some(j);
@@ -1445,7 +1711,12 @@ mod tests {
     fn wikilinks() {
         let text = "go [[Home]] or [[Page|the page]]";
         let inline = parse(text);
-        assert_eq!(inline.links, vec!["Home".to_string(), "Page".to_string()]);
+        // Wikilink targets carry the internal `wikilink:` prefix so the
+        // click handler can tell `[[Home]]` from `[x](Home)`.
+        assert_eq!(
+            inline.links,
+            vec!["wikilink:Home".to_string(), "wikilink:Page".to_string()]
+        );
         assert!(style_of(text, "Home").link);
         assert!(style_of(text, "the page").link);
         // The target of an aliased wikilink is hidden marker text.

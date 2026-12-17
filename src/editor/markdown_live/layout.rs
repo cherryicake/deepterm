@@ -15,6 +15,7 @@ use std::ops::Range;
 use gpui::SharedString;
 
 use super::block::{Block, indent_cols};
+use super::html;
 use super::inline::{self, InlineStyle};
 
 /// Block visuals the editor derives sizes and decorations from.
@@ -26,6 +27,9 @@ pub enum RowKind {
     Bullet {
         cols: usize,
     },
+    /// Footnote definition row (`[^label]: content`): marker hidden in
+    /// preview (a number badge is drawn by the view), dimmed when revealed.
+    FootnoteDef,
     Ordered {
         cols: usize,
         number: u64,
@@ -55,6 +59,9 @@ pub enum RowKind {
     /// into the heading), dimmed marker text when revealed.
     Setext,
     FrontMatter,
+    /// A row of a raw HTML block: shown as source when revealed, rendered as
+    /// rich HTML by the view otherwise.
+    Html,
     Blank,
 }
 
@@ -90,6 +97,9 @@ pub struct RowPlan {
     pub segs: Vec<Seg>,
     /// Link targets by **source** byte range (text and url bytes alike).
     pub links: Vec<(Range<usize>, String)>,
+    /// Footnote reference constructs `[^label]` by **source** byte range
+    /// (opening marker through closing bracket), with the raw label.
+    pub footnotes: Vec<(Range<usize>, String)>,
     pub revealed: bool,
 }
 
@@ -100,6 +110,14 @@ impl RowPlan {
             .iter()
             .find(|(r, _)| r.contains(&src))
             .map(|(_, t)| t.as_str())
+    }
+
+    /// The footnote label for the reference covering source byte `src`.
+    pub fn footnote_at(&self, src: usize) -> Option<&str> {
+        self.footnotes
+            .iter()
+            .find(|(r, _)| r.contains(&src))
+            .map(|(_, l)| l.as_str())
     }
 }
 
@@ -162,11 +180,14 @@ pub fn metrics(kind: &RowKind) -> RowMetrics {
         RowKind::Heading(4) => m(1.15, 1.3, 0.4, 0.15),
         RowKind::Heading(5) => m(1.05, 1.3, 0.35, 0.1),
         RowKind::Heading(_) => m(0.95, 1.3, 0.35, 0.1),
-        RowKind::Code { .. } | RowKind::Fence { .. } | RowKind::FrontMatter | RowKind::Table => {
-            m(0.88, 1.55, 0.0, 0.0)
-        }
+        RowKind::Code { .. }
+        | RowKind::Fence { .. }
+        | RowKind::FrontMatter
+        | RowKind::Table
+        | RowKind::Html => m(0.88, 1.55, 0.0, 0.0),
         // Display math reads slightly larger, with breathing room (Typora).
         RowKind::Math => m(1.12, 1.6, 0.25, 0.25),
+        RowKind::FootnoteDef => m(0.95, 1.6, 0.15, 0.15),
         _ => m(1.0, 1.6, 0.0, 0.0),
     }
 }
@@ -199,6 +220,10 @@ pub fn plan_with_refs(
         Block::FrontMatter => {
             b.mono_dim(0..line.len());
             RowKind::FrontMatter
+        }
+        Block::Html => {
+            b.mono(0..line.len());
+            RowKind::Html
         }
         Block::Table => {
             b.mono(0..line.len());
@@ -279,6 +304,13 @@ pub fn plan_with_refs(
             b.inline(content, false);
             RowKind::Paragraph
         }
+        // Footnote definition: `[^label]: ` hides in preview (the view draws
+        // the reference-order number badge); revealed it shows dimmed source.
+        Block::FootnoteDef { content, .. } => {
+            b.syntax(0..content);
+            b.inline(content, false);
+            RowKind::FootnoteDef
+        }
     };
     b.finish(kind)
 }
@@ -292,6 +324,7 @@ struct Builder<'a> {
     runs: Vec<RunAttrs>,
     segs: Vec<Seg>,
     links: Vec<(Range<usize>, String)>,
+    footnotes: Vec<(Range<usize>, String)>,
     /// Typora `.md-expand`: reveal markers **only** inside this byte range
     /// (the inline element under the caret). `None` = hide every marker.
     expand: Option<Range<usize>>,
@@ -307,6 +340,7 @@ impl<'a> Builder<'a> {
             runs: Vec::new(),
             segs: Vec::new(),
             links: Vec::new(),
+            footnotes: Vec::new(),
             expand: None,
         }
     }
@@ -320,18 +354,117 @@ impl<'a> Builder<'a> {
         self.segs.push(Seg { src, vis: at..at });
     }
 
-    /// Emit `src` verbatim with the given attributes.
-    fn emit(&mut self, src: Range<usize>, marker: bool, dim: bool, style: InlineStyle) {
+    /// Hide a merged marker span, but turn `<br>` into a visible space and
+    /// inline `<img>` into its alt text (source range mapped onto the
+    /// replacement). Multiple adjacent tags may be coalesced into one span.
+    fn emit_hidden_marker(
+        &mut self,
+        src: Range<usize>,
+        dim: bool,
+        style: InlineStyle,
+    ) {
+        let line = self.line;
+        let content = &line[src.clone()];
+        let mut pos = 0usize;
+        while pos < content.len() {
+            let Some(rel) = content[pos..].find('<') else {
+                self.hide(src.start + pos..src.end);
+                break;
+            };
+            let at = pos + rel;
+            if at > pos {
+                self.hide(src.start + pos..src.start + at);
+            }
+            let tag_end = content[at..]
+                .find('>')
+                .map_or(content.len(), |j| at + j + 1);
+            let tag = &content[at..tag_end];
+            let trimmed = tag.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("<br")
+                && lower[3..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || c == '/')
+            {
+                self.emit_replacement(src.start + at..src.start + tag_end, " ", false, dim, style);
+            } else if lower.starts_with("<img") {
+                let inner = trimmed
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix('>'))
+                    .unwrap_or("");
+                let alt = html::attribute(inner, "alt").unwrap_or_default();
+                let alt = alt.trim().to_string();
+                if alt.is_empty() {
+                    self.hide(src.start + at..src.start + tag_end);
+                } else {
+                    self.emit_replacement(
+                        src.start + at..src.start + tag_end,
+                        &alt,
+                        false,
+                        dim,
+                        style,
+                    );
+                }
+            } else {
+                self.hide(src.start + at..src.start + tag_end);
+            }
+            pos = tag_end;
+        }
+    }
+
+    /// Emit decoded text for an entity over `src` without copying source.
+    fn emit_decoded(
+        &mut self,
+        src: Range<usize>,
+        ch: char,
+        marker: bool,
+        dim: bool,
+        style: InlineStyle,
+    ) {
         if src.is_empty() {
             return;
         }
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf);
         let at = self.visible.len();
-        self.visible.push_str(&self.line[src.clone()]);
-        let len = src.len();
+        let len = encoded.len();
+        self.visible.push_str(encoded);
         self.segs.push(Seg {
             src,
             vis: at..at + len,
         });
+        self.push_run(len, marker, dim, style);
+    }
+
+    /// Emit replacement visible text mapped onto one source range (used for
+    /// `<br>` → space and inline `<img>` → alt text).
+    fn emit_replacement(
+        &mut self,
+        src: Range<usize>,
+        text: &str,
+        marker: bool,
+        dim: bool,
+        style: InlineStyle,
+    ) {
+        if src.is_empty() || text.is_empty() {
+            self.hide(src);
+            return;
+        }
+        let at = self.visible.len();
+        let len = text.len();
+        self.visible.push_str(text);
+        self.segs.push(Seg {
+            src,
+            vis: at..at + len,
+        });
+        self.push_run(len, marker, dim, style);
+    }
+
+    fn push_run(&mut self, len: usize, marker: bool, dim: bool, style: InlineStyle) {
+        if len == 0 {
+            return;
+        }
         // Coalesce with the previous run when nothing changed.
         if let Some(last) = self.runs.last_mut()
             && last.marker == marker
@@ -347,6 +480,62 @@ impl<'a> Builder<'a> {
             dim,
             style,
         });
+    }
+
+    /// Emit inline text with HTML entity decoding (`&amp;` → `&`, …).
+    /// Revealed lines and code-styled spans stay verbatim.
+    fn emit_inline(&mut self, src: Range<usize>, marker: bool, dim: bool, style: InlineStyle) {
+        if src.is_empty() {
+            return;
+        }
+        if self.reveal || style.code {
+            self.emit(src, marker, dim, style);
+            return;
+        }
+        let line = self.line;
+        let slice = &line[src.clone()];
+        if !slice.contains('&') {
+            self.emit(src, marker, dim, style);
+            return;
+        }
+        let mut pos = 0usize;
+        let mut chunk = 0usize;
+        while pos < slice.len() {
+            let Some(rel) = slice[pos..].find('&') else {
+                break;
+            };
+            let at = pos + rel;
+            if at > chunk {
+                self.emit(src.start + chunk..src.start + at, marker, dim, style);
+            }
+            if let Some((ch, consumed)) = html::decode_entity_at(&slice[at..]) {
+                let e = at + consumed;
+                self.emit_decoded(src.start + at..src.start + e, ch, marker, dim, style);
+                pos = e;
+                chunk = e;
+            } else {
+                pos = at + 1;
+            }
+        }
+        if chunk < slice.len() {
+            self.emit(src.start + chunk..src.end, marker, dim, style);
+        }
+    }
+
+    /// Emit `src` verbatim with the given attributes.
+    fn emit(&mut self, src: Range<usize>, marker: bool, dim: bool, style: InlineStyle) {
+        if src.is_empty() {
+            return;
+        }
+        let line = self.line;
+        let at = self.visible.len();
+        self.visible.push_str(&line[src.clone()]);
+        let len = src.len();
+        self.segs.push(Seg {
+            src,
+            vis: at..at + len,
+        });
+        self.push_run(len, marker, dim, style);
     }
 
     /// Block syntax: hidden in preview, dimmed marker text when revealed.
@@ -396,7 +585,8 @@ impl<'a> Builder<'a> {
     /// neighbouring cells (and their pipes) into this cell's plan.
     fn inline_range(&mut self, range: Range<usize>, dim: bool) {
         let at = range.start;
-        let content = &self.line[range.clone()];
+        let line = self.line;
+        let content = &line[range.clone()];
         let inline = inline::parse_with_refs(content, self.refs);
         for span in &inline.spans {
             let src = at + span.range.start..at + span.range.end;
@@ -408,9 +598,11 @@ impl<'a> Builder<'a> {
                 .as_ref()
                 .is_some_and(|ex| ex.start <= src.start && src.end <= ex.end);
             if span.marker && !self.reveal && !expanded {
-                self.hide(src);
-            } else {
+                self.emit_hidden_marker(src, dim, span.style);
+            } else if span.marker {
                 self.emit(src, span.marker, dim, span.style);
+            } else {
+                self.emit_inline(src, false, dim, span.style);
             }
         }
         // Collect link targets by construct extent, in source offsets.
@@ -427,6 +619,34 @@ impl<'a> Builder<'a> {
                 self.links.push((range, target.clone()));
             }
         }
+        // Collect footnote reference constructs (`[^label]`, opening marker
+        // through closing bracket) by source range. The inline parser marks
+        // the label span with `style.footnote`, flanked by marker spans.
+        for (i, span) in inline.spans.iter().enumerate() {
+            if !span.style.footnote {
+                continue;
+            }
+            let mut start = span.range.start;
+            let mut end = span.range.end;
+            if let Some(prev) = inline.spans[..i]
+                .iter()
+                .rev()
+                .find(|s| s.range.end == start && s.marker)
+                && start - prev.range.start == 2
+            {
+                start = prev.range.start;
+            }
+            if let Some(next) = inline.spans[i + 1..]
+                .iter()
+                .find(|s| s.range.start == end && s.marker)
+                && next.range.end - end == 1
+            {
+                end = next.range.end;
+            }
+            let label = self.line[at + span.range.start..at + span.range.end].to_string();
+            self.footnotes
+                .push((at + start..at + end, label));
+        }
     }
 
     fn finish(self, kind: RowKind) -> RowPlan {
@@ -436,6 +656,7 @@ impl<'a> Builder<'a> {
             runs: self.runs,
             segs: self.segs,
             links: self.links,
+            footnotes: self.footnotes,
             revealed: self.reveal,
         }
     }
@@ -627,6 +848,46 @@ mod tests {
     }
 
     #[test]
+    fn footnote_refs_carry_source_ranges_and_labels() {
+        let line = "see [^note] here";
+        let p = plan_line(line, false);
+        assert_eq!(p.visible, "see note here");
+        let start = line.find("[^").unwrap();
+        // Clicking the label or either hidden bracket resolves the same ref.
+        for at in start..start + "[^note]".len() {
+            assert_eq!(p.footnote_at(at), Some("note"), "at {at}");
+        }
+        assert_eq!(p.footnote_at(0), None);
+        assert_eq!(p.footnote_at(line.len() - 1), None);
+        let (range, label) = &p.footnotes[0];
+        assert_eq!(label, "note");
+        assert_eq!(range, &(start..start + "[^note]".len()));
+        covers(&p, line);
+        // Revealed keeps the same source range on the reference.
+        let p = plan_line(line, true);
+        assert_eq!(p.visible, line);
+        assert_eq!(p.footnote_at(start + 3), Some("note"));
+    }
+
+    #[test]
+    fn footnote_definition_hides_marker_in_preview() {
+        let line = "[^note]: 这是**脚注**内容";
+        let mut st = DocState::default();
+        classify("x", &mut st);
+        let block = classify(line, &mut st);
+        assert!(matches!(block, Block::FootnoteDef { .. }));
+        let p = plan(line, &block, None, false);
+        assert_eq!(p.kind, RowKind::FootnoteDef);
+        assert_eq!(p.visible, "这是脚注内容");
+        covers(&p, line);
+        let p = plan(line, &block, None, true);
+        assert_eq!(p.kind, RowKind::FootnoteDef);
+        assert_eq!(p.visible, line);
+        assert!(p.runs[0].marker);
+        covers(&p, line);
+    }
+
+    #[test]
     fn mapping_roundtrips_through_hidden_prefix() {
         let line = "- [ ] task";
         let p = plan_line(line, false);
@@ -797,6 +1058,55 @@ mod tests {
         assert_eq!(expand_at(18), "plain bold code");
         assert_eq!(expand_at(16), format!("plain bold {bt}code{bt}"));
         assert_eq!(expand_at(20), format!("plain bold {bt}code{bt}"));
+    }
+
+    #[test]
+    fn inline_html_tags_and_entities_render_clean() {
+        let line = "A &amp; <strong>B</strong><br/>C";
+        let p = plan_line(line, false);
+        assert_eq!(p.visible, "A & B C");
+        // 粗体内容带 bold 样式，标签本身是隐藏标记。
+        let bold = p
+            .runs
+            .iter()
+            .find(|r| r.style.bold)
+            .expect("strong content run");
+        assert!(bold.len >= 1);
+        covers(&p, line);
+
+        // 揭示态保持源码原样（标签弱化 + 不提前解码实体）。
+        let p = plan_line(line, true);
+        assert_eq!(p.visible, line);
+        covers(&p, line);
+    }
+
+    #[test]
+    fn inline_html_links_and_unknown_tags() {
+        let line = "see <a href=\"https://x.dev\"><em>link</em></a> <foo>text</foo>";
+        let p = plan_line(line, false);
+        assert_eq!(p.visible, "see link text");
+        let at = line.find("link").unwrap();
+        assert_eq!(p.link_at(at), Some("https://x.dev"));
+        assert!(
+            p.runs
+                .iter()
+                .any(|r| r.style.link && r.style.italic && r.len >= 1)
+        );
+        covers(&p, line);
+
+        // span 颜色解析成 InlineStyle 的 fg/bg；<u>/<mark>/<sup>/<sub>/<kbd> 不吞字。
+        let line = "<span style=\"color:#ff0000;background:#00ff0066\"><u>red</u></span> <kbd>K</kbd>";
+        let p = plan_line(line, false);
+        assert_eq!(p.visible, "red K");
+        let red = p
+            .runs
+            .iter()
+            .find(|r| r.style.fg == Some([255, 0, 0, 255]))
+            .expect("fg run");
+        assert!(red.style.underline);
+        assert_eq!(red.style.bg, Some([0, 255, 0, 102]));
+        assert!(p.runs.iter().any(|r| r.style.code));
+        covers(&p, line);
     }
 
     #[test]

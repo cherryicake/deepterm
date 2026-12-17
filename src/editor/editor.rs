@@ -1519,7 +1519,8 @@ impl Editor {
         // (hover popup / completion menu / search matches).
         let restored_tab_id: SharedString = restored_id.clone().into();
         if let Some(live) = live.clone() {
-            // Live tab：脏标记由 LiveMarkdownView 的 Change 事件驱动。
+            // Live tab：脏标记由 LiveMarkdownView 的 Change 事件驱动；链接
+            // 点击（外链/相对路径/wikilink）走 LinkClick。
             let live_tab_id = restored_tab_id.clone();
             self.editor_state_subscriptions.insert(
                 restored_tab_id.clone(),
@@ -1528,18 +1529,13 @@ impl Editor {
                     move |this,
                           _live_entity,
                           event: &crate::editor::markdown_live::LiveViewEvent,
-                          cx| {
-                        if !matches!(
-                            event,
-                            crate::editor::markdown_live::LiveViewEvent::Change { .. }
-                        ) {
-                            return;
+                          cx| match event {
+                        crate::editor::markdown_live::LiveViewEvent::Change { version } => {
+                            this.on_live_change(&live_tab_id.clone(), *version, cx);
                         }
-                        let crate::editor::markdown_live::LiveViewEvent::Change { version } = event
-                        else {
-                            return;
-                        };
-                        this.on_live_change(&live_tab_id.clone(), *version, cx);
+                        crate::editor::markdown_live::LiveViewEvent::LinkClick(target) => {
+                            this.on_live_link_click(&live_tab_id.clone(), target, cx);
+                        }
                     },
                 ),
             );
@@ -6757,7 +6753,8 @@ impl Editor {
         // which only re-renders when the Editor does.
         let sync_tab_id = tab_id.clone();
         if let Some(live) = live.clone() {
-            // Live tab：脏标记 + 影子 InputState 同步由 Change 事件驱动。
+            // Live tab：脏标记 + 影子 InputState 同步由 Change 事件驱动；
+            // 链接点击（外链/相对路径/wikilink）走 LinkClick。
             let live_tab_id = sync_tab_id.clone();
             self.editor_state_subscriptions.insert(
                 sync_tab_id.clone().into(),
@@ -6766,18 +6763,13 @@ impl Editor {
                     move |this,
                           _live_entity,
                           event: &crate::editor::markdown_live::LiveViewEvent,
-                          cx| {
-                        if !matches!(
-                            event,
-                            crate::editor::markdown_live::LiveViewEvent::Change { .. }
-                        ) {
-                            return;
+                          cx| match event {
+                        crate::editor::markdown_live::LiveViewEvent::Change { version } => {
+                            this.on_live_change(&live_tab_id.clone().into(), *version, cx);
                         }
-                        let crate::editor::markdown_live::LiveViewEvent::Change { version } = event
-                        else {
-                            return;
-                        };
-                        this.on_live_change(&live_tab_id.clone().into(), *version, cx);
+                        crate::editor::markdown_live::LiveViewEvent::LinkClick(target) => {
+                            this.on_live_link_click(&live_tab_id.clone().into(), target, cx);
+                        }
                     },
                 ),
             );
@@ -7476,6 +7468,117 @@ impl Editor {
     /// [`Self::pending_live_sync`] + 起一个防抖任务。真正的全文同步在
     /// [`Self::flush_live_shadow`] 里做 —— 影子 `InputState` 只服务于
     /// 保存/切标签页组/关闭确认，live tab 渲染时完全不读它，因此不必跟手。
+    /// Live 标签的链接点击（`LiveMarkdownView::LinkClick`）：
+    /// - 外链走 `safe_open` 白名单（仅 http/https）；
+    /// - 文档内相对路径 / `[[wikilink]]` 相对当前文档目录解析后，复用
+    ///   正常打开文件通道；wikilink 找不到时再按工作区根解析。
+    /// - 拒绝目录穿越、`..`、未知协议并提示。
+    ///
+    /// 文档内 `#anchor` 跳转由视图自行处理，不会到这里。
+    fn on_live_link_click(
+        &mut self,
+        live_tab_id: &SharedString,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::editor::markdown_live::links::{self, LinkTarget};
+        match links::classify(target) {
+            LinkTarget::Anchor(_) => {}
+            LinkTarget::External(url) => {
+                crate::utils::safe_open::open_url_safely(&url);
+            }
+            LinkTarget::Rejected(reason) => {
+                self.show_notification(
+                    format!("无法打开链接：{reason}"),
+                    NotificationKind::Warning,
+                    cx,
+                );
+            }
+            LinkTarget::Relative(rel) => {
+                let Some(dir) = self.live_doc_dir(live_tab_id) else {
+                    self.show_notification(
+                        "无法解析相对链接：当前标签没有本地路径（或为远程文件）",
+                        NotificationKind::Warning,
+                        cx,
+                    );
+                    return;
+                };
+                let Some(path) = links::resolve_relative_path(&dir, &rel) else {
+                    self.show_notification(
+                        format!("已拒绝不安全的链接路径：{rel}"),
+                        NotificationKind::Warning,
+                        cx,
+                    );
+                    return;
+                };
+                self.open_live_link_path(path, cx);
+            }
+            LinkTarget::Wikilink(raw) => {
+                let Some(dir) = self.live_doc_dir(live_tab_id) else {
+                    self.show_notification(
+                        "无法解析 wikilink：当前标签没有本地路径（或为远程文件）",
+                        NotificationKind::Warning,
+                        cx,
+                    );
+                    return;
+                };
+                // 先查文档目录，再以工作区根兜底（跨目录笔记引用）。
+                let fallback_root = self.sidebar_workspace_root(cx);
+                let resolved = links::resolve_wikilink_path(&dir, &raw)
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        fallback_root
+                            .as_deref()
+                            .and_then(|root| links::resolve_wikilink_path(root, &raw))
+                            .filter(|p| p.is_file())
+                    });
+                let Some(path) = resolved else {
+                    let reason = if links::resolve_wikilink_path(&dir, &raw).is_none() {
+                        format!("已拒绝不安全的 wikilink：{raw}")
+                    } else {
+                        format!("找不到笔记：{raw}")
+                    };
+                    self.show_notification(reason, NotificationKind::Warning, cx);
+                    return;
+                };
+                self.open_live_link_path(path, cx);
+            }
+        }
+    }
+
+    /// 当前 live 标签的文档目录（仅本地文件；远程标签返回 None）。
+    fn live_doc_dir(&self, live_tab_id: &SharedString) -> Option<PathBuf> {
+        let file = self
+            .open_files
+            .iter()
+            .find(|f| f.id == *live_tab_id)?;
+        if file.ssh_config.is_some() {
+            return None;
+        }
+        Path::new(&file.path).parent().map(Path::to_path_buf)
+    }
+
+    /// 打开链接解析得到的本地文件（复用 `open_file`）。
+    fn open_live_link_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            self.show_notification(
+                format!("找不到文件：{}", path.display()),
+                NotificationKind::Warning,
+                cx,
+            );
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        if weak
+            .update_in(cx, |this, window, cx| {
+                this.open_file(path, window, cx);
+            })
+            .is_err()
+        {
+            log::warn!("live link open skipped: editor has no current window");
+        }
+    }
+
     fn on_live_change(&mut self, live_tab_id: &SharedString, version: u64, cx: &mut Context<Self>) {
         let Some(idx) = self.open_files.iter().position(|f| f.id == *live_tab_id) else {
             return;

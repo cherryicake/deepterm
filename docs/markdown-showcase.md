@@ -7,7 +7,7 @@
 
 ## 1. 标题层级 · 含悬停锚点
 
-> 标题采用 Notion 节奏：`H1 1.875rem / H2 1.5rem / H3 1.25rem`，全部 `BOLD` 且行高收紧。鼠标悬停标题时右侧出现 `#` 锚点（`group-hover`），H1/H2 保留淡分割线。
+> 标题采用 Notion 节奏：`H1 1.875rem / H2 1.5rem / H3 1.25rem`，全部 `BOLD` 且行高收紧。鼠标悬停标题时右侧出现 `#` 标记（`group-hover`，仅视觉提示，暂不可点击），H1/H2 保留淡分割线。
 
 # H1 — 一级标题：文档主标题，带底部分割线
 ## H2 — 二级标题：章节标题，同样带分割线
@@ -94,18 +94,18 @@
 
 ## 5. 代码块 Code Blocks
 
-> 卡片化：`rounded 8 / border 0.2 / bg editor_background / padding 14-16 / 13.5px 1.6 行高`。顶部左侧为语言徽标 `pill 10px 600`，右上角为 `Wrap / NoWrap` 与 `复制` 按钮（`group-hover` 可见，`shadow_sm`）。
+> 卡片化：`rounded 8 / border 0.2 / bg editor_background / padding 14-16 / 13.5px 1.6 行高`。顶部左侧为语言徽标 `pill 10px 600`，右上角为 `复制` 按钮（`group-hover` 可见，`shadow_sm`；点击后 2s 内显示 `✓` 反馈）。Wrap/NoWrap 自动换行切换尚未实现（规划中，见 `docs/DESIGN_MARKDOWN_LIVE_IMPROVEMENT.md` Phase 2），超长行在源码态/卡片内横向滚动。
 
 ### 5.1 带语言的围栏代码块
 
 ```rust
-// Rust — 验证 tree-sitter 高亮 + Wrap 切换
+// Rust — 验证 tree-sitter 高亮
 use gpui::{div, px, rems};
 
 fn main() {
     let style = MarkdownStyle::themed(window, cx);
     println!("Hello, DeepTerm! 1.75 行高 + 13.5px 等宽");
-    // 点击右上角 Wrap 可在 横向滚动 ↔ 自动换行 间切换
+    // 光标停在围栏行时整块切回源码态，可在代码行内继续编辑
 }
 ```
 
@@ -149,10 +149,10 @@ no language specified
 should still have card style but no language pill
 ```
 
-### 5.3 超长行代码块（验证 Wrap 按钮）
+### 5.3 超长行代码块（横向滚动验证）
 
 ```rust
-let very_long_line = "This is a very long line that should trigger horizontal scroll when Wrap is OFF (overflow_x_scroll), and should softly wrap to the next line when you click Wrap → NoWrap, without breaking the card layout — DeepTerm code-block max_w 780 centered narrow column.".to_string();
+let very_long_line = "This is a very long line that should trigger horizontal scroll in the code card (overflow_x_scroll) without breaking the card layout — DeepTerm code-block max_w 780 centered narrow column.".to_string();
 ```
 
 ---
@@ -163,13 +163,13 @@ let very_long_line = "This is a very long line that should trigger horizontal sc
 
 | 功能 | 样式 | 状态 |
 | :--- | :---: | ---: |
-| 标题层级 | 加粗 + 1.875rem + 锚点 # | ✅ |
-| 代码块 | 卡片 + 复制/Wrap | ✅ |
+| 标题层级 | 加粗 + 1.875rem + hover `#`（仅视觉） | ✅ |
+| 代码块 | 卡片 + 复制（2s ✓ 反馈） | ✅ |
 | 引用/Callout | 左 3px + 淡底 + 彩色 | ✅ |
 | 表格 | 圆角 8 + 滚动 + 斑马纹 | ✅ |
 | 图片 | 圆角卡片 + 真图/占位 | ✅ |
 | 任务列表 | 自定义勾选 + 删除线 | ✅ |
-| 链接 | accent + ↗ 外链图标 | ✅ |
+| 链接 | accent 下划线 + 点击跳转/打开 | ✅ |
 
 ### 6.1 对齐验证
 
@@ -194,12 +194,15 @@ let very_long_line = "This is a very long line that should trigger horizontal sc
 
 ---
 
-### 7.1 链接 Links（已美化：外链 ↗）
+### 7.1 链接 Links（只读点击或 Cmd+Click 触发）
 
-- 普通链接：[DeepTerm GitHub](https://github.com) — 应显示 `↗` 11px 60% 透明度
+> 链接文字以 accent + 下划线显示。只读模式直接点击、编辑模式 `Cmd+Click` 触发：外链走系统浏览器（仅 `http/https`，经安全白名单）；`#锚点` 在文档内跳到对应标题；相对路径打开文档目录下的本地文件；`[[wikilink]]` 按文档目录补 `.md` 打开，找不到时提示；未知协议/目录穿越被拒绝并提示。
+
+- 普通链接：[DeepTerm GitHub](https://github.com) — 点击用系统浏览器打开
 - 带标题链接：[GPUI 官方](https://www.gpui.dev "hover title")
 - 裸 URL：https://example.com
-- 站内锚点占位：[跳到标题](#1-标题层级-headings)
+- 站内锚点：[跳到标题层级](#1-标题层级--含悬停锚点)
+- 相对路径：[查看改进方案](DESIGN_MARKDOWN_LIVE_IMPROVEMENT.md)
 
 ---
 
@@ -228,15 +231,36 @@ let very_long_line = "This is a very long line that should trigger horizontal sc
 
 ## 10. 脚注 Footnote
 
-这是一句带脚注的正文[^1]，用于验证 `ENABLE_FOOTNOTES`。脚注定义在文档末尾。
+这是一句带脚注的正文[^1]，用于验证脚注引用与跳转。脚注定义在文档末尾。
 
-[^1]: 这是脚注内容，当前 parser 已开启但尚未独立渲染样式，未来将置底为小字 muted 块。
+- 引用：`[^label]` 隐藏方括号并以主题色展示标签；只读点击或 `Cmd+Click` 跳到对应定义行。
+- 定义：`[^label]: 内容` 在不编辑时隐藏 `[^label]: ` 标记，左侧显示按**首次引用顺序**编号的 `[n]` 徽标，内容按行内 Markdown 渲染；编辑模式光标进入该行后展开原文。行尾 `↩` 可跳回首个引用。
+- 尚未实现：把所有定义聚合到文末的脚注汇总区（虚拟展示行，规划在 Phase 3）。
+
+[^1]: 这是脚注内容，支持 **行内样式** 与 `代码`。编辑模式光标停在定义行时显示 `[^1]: ` 原文，移出后显示 `[1]` 徽标 + 渲染正文。点击右侧 `↩` 回到首次引用处。
 
 ---
 
-## 11. HTML 透传占位
+## 11. HTML 子集（实时编辑器测试点）
 
-<div style="color: red">这是内联 HTML 块，当前 `Html` 事件被忽略，未来可选择性透传或转义。</div>
+<p align="center">
+  <strong>Rust + GPUI 打造的现代终端模拟器</strong><br />
+  HTML 块渲染：居中段落、粗体、换行与实体解码 &amp; 均按富文本显示
+</p>
+
+<div style="color: red">受限 <code>style</code> 颜色解析（红字），未知标签只隐藏标签本身、保留内部文字。</div>
+
+<p align="center">
+  <span style="color: #1f6feb; background-color: #ddf4ff">span 前景/背景色</span>
+  <u>下划线</u> <mark>高亮</mark> <del>删除线</del> <sup>上标</sup> <sub>下标</sub> <kbd>Ctrl+K</kbd>
+</p>
+
+<details open>
+<summary>可折叠卡片 &lt;details&gt;</summary>
+<p>点击 summary 折叠/展开；编辑别处不会重置状态。光标进入任一源码行时整块切换为源码态。</p>
+</details>
+
+> 测试步骤：光标移出 HTML 块查看富渲染；点击块内任意位置（或行内源码）切换源码态；`Cmd+Click` 链接/徽章打开外部地址；`details` 点击 summary 折叠展开；实体 `&amp;` 解码为 `&`。
 
 ---
 
@@ -328,9 +352,9 @@ $$
 
 ---
 
-## 19. 链接增强（实时编辑器与预览测试点）
+## 19. 链接增强（实时编辑器测试点）
 
-> 自动链接与裸链在两端都可点击：尖括号自动链接、裸 `https` 链接、`www.` 链接自动补 `https://`；引用式链接文档级解析（定义行保留为正文）。
+> 自动链接与裸链都可点击：尖括号自动链接、裸 `https` 链接、`www.` 链接自动补 `https://`；引用式链接文档级解析（定义行保留为正文）。只读模式点击、编辑模式 `Cmd+Click` 触发；站内 `#锚点` 在视图内滚动到标题并移动光标，`[[wikilink]]` 相对文档目录补 `.md` 打开，未知协议/目录穿越被拒绝并提示。
 
 尖括号自动链接 <https://www.rust-lang.org> 与裸链 https://github.com 结尾标点自动剥离。
 
@@ -340,13 +364,16 @@ www.example.com 自动补全协议。
 
 [ref-demo]: https://typora.io
 
-> 测试步骤：live 模式点进链接行切源码（标记显现），光标移出恢复隐藏；预览点击外链出现 `↗`；未定义的 `[nope]` 保持原文。
+- 站内锚点：[跳到脚注章节](#10-脚注-footnote)
+- Wikilink：[[DESIGN_LSP_REMOTE]]
+
+> 测试步骤：live 模式点进链接行切源码（标记显现），光标移出恢复隐藏；`Cmd+Click` 外链用系统浏览器打开；`Cmd+Click` 站内锚点滚动到「脚注」章节；`Cmd+Click` wikilink 打开同目录 `DESIGN_LSP_REMOTE.md`；未定义的 `[nope]` 保持原文。
 
 ---
 
-## 20. 行内标记（实时编辑器与预览测试点）
+## 20. 行内标记（实时编辑器测试点）
 
-> 上标 `^2^` 与下标 `~2~` 主题色区分（分隔符隐藏，gpui 单行单字号无基线升降）；`:tada:` 类短码预览出字形、live 主题色标出；`[^note]` 脚注引用主题色芯片。
+> 上标 `^2^` 与下标 `~2~` 主题色区分（分隔符隐藏，gpui 单行单字号无基线升降）；`:tada:` 类短码预览出字形、live 主题色标出；`[^note]` 脚注引用隐藏方括号、主题色展示标签，只读点击或 `Cmd+Click` 跳到定义行。
 
 质能方程 E=mc^2^ 与水 H~2~O 与 X^a b^ 多字上标。
 
@@ -354,15 +381,15 @@ www.example.com 自动补全协议。
 
 脚注引用见 [^note]，`~~删除~~` 双波浪仍是删除线，`^` 行尾单个不成对保持原文 ^ 。
 
-[^note]: 这是脚注定义行，两端都按普通段落渲染。
+[^note]: 这是脚注定义行：本文 `[^1]` 先被引用编号为 `[1]`，故本行编号为 `[2]`；编辑模式光标不在本行时隐藏 `[^note]: ` 并显示徽标 `[2]` + 渲染正文，点击右侧 `↩` 回到首次引用。
 
-> 测试步骤：live 点进行内标记切源码看分隔符显现；预览检查 `:tada:` 已是 🎉 且代码段内短码原文。
+> 测试步骤：live 点进行内标记切源码看分隔符显现；`Cmd+Click` `[^note]` 跳到下方定义行，再点 `↩` 回到首次引用；检查 `:tada:` 已是 🎉 且代码段内短码原文。
 
 ---
 
-## 21. 块语法（实时编辑器与预览测试点）
+## 21. 块语法（实时编辑器测试点）
 
-> `[TOC]` 独占段落在预览展开为标题大纲（live 用右侧大纲栏交互）；HTML 块钝化展示源码；4 空格缩进代码两端一致；`冒号` 定义列表术语加粗、释义缩进。
+> 旧预览能力边界：`[TOC]` 占位行在 live 中保持原文（导航用右侧大纲栏）；4 空格缩进代码以等宽行渲染；`冒号` 定义列表术语加粗、释义缩进。
 
 [TOC]
 
@@ -426,21 +453,21 @@ flowchart TD
 
 **请逐项验证：**
 
-1. 标题悬停出现 `#`，H1/H2 底线 `border 0.22` 淡
+1. 标题悬停出现 `#`（仅视觉，不可点击），H1/H2 底线 `border 0.22` 淡
 2. 普通引用 vs 5 种 Callout 彩色卡片（NOTE/TIP/IMPORTANT/WARNING/CAUTION）区分明显
 3. 任务列表：空心/实心勾选框 + 已完成删除线
-4. 代码块：语言 pill、`Wrap ↔ NoWrap` 切换、`复制 → ✓` 2s 反馈
+4. 代码块：语言 pill、`复制 → ✓` 2s 反馈（Wrap 切换尚未实现，超长行横向滚动）
 5. 表格：横向滚动、斑马纹、单元格 `14px`
-6. 链接：外链 `↗` 仅对 https/http 出现
+6. 链接：只读点击/Cmd+Click 触发；外链走系统浏览器，站内锚点滚动跳转，相对路径/wikilink 打开本地文件，危险协议被拒
 7. 图片：本地 `icon.png` 真图、远程占位、点击外部打开
 8. 公式：行内斜体、`$$` 居中块、货币 `$5` 不误判、点进公式切源码
 9. 大纲字数（live 模式）：底部字数行数、选区计数、大纲开关跳转高亮
 10. 表格编辑（live 模式，Typora 语义）：格内直接编辑（点格打字不退回源码）、行内元素级标记展开、Tab 跨格/追行、Enter 下方同列、Shift+Enter 换行、Cmd+Enter 插行、↑↓ 按列索引、Cmd+A 只选当前格
 11. 查找替换（live 模式）：Cmd+F 预填跳转、Cmd+G 全局跳转、正则无效提示、替换单步撤销
 12. 图片粘贴拖拽（live 模式）：截图粘贴落盘、拖拽导入、重名顺延、图片卡片渲染
-13. 链接增强：尖括号自动链接、裸链补协议、三式引用链接、标点剥离
+13. 链接与脚注：尖括号自动链接、裸链补协议、三式引用链接、标点剥离；`#锚点` 跳标题、wikilink 打开笔记、脚注引用 ↔ 定义双向跳转（定义行编号徽标 + `↩`）
 14. 行内标记：上下标主题色、emoji 短码、脚注引用芯片
-15. 块语法：TOC 大纲、HTML 钝化、缩进代码、定义列表
+15. 块语法：HTML 子集（居中头图/徽章 `<img width/100%>`、`<details>` 折叠、span 颜色、实体解码、源码态切换）、TOC 大纲占位、缩进代码、定义列表
 16. 编辑辅助（live 模式）：Cmd+/ 源码切换、Slash 菜单、自动配对、mermaid 图渲染（预览/源码按钮、主题联动、失败回退）
 11. 切换亮/暗主题（`macos26-light / macos26-dark`）对比底色，窗口缩窄观察 780px 居中
 

@@ -81,7 +81,7 @@ pub fn classify_alone(line: &str) -> Block {
 pub fn is_source_only(block: &Block) -> bool {
     matches!(
         block,
-        Block::CodeLine | Block::Fence { .. } | Block::FrontMatter | Block::Table
+        Block::CodeLine | Block::Fence { .. } | Block::FrontMatter | Block::Table | Block::Html
     )
 }
 
@@ -147,6 +147,57 @@ pub fn on_enter(model: &mut EditorModel, line_text: &str, in_code: bool) -> bool
     model.newline();
     model.insert(&marker);
     true
+}
+
+/// Enter with block context from the planned rows:
+/// - fence opener (``` / ~~~) at end of line → auto-close the fence pair and
+///   land on the empty body line;
+/// - code / fence / frontmatter lines → plain newline (leading indent is
+///   preserved by [`EditorModel::newline`]);
+/// - everything else → [`on_enter`] (list/quote continuation and exit).
+pub fn on_enter_block(model: &mut EditorModel, line_text: &str, block: Option<&Block>) -> bool {
+    if model.selection().is_some() {
+        model.newline();
+        return true;
+    }
+    match block {
+        Some(Block::Fence { open: true, .. }) => {
+            enter_fence(model, line_text);
+            true
+        }
+        Some(Block::CodeLine | Block::Fence { .. } | Block::FrontMatter) => {
+            model.newline();
+            true
+        }
+        _ => on_enter(model, line_text, false),
+    }
+}
+
+/// Insert a closing fence below an opener and move the caret into the blank
+/// line between them. Only fires when the caret sits at the end of the
+/// opener (editing mid-line keeps the ordinary split).
+fn enter_fence(model: &mut EditorModel, line_text: &str) {
+    let cur = model.cursor();
+    let len = line_text.chars().count();
+    if cur.col != len {
+        model.newline();
+        return;
+    }
+    let trimmed = line_text.trim_start();
+    let Some(ch) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        model.newline();
+        return;
+    };
+    let run = trimmed.chars().take_while(|c| *c == ch).count().max(3);
+    let indent: String = line_text
+        .chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .collect();
+    let fence = ch.to_string().repeat(run);
+    model.newline();
+    let body_line = model.cursor().line;
+    model.insert(&format!("\n{indent}{fence}"));
+    model.move_to(body_line, indent.chars().count(), false);
 }
 
 /// Handle Tab / Shift+Tab. List items indent/outdent by `tab_size` spaces
@@ -828,6 +879,82 @@ mod tests {
         m.move_to(0, 10, false);
         on_enter(&mut m, "let x = 1;", true);
         assert_eq!(m.text(), "let x = 1;\n");
+    }
+
+    #[test]
+    fn enter_on_fence_opener_auto_closes() {
+        let opener = "```rust";
+        let mut m = EditorModel::new(opener);
+        m.move_to(0, opener.chars().count(), false);
+        let block = Block::Fence {
+            open: true,
+            lang: Some(std::sync::Arc::from("rust")),
+        };
+        assert!(on_enter_block(&mut m, opener, Some(&block)));
+        assert_eq!(m.text(), "```rust\n\n```");
+        assert_eq!(m.cursor().line, 1);
+        assert_eq!(m.cursor().col, 0);
+
+        // Indented opener keeps the same indent on the closing fence.
+        let opener = "  ~~~";
+        let mut m = EditorModel::new(opener);
+        m.move_to(0, opener.chars().count(), false);
+        let block = Block::Fence {
+            open: true,
+            lang: None,
+        };
+        assert!(on_enter_block(&mut m, opener, Some(&block)));
+        assert_eq!(m.text(), "  ~~~\n  \n  ~~~");
+        assert_eq!(m.cursor().line, 1);
+        assert_eq!(m.cursor().col, 2);
+
+        // Caret mid-line splits normally without inserting a fence.
+        let mut m = EditorModel::new("```rust");
+        m.move_to(0, 3, false);
+        assert!(on_enter_block(&mut m, "```rust", Some(&block)));
+        assert_eq!(m.text(), "```\nrust");
+    }
+
+    #[test]
+    fn enter_in_code_preserves_indent() {
+        let line = "    let x = 1;";
+        let mut m = EditorModel::new(line);
+        m.move_to(0, line.chars().count(), false);
+        assert!(on_enter_block(&mut m, line, Some(&Block::CodeLine)));
+        assert_eq!(m.text(), "    let x = 1;\n    ");
+        assert_eq!(m.cursor().line, 1);
+        assert_eq!(m.cursor().col, 4);
+
+        // Fence lines are source-only too: plain newline keeps the indent.
+        let line = "  ```";
+        let mut m = EditorModel::new(line);
+        m.move_to(0, line.chars().count(), false);
+        let close = Block::Fence {
+            open: false,
+            lang: None,
+        };
+        assert!(on_enter_block(&mut m, line, Some(&close)));
+        assert_eq!(m.text(), "  ```\n  ");
+    }
+
+    #[test]
+    fn enter_on_empty_quote_exits_quote() {
+        let mut m = EditorModel::new("> ");
+        m.move_to(0, 2, false);
+        assert!(on_enter_block(&mut m, "> ", Some(&Block::Quote { depth: 1, content: 2 })));
+        assert_eq!(m.text(), "");
+
+        // Nested empty quote removes every marker in one step.
+        let mut m = EditorModel::new("> > ");
+        m.move_to(0, 4, false);
+        on_enter(&mut m, "> > ", false);
+        assert_eq!(m.text(), "");
+
+        // Non-empty quote continues the marker.
+        let mut m = EditorModel::new("> q");
+        m.move_to(0, 3, false);
+        on_enter(&mut m, "> q", false);
+        assert_eq!(m.text(), "> q\n> ");
     }
 
     #[test]

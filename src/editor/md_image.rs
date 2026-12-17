@@ -1128,6 +1128,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn remote_svg_without_extension_is_sniffed() {
+        // shields.io 徽章 URL 没有 `.svg` 后缀，但响应体就是 SVG；解码器必须
+        // 按内容嗅探，不能退化成位图解码失败（只能显示 alt 占位）。
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="95" height="20" role="img"><rect width="95" height="20" fill="#555"/></svg>"##;
+        let loaded = crate::editor::image_viewer::load_image_from_bytes(
+            svg,
+            Path::new("remote.img"),
+        )
+        .expect("extensionless SVG should decode via content sniff");
+        assert_eq!(loaded.1, (95, 20));
+    }
+
+    #[test]
     fn remote_decode_path_keeps_svg() {
         assert_eq!(
             remote_decode_path("https://x.dev/a.svg"),

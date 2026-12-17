@@ -104,7 +104,7 @@ pub fn row_base_style(row: &RowPlan, style: &MarkdownStyle) -> TextStyle {
             // Whole-line code must not get the inline capsule background.
             base.background_color = None;
         }
-        RowKind::Table | RowKind::FrontMatter => {
+        RowKind::Table | RowKind::FrontMatter | RowKind::Html => {
             base.refine(&style.inline_code);
             base.background_color = None;
         }
@@ -137,7 +137,11 @@ pub fn runs_for_row(
     }
     let mono_block = matches!(
         row.kind,
-        RowKind::Code { .. } | RowKind::Fence { .. } | RowKind::Table | RowKind::FrontMatter
+        RowKind::Code { .. }
+            | RowKind::Fence { .. }
+            | RowKind::Table
+            | RowKind::FrontMatter
+            | RowKind::Html
     );
     let mut runs = Vec::with_capacity(row.runs.len().max(1));
     let mut at = 0usize;
@@ -198,6 +202,28 @@ pub fn runs_for_row(
                 ..Default::default()
             });
         }
+        if st.underline {
+            s.refine(&TextStyleRefinement {
+                underline: Some(gpui::UnderlineStyle {
+                    thickness: gpui::px(1.),
+                    color: None,
+                    wavy: false,
+                }),
+                ..Default::default()
+            });
+        }
+        if let Some(c) = st.bg {
+            s.refine(&TextStyleRefinement {
+                background_color: Some(rgba_hsla(c)),
+                ..Default::default()
+            });
+        }
+        if let Some(c) = st.fg {
+            s.refine(&TextStyleRefinement {
+                color: Some(rgba_hsla(c)),
+                ..Default::default()
+            });
+        }
         runs.push(s.to_run(r.len));
         at += r.len;
     }
@@ -208,6 +234,16 @@ pub fn runs_for_row(
         runs.push(base.to_run(row.visible.len()));
     }
     runs
+}
+
+/// RGBA bytes (from HTML `style="color:…"`) → GPUI color.
+fn rgba_hsla(c: [u8; 4]) -> Hsla {
+    Hsla::from(gpui::Rgba {
+        r: c[0] as f32 / 255.0,
+        g: c[1] as f32 / 255.0,
+        b: c[2] as f32 / 255.0,
+        a: c[3] as f32 / 255.0,
+    })
 }
 
 /// Apply the completed-task style (preview parity): muted text +

@@ -341,7 +341,14 @@ pub fn load_image_from_bytes(
     if bytes.len() > MAX_IMAGE_BYTES {
         anyhow::bail!("图片过大（{} bytes），超过 20MB 限制", bytes.len());
     }
-    if path.extension().and_then(|e| e.to_str()) == Some("svg") {
+    let ext_is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    // 远程 URL 常常没有 `.svg` 扩展名（如 shields.io `/badge/...` 返回
+    // `image/svg+xml`），因此除了扩展名再按字节内容嗅探 SVG（受限解析
+    // 依然走下面同一套 usvg Options / 尺寸门禁）。
+    if ext_is_svg || looks_like_svg(bytes) {
         let opt = usvg::Options {
             resources_dir: None,
             ..usvg::Options::default()
@@ -411,4 +418,41 @@ pub fn load_image_from_bytes(
 
     let image = Arc::new(gpui::Image::from_bytes(gpui_format, bytes.to_vec()));
     Ok((image, (width, height)))
+}
+
+/// 字节是否看起来是 SVG（用于没有 `.svg` 扩展名的远程 URL）。
+///
+/// 只认文档开头的 `<svg` / `<?xml` / `<!DOCTYPE ...>` / 注释，再在开头
+/// 4 KB 内确认存在真正的 `<svg` 元素起始，避免把普通文本误当 SVG。
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let mut head = &bytes[..bytes.len().min(4096)];
+    if let Some(rest) = head.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        head = rest;
+    }
+    let head = String::from_utf8_lossy(head);
+    let trimmed = head.trim_start();
+    if !trimmed.starts_with('<') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("<svg")
+        || lower.starts_with("<?xml")
+        || lower.starts_with("<!doctype")
+        || lower.starts_with("<!--"))
+    {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(i) = lower[from..].find("<svg") {
+        let at = from + i + 4;
+        match lower.as_bytes().get(at) {
+            None => return true,
+            Some(b) if b.is_ascii_whitespace() || matches!(*b, b'>' | b'/' | b':') => {
+                return true;
+            }
+            _ => {}
+        }
+        from = at;
+    }
+    false
 }

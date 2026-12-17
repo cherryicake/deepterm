@@ -46,6 +46,15 @@ pub enum Block {
     CodeLine,
     /// `: definition` line of a definition list; `content` skips the marker.
     Definition { content: usize },
+    /// Footnote definition `[^label]: content` (up to 3 leading spaces).
+    /// Offsets are byte positions in the full line: `label_start..label_end`
+    /// is the label (without `[^` / `]`) and `content` is where the body
+    /// starts (after `]:` and following whitespace).
+    FootnoteDef {
+        label_start: usize,
+        label_end: usize,
+        content: usize,
+    },
     /// `---` / `***` / `___` thematic break.
     Rule,
     /// A `|`-leading table line.
@@ -56,6 +65,9 @@ pub enum Block {
     SetextUnderline { level: u8 },
     /// A line of the YAML frontmatter block (including its `---` delimiters).
     FrontMatter,
+    /// A line of a raw HTML block (rendered by `html::parse` when not
+    /// revealed; see [`HtmlBlockState`] for the block continuation rules).
+    Html,
     /// Only whitespace.
     Blank,
     /// Anything else.
@@ -86,6 +98,21 @@ pub struct DocState {
     /// The previous classify returned a setext heading (the next line is its
     /// `=`/`-` underline).
     setext_pending: Option<u8>,
+    /// Open HTML block (CommonMark type 6/7 until blank; type 1 raw tags
+    /// until their closing tag so raw script/style/pre lines stay together).
+    html: Option<HtmlBlockState>,
+}
+
+/// How an open HTML block continues. `UntilBlank` covers the common block
+/// tags (`<p>`, `<div>`, `<details>`, headings, tables, …) and continues to
+/// the next blank line (README-style HTML blocks rely on this). Raw tags
+/// keep going through blank lines until their closing tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HtmlBlockState {
+    UntilBlank,
+    RawScript,
+    RawStyle,
+    RawPre,
 }
 
 impl DocState {
@@ -111,6 +138,7 @@ impl DocState {
             && self.in_table == other.in_table
             && self.list_content == other.list_content
             && self.setext_pending == other.setext_pending
+            && self.html == other.html
     }
 
     /// The language of the fenced code block the *next* line would belong to.
@@ -181,6 +209,38 @@ fn classify_inner(line: &str, next: Option<&str>, state: &mut DocState) -> Block
         return Block::FrontMatter;
     }
 
+    // HTML block continuation: active blocks swallow everything (including
+    // fence markers / `$$` / headings) until their end condition.
+    if let Some(kind) = state.html {
+        match kind {
+            HtmlBlockState::UntilBlank => {
+                if line.trim().is_empty() {
+                    state.html = None;
+                    return Block::Blank;
+                }
+                return Block::Html;
+            }
+            HtmlBlockState::RawScript => {
+                if contains_ignore_ascii_case(line, "</script>") {
+                    state.html = None;
+                }
+                return Block::Html;
+            }
+            HtmlBlockState::RawStyle => {
+                if contains_ignore_ascii_case(line, "</style>") {
+                    state.html = None;
+                }
+                return Block::Html;
+            }
+            HtmlBlockState::RawPre => {
+                if contains_ignore_ascii_case(line, "</pre>") {
+                    state.html = None;
+                }
+                return Block::Html;
+            }
+        }
+    }
+
     if let Some((ch, len, _)) = state.fence {
         let t = line.trim_start();
         let run = t.bytes().take_while(|&b| b == ch).count();
@@ -217,6 +277,18 @@ fn classify_inner(line: &str, next: Option<&str>, state: &mut DocState) -> Block
 
     if line.trim().is_empty() {
         return Block::Blank;
+    }
+    // HTML block start (CommonMark type 1/6/7 subset). Type 6 block tags may
+    // interrupt paragraphs; type 7 (a line made only of tags) may not.
+    if let Some(start) = html_block_start(line, state.prev_paragraph) {
+        state.html = match start {
+            HtmlStart::Single => None,
+            HtmlStart::UntilBlank => Some(HtmlBlockState::UntilBlank),
+            HtmlStart::RawScript => Some(HtmlBlockState::RawScript),
+            HtmlStart::RawStyle => Some(HtmlBlockState::RawStyle),
+            HtmlStart::RawPre => Some(HtmlBlockState::RawPre),
+        };
+        return Block::Html;
     }
     if is_rule(line) {
         return Block::Rule;
@@ -257,6 +329,13 @@ fn classify_inner(line: &str, next: Option<&str>, state: &mut DocState) -> Block
             indent,
             number,
             content: indent + content,
+        };
+    }
+    if let Some((label_start, label_end, content)) = footnote_def(rest, indent) {
+        return Block::FootnoteDef {
+            label_start,
+            label_end,
+            content,
         };
     }
     // Indented code (4+ spaces, preview parity): cannot interrupt a
@@ -305,6 +384,219 @@ fn classify_inner(line: &str, next: Option<&str>, state: &mut DocState) -> Block
         }
     }
     Block::Paragraph
+}
+
+/// How an HTML block starting on a single line continues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlStart {
+    /// A full tag-only line (type 7) or a one-line comment/raw element: only
+    /// this line belongs to the HTML block.
+    Single,
+    /// A block-level tag (type 6): continues until the next blank line.
+    UntilBlank,
+    RawScript,
+    RawStyle,
+    RawPre,
+}
+
+/// `haystack.contains(needle)` ignoring ASCII case. Used for raw closing tags
+/// (`</script>` etc.) and HTML block detection.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Does `line` start an HTML block? CommonMark types 1/2/6/7 subset:
+/// * type 1: raw `script`/`style`/`pre` run until their closing tag (so blank
+///   lines inside stay part of the raw block);
+/// * type 2: `<!--` comment (single-line comments only swallow their own line,
+///   unterminated ones continue until a blank line);
+/// * type 6: a block-level tag name, allowed to interrupt a paragraph;
+/// * type 7: a line made only of complete tags (e.g. a standalone `<img …>` or
+///   `<a id="…"></a>`), which may not interrupt a paragraph.
+fn html_block_start(line: &str, prev_paragraph: bool) -> Option<HtmlStart> {
+    let indent = line.len() - line.trim_start().len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    if !rest.starts_with('<') {
+        return None;
+    }
+    if rest.starts_with("<!--") {
+        return Some(if rest[4..].contains("-->") {
+            HtmlStart::Single
+        } else {
+            HtmlStart::UntilBlank
+        });
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 1;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    let name_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    let name = rest[name_start..i].to_ascii_lowercase();
+    let after = &rest[i..];
+    let boundary = after.is_empty()
+        || after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/');
+    if !boundary {
+        return None;
+    }
+    match name.as_str() {
+        "script" => {
+            return Some(if contains_ignore_ascii_case(rest, "</script>") {
+                HtmlStart::Single
+            } else {
+                HtmlStart::RawScript
+            });
+        }
+        "style" => {
+            return Some(if contains_ignore_ascii_case(rest, "</style>") {
+                HtmlStart::Single
+            } else {
+                HtmlStart::RawStyle
+            });
+        }
+        "pre" => {
+            return Some(if contains_ignore_ascii_case(rest, "</pre>") {
+                HtmlStart::Single
+            } else {
+                HtmlStart::RawPre
+            });
+        }
+        _ => {}
+    }
+    if is_html_block_tag(&name) {
+        return Some(HtmlStart::UntilBlank);
+    }
+    if !prev_paragraph && line_is_only_tags(rest) {
+        return Some(HtmlStart::Single);
+    }
+    None
+}
+
+/// CommonMark type 6 block tag names (plus `picture`, which wraps badge art in
+/// README-style HTML).
+fn is_html_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "blockquote"
+            | "body"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "legend"
+            | "li"
+            | "link"
+            | "main"
+            | "menu"
+            | "menuitem"
+            | "nav"
+            | "noframes"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "p"
+            | "param"
+            | "picture"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+    )
+}
+
+/// Is `rest` (starting at `<`) one or more complete tags and whitespace only?
+fn line_is_only_tags(rest: &str) -> bool {
+    let mut s = rest.trim_start();
+    let mut saw = false;
+    while let Some(after) = s.strip_prefix('<') {
+        if !crate::editor::markdown_live::html::opens_tag(after) {
+            return false;
+        }
+        let Some(end) = crate::editor::markdown_live::html::tag_end(s, 1) else {
+            return false;
+        };
+        saw = true;
+        s = s[end..].trim_start();
+    }
+    saw && s.is_empty()
+}
+
+/// Footnote definition `[^label]: content` with up to 3 leading spaces.
+/// Returns byte offsets into the full line: `(label_start, label_end,
+/// content_start)`. Labels may not contain whitespace or `[`.
+fn footnote_def(rest: &str, indent: usize) -> Option<(usize, usize, usize)> {
+    if indent > 3 || !rest.starts_with("[^") {
+        return None;
+    }
+    let close = rest[2..].find(']')? + 2;
+    if close == 2 || rest.as_bytes().get(close + 1) != Some(&b':') {
+        return None;
+    }
+    let label = &rest[2..close];
+    if label.chars().any(|c| c.is_whitespace() || c == '[') {
+        return None;
+    }
+    let after = &rest[close + 2..];
+    let skip = after.len() - after.trim_start().len();
+    let content = (indent + close + 2 + skip).min(indent + rest.len());
+    Some((indent + 2, indent + close, content))
 }
 
 /// A setext underline candidate: `=`+ (level 1) or `-`+ (level 2), up to 3
@@ -622,6 +914,40 @@ mod tests {
         assert!(matches!(one("    : def"), Block::CodeLine));
         // `:smile:` is an emoji token, not a definition marker.
         assert!(matches!(one(":smile:"), Block::Paragraph));
+    }
+
+    #[test]
+    fn footnote_definitions_classify() {
+        assert_eq!(
+            one("[^1]: note text"),
+            Block::FootnoteDef {
+                label_start: 2,
+                label_end: 3,
+                content: 6,
+            }
+        );
+        assert_eq!(
+            one("  [^note]: body"),
+            Block::FootnoteDef {
+                label_start: 4,
+                label_end: 8,
+                content: 11,
+            }
+        );
+        // Empty body keeps the content offset at end of line.
+        assert_eq!(
+            one("[^a]:"),
+            Block::FootnoteDef {
+                label_start: 2,
+                label_end: 3,
+                content: 5,
+            }
+        );
+        // 4-space indent is code; malformed labels stay paragraphs.
+        assert_eq!(one("    [^a]: x"), Block::CodeLine);
+        assert_eq!(one("[^]: x"), Block::Paragraph);
+        assert_eq!(one("[^a b]: x"), Block::Paragraph);
+        assert_eq!(one("[^a] x"), Block::Paragraph);
     }
 
     #[test]
@@ -1128,6 +1454,81 @@ mod tests {
         assert_eq!(indent_cols("\tx"), 4);
         assert_eq!(indent_cols(" \t x"), 6);
         assert_eq!(indent_cols("x"), 0);
+    }
+
+    #[test]
+    fn html_blocks_until_blank() {
+        let lines = [
+            "<p align=\"center\">",
+            "  <img src=\"assets/icon.png\" width=\"88\" alt=\"DeepTerm\" />",
+            "</p>",
+            "",
+            "<h1 align=\"center\">DeepTerm</h1>",
+            "",
+            "## 简介",
+        ];
+        let blocks = doc(&lines);
+        assert_eq!(
+            &blocks[..6],
+            &[
+                Block::Html,
+                Block::Html,
+                Block::Html,
+                Block::Blank,
+                Block::Html,
+                Block::Blank
+            ]
+        );
+        assert!(matches!(blocks[6], Block::Heading { level: 2, .. }));
+    }
+
+    #[test]
+    fn html_block_type7_needs_blank_and_keeps_inline_html_in_paragraph() {
+        // Standalone tag line after a blank starts an HTML block.
+        let mut state = DocState::default();
+        assert_eq!(
+            classify("<a id=\"intro\"></a>", &mut state),
+            Block::Html
+        );
+        // A paragraph line containing inline HTML stays a paragraph.
+        let mut state = DocState::default();
+        assert_eq!(
+            classify("Use <kbd>Ctrl</kbd> here", &mut state),
+            Block::Paragraph
+        );
+        // A tag-only line directly after a paragraph is a lazy continuation,
+        // not a new HTML block.
+        let mut state = DocState::default();
+        classify("para", &mut state);
+        assert_eq!(classify("<img src=\"a.png\" />", &mut state), Block::Paragraph);
+        // Block tags may interrupt a paragraph.
+        let mut state = DocState::default();
+        classify("para", &mut state);
+        assert_eq!(classify("<div align=\"center\">", &mut state), Block::Html);
+    }
+
+    #[test]
+    fn raw_script_block_spans_blank_lines() {
+        let lines = [
+            "<script>",
+            "",
+            "let x = 1;",
+            "</script>",
+            "after",
+        ];
+        let blocks = doc(&lines);
+        assert_eq!(&blocks[..4], &[Block::Html, Block::Html, Block::Html, Block::Html]);
+        // `after` directly follows the closing line (no blank), so it is a
+        // paragraph — closing the raw state on the `</script>` line.
+        assert_eq!(blocks[4], Block::Paragraph);
+    }
+
+    #[test]
+    fn single_line_comment_does_not_swallow_following_markdown() {
+        let lines = ["<!-- note -->", "## 简介"];
+        let blocks = doc(&lines);
+        assert_eq!(blocks[0], Block::Html);
+        assert!(matches!(blocks[1], Block::Heading { level: 2, .. }));
     }
 }
 

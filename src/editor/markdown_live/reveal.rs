@@ -149,7 +149,7 @@ pub fn reveal_set(blocks: &[Block], line_count: usize, reveal: Reveal) -> BTreeS
     for (i, b) in blocks.iter().enumerate() {
         let in_run = matches!(
             b,
-            Block::FrontMatter | Block::Math { .. } | Block::MathDelim { .. }
+            Block::FrontMatter | Block::Math { .. } | Block::MathDelim { .. } | Block::Html
         );
         if in_run && run_start.is_none() {
             run_start = Some(i);
@@ -434,6 +434,7 @@ pub(crate) fn is_refdef_skipped(b: &Block) -> bool {
             | Block::Table
             | Block::Math { .. }
             | Block::MathDelim { .. }
+            | Block::Html
     )
 }
 
@@ -963,6 +964,17 @@ pub fn strip_plan_prefix(plan: &RowPlan, n_vis: usize, n_src: usize) -> RowPlan 
                 None
             } else {
                 Some((r.start.max(n_src) - n_src..r.end - n_src, t.clone()))
+            }
+        })
+        .collect();
+    out.footnotes = plan
+        .footnotes
+        .iter()
+        .filter_map(|(r, l)| {
+            if r.end <= n_src {
+                None
+            } else {
+                Some((r.start.max(n_src) - n_src..r.end - n_src, l.clone()))
             }
         })
         .collect();
