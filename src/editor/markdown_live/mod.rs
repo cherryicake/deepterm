@@ -27,6 +27,7 @@ pub mod model;
 pub mod paste;
 pub mod reveal;
 pub mod scrollbar;
+pub mod suggest;
 pub mod table_ops;
 pub mod view;
 

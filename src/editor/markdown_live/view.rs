@@ -51,6 +51,7 @@ use crate::editor::markdown_live::interactions::{
     table_nav, table_row_line, toggle_task,
 };
 use crate::editor::markdown_live::paste;
+use crate::editor::markdown_live::suggest;
 use crate::editor::markdown_live::layout::{
     RowKind, byte_for_col, col_for_byte, plan_cell, src_for_vis, vis_for_src,
 };
@@ -268,6 +269,10 @@ pub struct LiveMarkdownView {
     /// Slash 菜单高亮项；`slash_suppress` 为 Esc 忽略中的查询（内容变化即恢复）。
     slash_index: usize,
     slash_suppress: Option<String>,
+    /// 链接/图片/锚点路径补全：选中项、Esc 抑制键与查询依据（变化才重置选中）。
+    suggest_index: usize,
+    suggest_suppress: Option<String>,
+    suggest_basis: Option<(usize, usize, String, suggest::SuggestMode)>,
     /// 代码编辑器同款 `SearchPanel`（`Cmd+F` 懒建）：匹配引擎、面板 UI、
     /// 跳转与替换逻辑全部复用，不再自实现（`SearchTarget` 桥接行列缓冲）。
     search_panel: Option<Entity<SearchPanel<LiveMarkdownView>>>,
@@ -416,6 +421,9 @@ impl LiveMarkdownView {
             selection_toolbar_seen: None,
             slash_index: 0,
             slash_suppress: None,
+            suggest_index: 0,
+            suggest_suppress: None,
+            suggest_basis: None,
             search_panel: None,
             search_sync_version: None,
             _subscriptions,
@@ -500,6 +508,9 @@ impl LiveMarkdownView {
         self.code_lang_menu_position = None;
         self.code_lang_menu_subscription = None;
         self.selection_toolbar_seen = None;
+        self.suggest_index = 0;
+        self.suggest_suppress = None;
+        self.suggest_basis = None;
         // 按块首行记账的 UI 状态只对**上一份文档**有意义：新文本在同一个行号
         // 上可能是另一个块，留着旧状态会把它错误地撑成全宽/缩放。收帧裁剪挡不住
         // 这种情况（行号仍命中某个锚点），只有这里能兜住。
@@ -2040,6 +2051,87 @@ impl LiveMarkdownView {
         }
         self.slash_index = 0;
         self.after_edit(cx);
+    }
+
+    // ---- 链接/图片/锚点路径补全 -----------------------------------------
+
+    fn suggest_base_dir(&self) -> Option<PathBuf> {
+        self.doc_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| self.image_roots.first().cloned())
+            .or_else(|| std::env::current_dir().ok())
+    }
+
+    fn suggest_context_key(&self) -> Option<String> {
+        let cur = self.buffer.cursor();
+        let line = self.buffer.line(cur.line)?;
+        let ctx = suggest::context(line, cur.col)?;
+        Some(format!(
+            "{}:{}:{}:{:?}",
+            cur.line, ctx.start, ctx.end, ctx.mode
+        ))
+    }
+
+    /// Active link/image/anchor destination suggestions + selected index
+    /// source. `None` when not inside an unclosed `](`.
+    fn suggest_menu(
+        &mut self,
+    ) -> Option<(suggest::SuggestContext, Vec<suggest::Suggestion>)> {
+        if self.read_only || self.buffer.selection().is_some() {
+            return None;
+        }
+        let cur = self.buffer.cursor();
+        let line = self.buffer.line(cur.line)?.to_string();
+        let Some(ctx) = suggest::context(&line, cur.col) else {
+            self.suggest_suppress = None;
+            self.suggest_basis = None;
+            return None;
+        };
+        let key = format!("{}:{}:{}:{:?}", cur.line, ctx.start, ctx.end, ctx.mode);
+        if self.suggest_suppress.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        let items = match ctx.mode {
+            suggest::SuggestMode::Anchor => {
+                let rows = self.planned_rows(false);
+                let headings = outline_entries(rows.as_slice());
+                suggest::heading_suggestions(&headings, &ctx.query)
+            }
+            _ => {
+                let base = self.suggest_base_dir()?;
+                suggest::file_suggestions(&base, &ctx.query, ctx.mode)
+            }
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let basis = (cur.line, ctx.start, ctx.query.clone(), ctx.mode);
+        if self.suggest_basis.as_ref() != Some(&basis) {
+            self.suggest_index = 0;
+            self.suggest_basis = Some(basis);
+        }
+        self.suggest_index = self.suggest_index.min(items.len() - 1);
+        Some((ctx, items))
+    }
+
+    fn apply_suggestion(
+        &mut self,
+        ctx: &suggest::SuggestContext,
+        item: &suggest::Suggestion,
+        cx: &mut Context<Self>,
+    ) {
+        let line = self.buffer.cursor().line;
+        self.edit(cx, |m| {
+            m.move_to(line, ctx.start, false);
+            m.move_to(line, ctx.end, true);
+            m.insert(&item.insert);
+        });
+        self.after_edit(cx);
+        self.suggest_suppress = self.suggest_context_key();
+        self.suggest_basis = None;
+        self.suggest_index = 0;
     }
 
     /// Auto-pair brackets/quotes (Typora parity): closers skip over an
@@ -3803,6 +3895,42 @@ impl LiveMarkdownView {
                 "escape" => {
                     self.slash_suppress = Some(query);
                     self.slash_index = 0;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 链接/图片/锚点路径补全：与 Slash 同套按键（仅当补全列表非空）。
+        if !platform
+            && !control
+            && !alt
+            && self.buffer.selection().is_none()
+            && !self.search_panel_focused(window, cx)
+            && let Some((ctx, items)) = self.suggest_menu()
+        {
+            match key {
+                "up" => {
+                    self.suggest_index = (self.suggest_index + items.len() - 1) % items.len();
+                    self.after_move(cx);
+                    return;
+                }
+                "down" => {
+                    self.suggest_index = (self.suggest_index + 1) % items.len();
+                    self.after_move(cx);
+                    return;
+                }
+                "enter" | "tab" => {
+                    let ix = self.suggest_index.min(items.len() - 1);
+                    let item = items[ix].clone();
+                    self.apply_suggestion(&ctx, &item, cx);
+                    return;
+                }
+                "escape" => {
+                    self.suggest_suppress = self.suggest_context_key();
+                    self.suggest_index = 0;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -10289,6 +10417,68 @@ impl Render for LiveMarkdownView {
                 bar.into_any_element()
             });
 
+        // 链接/图片/锚点路径补全条（与 Slash 菜单同款底部栏）。
+        let suggest_bar: Option<gpui::AnyElement> = if focused && !self.read_only {
+            self.suggest_menu().map(|(ctx, items)| {
+                let sel = self.suggest_index.min(items.len() - 1);
+                let mut bar = div()
+                    .id("live-suggest-bar")
+                    .debug_selector(|| "live-suggest-bar".into())
+                    .flex_shrink_0()
+                    .w_full()
+                    .mt(px(6.))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .bg(ui.panel_background)
+                    .border_1()
+                    .border_color(ui.border.opacity(0.5));
+                for (i, item) in items.iter().cloned().enumerate() {
+                    let active = i == sel;
+                    let ctx_for_click = ctx.clone();
+                    bar = bar.child(
+                        div()
+                            .id(("live-suggest", i))
+                            .debug_selector(move || format!("live-suggest-{i}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(active, |this| this.bg(ui.accent.opacity(0.12)))
+                            .hover(|this| this.bg(ui.tab_hover_background))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(if active { ui.accent } else { ui.text })
+                                    .child(item.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(ui.text_muted.opacity(0.7))
+                                    .child(item.detail.clone()),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.suggest_index = i;
+                                    this.apply_suggestion(&ctx_for_click, &item, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
+                }
+                bar.into_any_element()
+            })
+        } else {
+            None
+        };
+
         // 选区格式工具栏浮层（Bold/Italic/Strike/Code/Highlight/Link），
         // 只在视图聚焦且有**单行选区**时出现；按钮不抢焦点、不打开新撤销步。
         let selection_toolbar = selection_toolbar_pos.map(|position| {
@@ -10565,6 +10755,13 @@ impl Render for LiveMarkdownView {
                                     ),
                             )
                             .when_some(slash_bar, |this, bar| {
+                                this.child(if wide_doc {
+                                    wide_row(bar.into_any_element())
+                                } else {
+                                    center_narrow(bar.into_any_element())
+                                })
+                            })
+                            .when_some(suggest_bar, |this, bar| {
                                 this.child(if wide_doc {
                                     wide_row(bar.into_any_element())
                                 } else {
@@ -17708,5 +17905,92 @@ mod code_card_tools_tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-selection-toolbar").is_none());
+    }
+}
+
+#[cfg(test)]
+mod suggest_view_tests {
+    use super::*;
+
+    struct Host(gpui::Entity<LiveMarkdownView>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    fn open<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        doc: &str,
+    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        cx.update(|window, cx| {
+            window.focus(&view.read(cx).focus_handle(), cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn file_suggest_bar_lists_and_accepts_path(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("dt-suggest-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/guide.md"), b"x").unwrap();
+        std::fs::write(dir.join("assets/icon.png"), b"x").unwrap();
+        let (view, cx) = open(cx, "[doc](gu)");
+        view.update(&mut *cx, |v, cx| {
+            v.doc_path = Some(dir.join("note.md"));
+            v.edit(cx, |m| m.move_to(0, 8, false));
+            v.after_move(cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("live-suggest-bar").is_some(),
+            "typing in link destination shows file suggestions"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "[doc](assets/guide.md)"
+        );
+
+        // `![alt](` 只列图片文件。
+        view.update(&mut *cx, |v, cx| {
+            v.buffer.set_text("[doc](gu)");
+            v.doc_path = Some(dir.join("note.md"));
+            v.edit(cx, |m| m.move_to(0, 8, false));
+            v.after_move(cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn anchor_suggest_uses_document_headings(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "# First\n\n## Second\n\n[x](#sec)");
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| m.move_to(4, 8, false));
+            v.after_move(cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-suggest-bar").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.line(4).unwrap().to_string()),
+            "[x](#second)"
+        );
     }
 }
