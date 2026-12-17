@@ -160,7 +160,7 @@ flowchart LR
   - 在命令面板注册 `Markdown: 格式化…` 系列动作，与 `keymap/mod.rs` 模块注册机制一致。
 - 落地：`markdown_live/format.rs` 完整移植 Winc `toggle`/`active`（含 `***` 复合标记、首尾空格外移、空选区成对/跳过/移除）+ `toggle_wrap` 模型包装；`view.rs` 接入 Cmd+E（表格内仍选格，表格外切换代码）/ Cmd+Shift+X 删除线 / Cmd+Shift+H 高亮，源码块按字面插入；单测覆盖空选区、标记移除、空格外移与模型往返。
 
-#### 2.2 选区格式工具栏（1d）
+#### 2.2 选区格式工具栏（1d）— ✅ 已完成（2026-12-17，单行选区）
 
 - 参考 `crates/winc-app/src/app/preview/markdown/toolbar.rs`：
   - 当 live view 获得焦点且选区非空时，在选区几何上方浮出横向按钮条（Bold/Italic/Strike/Code/Highlight/Link）。
@@ -168,8 +168,9 @@ flowchart LR
   - 选区折叠、视图失焦、文档切换立即隐藏。
 - 设置项：`selectionToolbar`（默认开，见 2.5）。
 - 改动：`view.rs`（overlay 渲染与几何）、`format.rs`（动作复用）、测试（模拟选区后工具栏出现/点击后文本变化）。
+- 落地：基于上一帧 `row_layouts` 计算选区首行/末列窗口坐标（选区签名变化时额外补一帧修正位置），浮层按钮 B/I/S/`</>`/H/链接 复用 `format.rs` 动作且 `stop_propagation` 不抢焦点；非聚焦/只读/折叠选区/表格选区不显示；当前仅单行选区显示（多行工具栏待补）；gpui 集成测试覆盖出现、点击加粗、折叠后隐藏。
 
-#### 2.3 代码块 Wrap 切换 + 行号（1d）
+#### 2.3 代码块 Wrap 切换 + 行号（1d）— ✅ 已完成（2026-12-17）
 
 - 代码块卡片头部增加按钮（现 `view.rs:6934-6947` 修改语言徽章旁）：
   - `自动换行` toggle：每块状态 `HashSet<usize>`/按块 key，类似 `copied_code_blocks`（切文档/重排时清理策略复用）。
@@ -177,6 +178,7 @@ flowchart LR
   - 补 `docs/markdown-showcase.md:97-120` 所称「Wrap」行为与实现一致。
 - 行号：按块开关，左侧 gutter 行号列（复用代码块高亮行结构）；设置项 `codeLineNumbers` 默认关。
 - 顺带把语言徽章做成可点击下拉（对齐 Winc `code.rs:37-50`），选择后改写围栏语言并保持撤销栈一致。
+- 落地：卡片右上角延迟显示「换行」「行号」按块 toggle（开启后按钮常显/高亮，切文档清空）；wrap 态取消横向滚动并让文本按宽度折行，行号态渲染右侧对齐 gutter 与等宽代码行（行号 + 换行可叠加）；语言徽章 `RUST ▾` 点击弹 `PopupMenu`（21 种常用语言 + 纯文本），改写围栏首行且保留光标/选区、单步撤销；测试覆盖长行换行高度增长、行号开关、语言改写与清空。
 
 #### 2.4 标题折叠（1.5–2d，可移入 Phase 3 与虚拟块一起做）
 

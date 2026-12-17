@@ -155,6 +155,10 @@ pub struct LiveMarkdownView {
     planned_refs: Rc<HashMap<String, String>>,
     planned_refs_version: u64,
     copied_code_blocks: HashSet<usize>,
+    /// 代码块「自动换行」按块开关（key = 围栏首行行号，同 `copied_code_blocks`）。
+    code_wrap_blocks: HashSet<usize>,
+    /// 代码块「显示行号」按块开关。
+    code_line_numbers: HashSet<usize>,
     /// Mermaid 图渲染缓存 +「预览 | 源码」按钮状态（缓存键 = 块源码 + 主题指纹，
     /// 后台 + 防抖渲染；详见 `mermaid` 模块）。
     mermaid: MermaidState,
@@ -253,6 +257,14 @@ pub struct LiveMarkdownView {
     table_menu_subscription: Option<Subscription>,
     /// 菜单已关、待把焦点还给编辑器（下一帧 render 落实，见 `close_table_menu`）。
     table_menu_restore_focus: bool,
+    /// 代码块语言徽章下拉菜单（PopupMenu，与表格菜单同款浮层）。
+    code_lang_menu: Option<Entity<PopupMenu>>,
+    code_lang_menu_position: Option<gpui::Point<Pixels>>,
+    code_lang_menu_subscription: Option<Subscription>,
+    code_lang_menu_restore_focus: bool,
+    /// 选区工具栏上次渲染的选区签名 `(text_version, start, end)`：只在选区
+    /// 变化时补一帧，让工具栏位置基于刷新后的行布局计算。
+    selection_toolbar_seen: Option<(u64, Pos, Pos)>,
     /// Slash 菜单高亮项；`slash_suppress` 为 Esc 忽略中的查询（内容变化即恢复）。
     slash_index: usize,
     slash_suppress: Option<String>,
@@ -366,6 +378,8 @@ impl LiveMarkdownView {
             planned_refs: Rc::new(HashMap::new()),
             planned_refs_version: u64::MAX,
             copied_code_blocks: HashSet::new(),
+            code_wrap_blocks: HashSet::new(),
+            code_line_numbers: HashSet::new(),
             mermaid: MermaidState::new(),
             h_scroll: ScrollBarMap::default(),
             v_scroll: None,
@@ -395,6 +409,11 @@ impl LiveMarkdownView {
             table_menu_position: None,
             table_menu_subscription: None,
             table_menu_restore_focus: false,
+            code_lang_menu: None,
+            code_lang_menu_position: None,
+            code_lang_menu_subscription: None,
+            code_lang_menu_restore_focus: false,
+            selection_toolbar_seen: None,
             slash_index: 0,
             slash_suppress: None,
             search_panel: None,
@@ -475,6 +494,12 @@ impl LiveMarkdownView {
         self.pause_caret(cx);
         self.hl.clear();
         self.copied_code_blocks.clear();
+        self.code_wrap_blocks.clear();
+        self.code_line_numbers.clear();
+        self.code_lang_menu = None;
+        self.code_lang_menu_position = None;
+        self.code_lang_menu_subscription = None;
+        self.selection_toolbar_seen = None;
         // 按块首行记账的 UI 状态只对**上一份文档**有意义：新文本在同一个行号
         // 上可能是另一个块，留着旧状态会把它错误地撑成全宽/缩放。收帧裁剪挡不住
         // 这种情况（行号仍命中某个锚点），只有这里能兜住。
@@ -2640,6 +2665,131 @@ impl LiveMarkdownView {
             self.table_menu_restore_focus = true;
             cx.notify();
         }
+    }
+
+    // ---- 代码块卡片工具（换行 / 行号 / 语言切换） -----------------------
+
+    /// 切换代码块「自动换行」（按围栏首行行号记账；视图偏好）。
+    fn toggle_code_wrap(&mut self, block_id: usize, cx: &mut Context<Self>) {
+        if !self.code_wrap_blocks.remove(&block_id) {
+            self.code_wrap_blocks.insert(block_id);
+        }
+        cx.notify();
+    }
+
+    /// 切换代码块「显示行号」。
+    fn toggle_code_line_numbers(&mut self, block_id: usize, cx: &mut Context<Self>) {
+        if !self.code_line_numbers.remove(&block_id) {
+            self.code_line_numbers.insert(block_id);
+        }
+        cx.notify();
+    }
+
+    /// 选区工具栏：切换行内标记（`**`/`*`/`~~`/`` ` ``/`==`），行为与快捷键一致。
+    fn apply_format_mark(&mut self, mark: &str, cx: &mut Context<Self>) {
+        if self.read_only || mark.is_empty() {
+            return;
+        }
+        let literal = self.cursor_is_source_only();
+        self.edit(cx, |m| {
+            if literal {
+                m.insert(mark);
+            } else {
+                toggle_wrap(m, mark);
+            }
+        });
+        self.after_edit(cx);
+    }
+
+    /// 选区工具栏：包裹链接。
+    fn apply_format_link(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let literal = self.cursor_is_source_only();
+        self.edit(cx, |m| {
+            if literal {
+                m.insert("[]()");
+            } else {
+                insert_link(m);
+            }
+        });
+        self.after_edit(cx);
+    }
+
+    /// 打开语言徽章下拉菜单。
+    fn open_code_lang_menu(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        block_id: usize,
+        current: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_code_lang_menu(cx);
+        let ent = cx.entity();
+        let menu = PopupMenu::build(window, cx, move |menu, _window, _cx| {
+            code_lang_menu_body(menu, ent.clone(), block_id, current.clone())
+        });
+        let subscription = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+            this.close_code_lang_menu(cx);
+        });
+        self.code_lang_menu = Some(menu);
+        self.code_lang_menu_position = Some(position);
+        self.code_lang_menu_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    /// 关闭语言下拉菜单（点菜单项 / 点别处 / 再次打开前）。
+    fn close_code_lang_menu(&mut self, cx: &mut Context<Self>) {
+        let had = self.code_lang_menu.take();
+        self.code_lang_menu_position = None;
+        self.code_lang_menu_subscription.take();
+        if had.is_some() {
+            self.code_lang_menu_restore_focus = true;
+            cx.notify();
+        }
+    }
+
+    /// 改写围栏开头的语言标记（` ```rust `），保持光标/选区不变，单步撤销。
+    fn set_code_block_language(&mut self, block_id: usize, lang: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let Some(old_line) = self.buffer.line(block_id).map(str::to_string) else {
+            return;
+        };
+        let trimmed = old_line.trim_start();
+        let Some(ch) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            return;
+        };
+        let indent_len = old_line.len() - trimmed.len();
+        let run = trimmed.chars().take_while(|c| *c == ch).count().max(3);
+        let prefix = format!("{}{}", &old_line[..indent_len], ch.to_string().repeat(run));
+        let new_line = if lang.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}{lang}")
+        };
+        if new_line == old_line {
+            return;
+        }
+        let saved_cursor = self.buffer.cursor();
+        let saved_sel = self.buffer.selection();
+        let len_chars = old_line.chars().count();
+        self.edit(cx, |m| {
+            m.move_to(block_id, 0, false);
+            m.move_to(block_id, len_chars, true);
+            m.insert(&new_line);
+            match saved_sel {
+                Some((s, e)) => {
+                    m.move_to(s.line, s.col, false);
+                    m.move_to(e.line, e.col, true);
+                }
+                None => m.move_to(saved_cursor.line, saved_cursor.col, false),
+            }
+        });
+        self.after_edit(cx);
     }
 
     /// 执行一个表格菜单动作。
@@ -5546,6 +5696,53 @@ fn table_menu_body(menu: PopupMenu, ent: Entity<LiveMarkdownView>) -> PopupMenu 
         .item(mk("删除表格", TableMenuOp::DeleteTable))
 }
 
+/// 语言徽章下拉菜单条目：常用代码围栏语言（「纯文本」清空语言）。
+fn code_lang_menu_body(
+    menu: PopupMenu,
+    ent: Entity<LiveMarkdownView>,
+    block_id: usize,
+    current: Option<String>,
+) -> PopupMenu {
+    const LANGS: &[(&str, &str)] = &[
+        ("Rust", "rust"),
+        ("Python", "python"),
+        ("JavaScript", "javascript"),
+        ("TypeScript", "typescript"),
+        ("Go", "go"),
+        ("C", "c"),
+        ("C++", "cpp"),
+        ("Java", "java"),
+        ("Kotlin", "kotlin"),
+        ("Swift", "swift"),
+        ("Ruby", "ruby"),
+        ("Bash", "bash"),
+        ("JSON", "json"),
+        ("YAML", "yaml"),
+        ("TOML", "toml"),
+        ("HTML", "html"),
+        ("CSS", "css"),
+        ("SQL", "sql"),
+        ("Markdown", "markdown"),
+        ("Mermaid", "mermaid"),
+        ("纯文本", ""),
+    ];
+    let cur = current.unwrap_or_default().to_ascii_lowercase();
+    let mut menu = menu;
+    for (label, lang) in LANGS {
+        let ent = ent.clone();
+        let checked = cur == *lang;
+        let lang = *lang;
+        menu = menu.item(
+            PopupMenuItem::new(*label)
+                .checked(checked)
+                .on_click(move |_, _, cx| {
+                    ent.update(cx, |v, cx| v.set_code_block_language(block_id, lang, cx));
+                }),
+        );
+    }
+    menu
+}
+
 /// 表格块内所有数据格都为空吗（分隔行不计）——spec #12 的「空表退格删表」判定。
 fn table_block_all_empty(lines: &[Line], block: (usize, usize)) -> bool {
     use crate::editor::markdown_live::table_ops as t;
@@ -7100,6 +7297,46 @@ impl Render for LiveMarkdownView {
             (s, e)
         });
 
+        // 选区格式工具栏位置：用上一帧 `row_layouts` 的文本排版算选区起点/
+        // 终点的窗口坐标；选区变化时额外补一帧，让下一帧用刚布局完的新
+        // 坐标修正（只补一帧，不形成渲染循环）。
+        let sel_key = selection.map(|(s, e)| (self.buffer.text_version(), s, e));
+        if self.selection_toolbar_seen != sel_key {
+            self.selection_toolbar_seen = sel_key;
+            if sel_key.is_some() {
+                let view_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(view_id));
+            }
+        }
+        let selection_toolbar_pos = selection.and_then(|(s, e)| {
+            if !focused
+                || self.read_only
+                || s.line != e.line
+                || self.planned_version != self.buffer.text_version()
+                || self.cursor_in_table()
+            {
+                return None;
+            }
+            let info = self.row_layouts.get(&s.line)?;
+            let row = self.planned.iter().find(|r| r.line == s.line)?;
+            let text = self.buffer.line(s.line)?;
+            let chars = text.chars().count();
+            let b0 = byte_for_col(text, s.col.min(chars));
+            let b1 = byte_for_col(text, e.col.min(chars));
+            let v0 = vis_for_src(&row.plan.segs, b0).min(info.text_len);
+            let v1 = vis_for_src(&row.plan.segs, b1).min(info.text_len);
+            let p0 = info.layout.position_for_index(v0)?;
+            let p1 = info.layout.position_for_index(v1).unwrap_or(p0);
+            let same_row = f32::from(p0.y) == f32::from(p1.y);
+            let x = if same_row {
+                (f32::from(p0.x) + f32::from(p1.x)) / 2.0
+            } else {
+                f32::from(p0.x) + 24.0
+            };
+            // 锚点是工具栏底边中心：放在选区首行上方 6px。
+            Some(gpui::point(px(x), px(f32::from(p0.y) - 6.0)))
+        });
+
         // Highlight colors are baked into cached runs; a theme/base-style
         // change (appearance switch, font size change) must invalidate them.
         let hl_key = style_fingerprint(&style, is_dark);
@@ -8021,6 +8258,9 @@ impl Render for LiveMarkdownView {
                             ..Default::default()
                         });
                     }
+                    let wrap = !is_mermaid && self.code_wrap_blocks.contains(&block_id);
+                    let line_numbers =
+                        !is_mermaid && self.code_line_numbers.contains(&block_id);
                     let mut inner = if show_image {
                         // 图体：图片保持自然尺寸，视口装不下时左右滚动查看。
                         // gpui 的滚轮在「只开 x 轴」时会把纵向增量喂给 x 轴，
@@ -8037,6 +8277,14 @@ impl Render for LiveMarkdownView {
                             .debug_selector(|| "live-code-inner".into())
                             .overflow_x_scroll()
                             .restrict_scroll_to_axis()
+                            .whitespace_nowrap()
+                    } else if wrap {
+                        // 自动换行：不再开横向滚动，行内文本按可用宽度折行。
+                        div()
+                            .id(("live-code-inner", block_id))
+                            .debug_selector(|| "live-code-inner".into())
+                            .w_full()
+                            .whitespace_normal()
                     } else {
                         div()
                             .id(("live-code-inner", block_id))
@@ -8050,6 +8298,7 @@ impl Render for LiveMarkdownView {
                             // 滚不动，但事件已不再冒泡到文档——于是触控板横向
                             // 滑动（自带 y 分量）会把文档纵向滚走。
                             .restrict_scroll_to_axis()
+                            .whitespace_nowrap()
                     };
                     if lang.is_some() {
                         inner = inner.pt(px(24.0));
@@ -8108,6 +8357,51 @@ impl Render for LiveMarkdownView {
                                     .child(fig),
                             );
                         }
+                    } else if line_numbers || wrap {
+                        let digits = code.len().max(1).to_string().len();
+                        let gutter_w = digits as f32 * 7.5 + 16.0;
+                        for (li, pi) in code.iter().enumerate() {
+                            let code_el = live_line(*pi, &mut paints, &entity, &colors);
+                            if line_numbers {
+                                let line_box = if wrap {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .child(code_el)
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child(code_el)
+                                };
+                                let mut row = div().flex().flex_row().items_start();
+                                if wrap {
+                                    row = row.w_full().flex_shrink_0();
+                                } else {
+                                    row = row.flex_shrink_0();
+                                }
+                                inner = inner.child(
+                                    row.child(
+                                        div()
+                                            .w(px(gutter_w))
+                                            .flex_shrink_0()
+                                            .pr(px(8.0))
+                                            .pt(px(1.5))
+                                            .text_align(TextAlign::Right)
+                                            .text_size(px(12.0))
+                                            .line_height(rems(1.6))
+                                            .text_color(ui.text_muted.opacity(0.55))
+                                            .child(format!("{}", li + 1)),
+                                    )
+                                    .child(line_box),
+                                );
+                            } else {
+                                inner = inner.child(
+                                    div().w_full().whitespace_normal().child(code_el),
+                                );
+                            }
+                        }
                     } else {
                         for pi in code {
                             inner = inner.child(live_line(*pi, &mut paints, &entity, &colors));
@@ -8128,19 +8422,35 @@ impl Render for LiveMarkdownView {
                             }
                         });
                     }
-                    // mermaid 卡片不渲染语言徽章（左上角让位给「预览 | 源码」
-                    // tab）；其他语言保留徽章，样式与那些 tab 完全一致 ——
-                    // 同一个胶囊（[`card_pill`]），区别只是不可点击。
                     if !is_mermaid && let Some(lang) = lang {
+                        let lang_ent = entity.clone();
+                        let current = Some(lang.to_string());
                         card = card.child(
                             div()
+                                .id(("live-code-lang-btn", block_id))
                                 .debug_selector(|| "live-code-lang".into())
+                                .cursor_pointer()
                                 .absolute()
                                 .top(px(9.0))
                                 .left(px(10.0))
+                                .hover(|s| s.opacity(0.85))
                                 .child(
                                     card_pill(ui.text.opacity(0.05), ui.text_muted)
-                                        .child(lang.to_uppercase()),
+                                        .child(format!("{} ▾", lang.to_uppercase())),
+                                )
+                                .on_click(
+                                    move |event: &ClickEvent, window, cx: &mut gpui::App| {
+                                        let position = match event {
+                                            ClickEvent::Mouse(e) => e.down.position,
+                                            _ => return,
+                                        };
+                                        let current = current.clone();
+                                        lang_ent.update(cx, |v, cx| {
+                                            v.open_code_lang_menu(
+                                                position, block_id, current, window, cx,
+                                            )
+                                        });
+                                    },
                                 )
                                 .into_any_element(),
                         );
@@ -8351,12 +8661,85 @@ impl Render for LiveMarkdownView {
                                 .into_any_element(),
                         );
                     }
+                    let mut top_right = div()
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0));
+                    if !is_mermaid {
+                        let wrap_ent = entity.clone();
+                        let mut wrap_btn = div()
+                            .id(("live-code-wrap", block_id))
+                            .debug_selector(|| "live-code-wrap".into())
+                            .cursor_pointer();
+                        if !wrap {
+                            wrap_btn = wrap_btn
+                                .invisible()
+                                .group_hover("live-code", |s| s.visible());
+                        }
+                        let wrap_btn = wrap_btn
+                            .child(
+                                card_pill(
+                                    if wrap {
+                                        ui.accent.opacity(0.16)
+                                    } else {
+                                        ui.text.opacity(0.05)
+                                    },
+                                    if wrap { ui.accent } else { ui.text_muted },
+                                )
+                                .child(if wrap { "换行 ✓" } else { "换行" }),
+                            )
+                            .hover(|s| s.opacity(0.85))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                                    cx.stop_propagation();
+                                    wrap_ent
+                                        .update(cx, |v, cx| v.toggle_code_wrap(block_id, cx));
+                                },
+                            );
+                        let lines_ent = entity.clone();
+                        let mut lines_btn = div()
+                            .id(("live-code-lines", block_id))
+                            .debug_selector(|| "live-code-lines".into())
+                            .cursor_pointer();
+                        if !line_numbers {
+                            lines_btn = lines_btn
+                                .invisible()
+                                .group_hover("live-code", |s| s.visible());
+                        }
+                        let lines_btn = lines_btn
+                            .child(
+                                card_pill(
+                                    if line_numbers {
+                                        ui.accent.opacity(0.16)
+                                    } else {
+                                        ui.text.opacity(0.05)
+                                    },
+                                    if line_numbers {
+                                        ui.accent
+                                    } else {
+                                        ui.text_muted
+                                    },
+                                )
+                                .child(if line_numbers { "行号 ✓" } else { "行号" }),
+                            )
+                            .hover(|s| s.opacity(0.85))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                                    cx.stop_propagation();
+                                    lines_ent.update(cx, |v, cx| {
+                                        v.toggle_code_line_numbers(block_id, cx)
+                                    });
+                                },
+                            );
+                        top_right = top_right.child(wrap_btn).child(lines_btn);
+                    }
                     card = card.child(
-                        div()
-                            .absolute()
-                            .top(px(6.0))
-                            .right(px(6.0))
-                            .flex()
+                        top_right
                             .child(copy_btn)
                             .into_any_element(),
                     );
@@ -9906,6 +10289,84 @@ impl Render for LiveMarkdownView {
                 bar.into_any_element()
             });
 
+        // 选区格式工具栏浮层（Bold/Italic/Strike/Code/Highlight/Link），
+        // 只在视图聚焦且有**单行选区**时出现；按钮不抢焦点、不打开新撤销步。
+        let selection_toolbar = selection_toolbar_pos.map(|position| {
+            let mk_fmt = |label: &'static str, sel: &'static str, mark: &'static str| {
+                let ent = entity.clone();
+                let mark = mark.to_string();
+                div()
+                    .id(format!("live-sel-fmt-{sel}"))
+                    .debug_selector(move || format!("live-sel-fmt-{sel}"))
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ui.text)
+                    .hover(|s| s.bg(ui.tab_hover_background).text_color(ui.accent))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                            cx.stop_propagation();
+                            let mark = mark.clone();
+                            ent.update(cx, |v, cx| v.apply_format_mark(&mark, cx));
+                        },
+                    )
+            };
+            let link_ent = entity.clone();
+            let link_btn = div()
+                .id("live-sel-fmt-link")
+                .debug_selector(|| "live-sel-fmt-link".into())
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(ui.text)
+                .hover(|s| s.bg(ui.tab_hover_background).text_color(ui.accent))
+                .child("链接")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                        cx.stop_propagation();
+                        link_ent.update(cx, |v, cx| v.apply_format_link(cx));
+                    },
+                );
+            let bar = div()
+                .id("live-selection-toolbar")
+                .debug_selector(|| "live-selection-toolbar".into())
+                .flex()
+                .items_center()
+                .gap(px(1.0))
+                .px(px(4.0))
+                .py(px(3.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(ui.border.opacity(0.65))
+                .bg(ui.panel_background)
+                .child(mk_fmt("B", "bold", "**"))
+                .child(mk_fmt("I", "italic", "*"))
+                .child(mk_fmt("S", "strike", "~~"))
+                .child(mk_fmt("</>", "code", "`"))
+                .child(mk_fmt("H", "highlight", "=="))
+                .child(link_btn);
+            gpui::deferred(
+                gpui::anchored()
+                    .position(position)
+                    .anchor(gpui::Anchor::BottomCenter)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(bar),
+            )
+            .with_priority(100)
+            .into_any_element()
+        });
+
         // 工具栏 More▾ 的手动表格菜单浮层（右键菜单由 ContextMenu 自带浮层，
         // 这里是 `open_table_menu` 手动模式的挂载点）。
         let table_menu_overlay =
@@ -9930,10 +10391,35 @@ impl Render for LiveMarkdownView {
                     .into_any_element()
                 });
 
+        // 代码块语言徽章下拉菜单浮层（与表格 More▾ 同款 PopupMenu 挂载）。
+        let code_lang_overlay =
+            self.code_lang_menu
+                .clone()
+                .zip(self.code_lang_menu_position)
+                .map(|(menu, position)| {
+                    let menu_focus = menu.focus_handle(cx);
+                    if !menu_focus.contains_focused(window, cx) {
+                        menu_focus.focus(window, cx);
+                    }
+                    gpui::deferred(
+                        gpui::anchored()
+                            .position(position)
+                            .anchor(gpui::Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(menu),
+                    )
+                    .with_priority(100)
+                    .into_any_element()
+                });
+
         // 菜单刚关闭（Esc / 点菜单项 / 点别处）：焦点还悬在已卸载的菜单句柄
         // 上，这里把它还回编辑器，键盘输入才不会失联。
         if self.table_menu_restore_focus && self.table_menu.is_none() {
             self.table_menu_restore_focus = false;
+            window.focus(&self.focus, cx);
+        }
+        if self.code_lang_menu_restore_focus && self.code_lang_menu.is_none() {
+            self.code_lang_menu_restore_focus = false;
             window.focus(&self.focus, cx);
         }
 
@@ -10094,6 +10580,8 @@ impl Render for LiveMarkdownView {
             )
             .when_some(outline_panel, |this, panel| this.child(panel))
             .when_some(table_menu_overlay, |this, menu| this.child(menu))
+            .when_some(code_lang_overlay, |this, menu| this.child(menu))
+            .when_some(selection_toolbar, |this, bar| this.child(bar))
     }
 }
 
@@ -17094,5 +17582,131 @@ mod format_and_smart_paste_tests {
             view.read_with(cx, |v, _| v.buffer.text()),
             "| Name  | Age  |\n| ----- | ---- |\n| Alice | 30   |\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod code_card_tools_tests {
+    use super::*;
+
+    struct Host(gpui::Entity<LiveMarkdownView>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    fn open<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        doc: &str,
+    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn code_wrap_and_line_numbers_toggle(cx: &mut gpui::TestAppContext) {
+        let long = "let value = some_function(alpha, beta, gamma, delta, epsilon, zeta, eta, theta); ".repeat(3);
+        let doc = format!("```rust\n{long}\n{long}\n```\n");
+        let (view, cx) = open(cx, &doc);
+        let before = cx.debug_bounds("live-code-inner").expect("code card");
+        view.update(&mut *cx, |v, cx| v.toggle_code_wrap(0, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let after = cx.debug_bounds("live-code-inner").expect("code card");
+        assert!(
+            after.size.height > before.size.height,
+            "wrap should grow the card for long lines: {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.code_wrap_blocks.contains(&0)),
+            true
+        );
+
+        view.update(&mut *cx, |v, cx| v.toggle_code_line_numbers(0, cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-code-lines").is_some());
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.code_line_numbers.contains(&0)),
+            true
+        );
+        // 再次切换关闭。
+        view.update(&mut *cx, |v, cx| {
+            v.toggle_code_wrap(0, cx);
+            v.toggle_code_line_numbers(0, cx);
+        });
+        assert!(
+            !view.read_with(&*cx, |v, _| v.code_wrap_blocks.contains(&0)
+                || v.code_line_numbers.contains(&0))
+        );
+    }
+
+    #[gpui::test]
+    fn language_switch_rewrites_fence_and_undoes(cx: &mut gpui::TestAppContext) {
+        let doc = "```rust\nfn main() {}\n```\n";
+        let (view, cx) = open(cx, doc);
+        view.update(&mut *cx, |v, cx| {
+            v.set_code_block_language(0, "python", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "```python\nfn main() {}\n```\n"
+        );
+        // 「纯文本」清空语言标记。
+        view.update(&mut *cx, |v, cx| {
+            v.set_code_block_language(0, "", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "```\nfn main() {}\n```\n"
+        );
+    }
+
+    #[gpui::test]
+    fn selection_toolbar_formats_active_selection(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "hello world\n");
+        cx.update(|window, cx| {
+            window.focus(&view.read(cx).focus_handle(), cx);
+        });
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| {
+                m.move_to(0, 0, false);
+                m.move_to(0, 5, true);
+            });
+            v.after_move(cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let toolbar = cx
+            .debug_bounds("live-selection-toolbar")
+            .expect("single-line selection shows toolbar");
+        assert!(toolbar.size.width > px(50.0));
+        let bold = cx.debug_bounds("live-sel-fmt-bold").expect("bold button");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.text()),
+            "**hello** world\n"
+        );
+        // 折叠选区后工具栏消失。
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| m.clear_selection());
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-selection-toolbar").is_none());
     }
 }

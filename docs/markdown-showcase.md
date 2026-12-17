@@ -94,7 +94,7 @@
 
 ## 5. 代码块 Code Blocks
 
-> 卡片化：`rounded 8 / border 0.2 / bg editor_background / padding 14-16 / 13.5px 1.6 行高`。顶部左侧为语言徽标 `pill 10px 600`，右上角为 `复制` 按钮（`group-hover` 可见，`shadow_sm`；点击后 2s 内显示 `✓` 反馈）。Wrap/NoWrap 自动换行切换尚未实现（规划中，见 `docs/DESIGN_MARKDOWN_LIVE_IMPROVEMENT.md` Phase 2），超长行在源码态/卡片内横向滚动。
+> 卡片化：`rounded 8 / border 0.2 / bg editor_background / padding 14-16 / 13.5px 1.6 行高`。顶部左侧为语言徽标 `pill 10px 600`（可点击弹出语言下拉切换围栏语言），右上角 hover 可见 `换行` / `行号` / `复制` 按钮（点击后 2s 内显示 `✓` 反馈）。`换行` 按块切换软换行与横向滚动，`行号` 按块显示左侧行号 gutter，三者状态跨主题/编辑保持。超长行默认横向滚动。
 
 ### 5.1 带语言的围栏代码块
 
@@ -463,7 +463,7 @@ flowchart TD
 1. 标题悬停出现 `#`（仅视觉，不可点击），H1/H2 底线 `border 0.22` 淡
 2. 普通引用 vs 5 种 Callout 彩色卡片（NOTE/TIP/IMPORTANT/WARNING/CAUTION）区分明显
 3. 任务列表：空心/实心勾选框 + 已完成删除线
-4. 代码块：语言 pill、`复制 → ✓` 2s 反馈（Wrap 切换尚未实现，超长行横向滚动）
+4. 代码块：语言 pill 点击弹出语言下拉并改写围栏语言；hover 出现 `换行`/`行号`/`复制` 按钮，换行/行号按块切换，`复制 → ✓` 2s 反馈；`Cmd+Shift+X/H/E` 行内格式快捷键与选中文字后出现的格式工具栏（B/I/S/`</>`/H/链接）
 5. 表格：横向滚动、斑马纹、单元格 `14px`
 6. 链接：只读点击/Cmd+Click 触发；外链走系统浏览器，站内锚点滚动跳转，相对路径/wikilink 打开本地文件，危险协议被拒
 7. 图片：本地 `icon.png` 真图、远程占位、点击外部打开
