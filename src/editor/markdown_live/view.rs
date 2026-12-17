@@ -4384,6 +4384,115 @@ impl LiveMarkdownView {
         cx.notify();
     }
 
+    // ---- `[TOC]` 目录卡片（光标进入该行即 reveal 回 `[TOC]` 源码） --------
+
+    fn toc_card(
+        &self,
+        outline: &[(usize, u8, String)],
+        toc_line: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let ui = cx.theme().ui;
+        let mut card = div()
+            .id(("live-toc", toc_line))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(ui.border.opacity(0.5))
+            .bg(ui.panel_background)
+            .px(px(14.))
+            .py(px(10.))
+            .text_size(px(13.5))
+            .line_height(rems(1.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if e.modifiers.platform {
+                        return;
+                    }
+                    window.focus(&this.focus, cx);
+                    this.edit_no_scroll(cx, |m| m.move_to(toc_line, 0, false));
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .pb(px(4.))
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ui.text_muted)
+                    .child("目录"),
+            );
+        if outline.is_empty() {
+            return card
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(ui.text_muted)
+                        .child("（暂无标题）"),
+                )
+                .into_any_element();
+        }
+        for (target_line, level, title) in outline {
+            let target = *target_line;
+            let lvl = (*level).clamp(1, 6);
+            let indent = px(((lvl - 1) as f32) * 14.0);
+            let size = match lvl {
+                1 => 15.0,
+                2 => 14.0,
+                3 => 13.5,
+                _ => 13.0,
+            };
+            let color = match lvl {
+                1 | 2 => ui.text,
+                3 => ui.text.opacity(0.86),
+                _ => ui.text_muted,
+            };
+            let weight = if lvl <= 2 {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::NORMAL
+            };
+            let row = div()
+                .id(SharedString::from(format!(
+                    "live-toc-item-{toc_line}-{target}"
+                )))
+                .w_full()
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .pl(indent)
+                .pr(px(4.))
+                .py(px(2.))
+                .cursor_pointer()
+                .hover(|s| s.bg(ui.tab_hover_background))
+                .text_size(px(size))
+                .font_weight(weight)
+                .text_color(color)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        if e.modifiers.platform {
+                            return;
+                        }
+                        window.focus(&this.focus, cx);
+                        this.jump_to_line(target, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(title.clone());
+            card = card.child(row);
+        }
+        card.into_any_element()
+    }
+
     /// 给 HTML 子块套一层「点击把光标落到对应源行」的外壳（进入源码态）。
     fn html_clickable_block(
         &self,
@@ -5215,6 +5324,25 @@ fn outline_entries(rows: &[Rc<PlannedRow>]) -> Vec<(usize, u8, String)> {
     out
 }
 
+/// `[TOC]` 单独成段（大小写不敏感，允许首尾空白）。
+fn is_toc_line(src: &str) -> bool {
+    src.trim().eq_ignore_ascii_case("[toc]")
+}
+
+/// YAML 单行 `key: value`：第一个后跟空白/行尾的冒号分隔；没有则返回 None
+/// （数组项 / 缩进续行由调用方按原样值行展示）。
+fn front_matter_kv(line: &str) -> Option<(&str, &str)> {
+    for (i, ch) in line.char_indices() {
+        if ch == ':' {
+            let rest = &line[i + 1..];
+            if rest.is_empty() || rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+                return Some((line[..i].trim(), rest.trim()));
+            }
+        }
+    }
+    None
+}
+
 /// Outline display title: single line, max 42 chars.
 fn outline_title(visible: &str) -> String {
     let one = visible.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -6005,6 +6133,9 @@ pub(crate) enum Group {
     /// Consecutive raw-HTML rows (`Block::Html`): rendered as rich HTML when
     /// not revealed, or as a run of source lines when the block is revealed.
     Html(Vec<usize>),
+    /// Contiguous YAML front-matter rows (`Block::FrontMatter`): rendered as
+    /// an aligned key/value card when not revealed, source lines otherwise.
+    FrontMatter(Vec<usize>),
 }
 
 /// Document-shape geometry derived from the plan: everything the render loop
@@ -6132,6 +6263,15 @@ impl PlanGeometry {
                     }
                     groups.push(Group::Html(v));
                 }
+                Block::FrontMatter => {
+                    let mut v = vec![i];
+                    i += 1;
+                    while i < rows.len() && matches!(rows[i].block, Block::FrontMatter) {
+                        v.push(i);
+                        i += 1;
+                    }
+                    groups.push(Group::FrontMatter(v));
+                }
                 _ => {
                     groups.push(Group::One(i));
                     i += 1;
@@ -6176,7 +6316,7 @@ impl PlanGeometry {
                         *slot = gi;
                     }
                 }
-                Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => {
+                Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => {
                     for pi in v {
                         if let Some(slot) = group_of_row.get_mut(*pi) {
                             *slot = gi;
@@ -6304,7 +6444,7 @@ impl PlanGeometry {
                     .unwrap_or(*open)
                     .max(*open),
             ),
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => {
+            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => {
                 (*v.first().unwrap_or(&0), *v.last().unwrap_or(&0))
             }
         })
@@ -6343,7 +6483,7 @@ impl Group {
         match self {
             Group::One(_) => 1,
             Group::Fence { code, .. } => code.len() + 2,
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => v.len(),
+            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => v.len(),
         }
     }
 
@@ -6365,6 +6505,7 @@ impl Group {
             Group::Table(_) => 6,
             Group::Fence { .. } => 4,
             Group::Html(_) => 4,
+            Group::FrontMatter(_) => 8,
             Group::One(pi) => match rows.get(*pi).map(|r| &r.plan.kind) {
                 Some(RowKind::Heading(_)) => 0,
                 Some(RowKind::Paragraph | RowKind::FootnoteDef) => 1,
@@ -6395,7 +6536,7 @@ impl Group {
                 let b = rows.get(last_pi).map(|r| r.line).unwrap_or(a);
                 (a, b)
             }
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) => {
+            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => {
                 let a = v
                     .first()
                     .and_then(|pi| rows.get(*pi))
@@ -8311,6 +8452,143 @@ impl Render for LiveMarkdownView {
                         row_els.push(block_el.into_any_element());
                     }
                 }
+                Group::FrontMatter(idxs) => {
+                    let first_line = rows[idxs[0]].line;
+                    let last_block_line = rows[*idxs.last().unwrap()].line;
+                    let is_first = first_line == 0;
+                    let is_last = last_block_line == last_line;
+                    let revealed = idxs.iter().any(|pi| rows[*pi].plan.revealed);
+                    if revealed {
+                        // 源码态：原样逐行可编辑（与旧 FrontMatter 行一致）。
+                        let mut src = div().w_full().flex_shrink_0().flex().flex_col();
+                        for &pi in idxs {
+                            if rows[pi].line == cursor.line {
+                                caret_el_ix = Some(row_els.len());
+                            }
+                            src = src.child(live_line(pi, &mut paints, &entity, &colors));
+                        }
+                        self.row_targets.push((first_line, last_block_line));
+                        row_els.push(src.into_any_element());
+                    } else {
+                        // 非编辑态：隐藏 `---` 分隔线，渲染为对齐键值卡片。
+                        let mut entries: Vec<(usize, Option<String>, String)> = Vec::new();
+                        for &pi in idxs {
+                            let line_no = rows[pi].line;
+                            let raw = self.buffer.line(line_no).unwrap_or("");
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+                                continue;
+                            }
+                            match front_matter_kv(raw) {
+                                Some((k, v)) => {
+                                    entries.push((line_no, Some(k.to_string()), v.to_string()))
+                                }
+                                None => entries.push((line_no, None, trimmed.to_string())),
+                            }
+                        }
+                        let key_w = entries
+                            .iter()
+                            .filter_map(|(_, k, _)| k.as_deref())
+                            .map(|k| {
+                                k.chars()
+                                    .map(|c| if c.is_ascii() { 7.4 } else { 13.5 })
+                                    .sum::<f32>()
+                                    + 10.0
+                            })
+                            .fold(44.0f32, f32::max);
+                        let mut card = div()
+                            .id(("live-fm", first_line))
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .my_3()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(ui.border.opacity(0.55))
+                            .bg(ui.panel_background)
+                            .px(px(14.))
+                            .py(px(10.))
+                            .text_size(px(13.5))
+                            .line_height(rems(1.55))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    if e.modifiers.platform {
+                                        return;
+                                    }
+                                    window.focus(&this.focus, cx);
+                                    this.edit_no_scroll(cx, |m| {
+                                        m.move_to(first_line, 0, false)
+                                    });
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            );
+                        if is_first {
+                            card = card.mt_0();
+                        }
+                        if is_last {
+                            card = card.mb_0();
+                        }
+                        if entries.is_empty() {
+                            card = card.child(div().h(px(4.)));
+                        }
+                        for (line_no, key, value) in entries {
+                            let has_key = key.is_some();
+                            let mut row = div()
+                                .id(("live-fm-row", line_no))
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .rounded(px(4.))
+                                .px(px(2.))
+                                .py(px(1.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                        if e.modifiers.platform {
+                                            return;
+                                        }
+                                        window.focus(&this.focus, cx);
+                                        this.edit_no_scroll(cx, |m| {
+                                            m.move_to(line_no, 0, false)
+                                        });
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                );
+                            let key_el = if let Some(k) = key {
+                                div()
+                                    .w(px(key_w))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(colors.accent)
+                                            .child(k),
+                                    )
+                                    .child(div().text_color(colors.dim).child(":"))
+                            } else {
+                                div().w(px(key_w)).flex_shrink_0()
+                            };
+                            let value_color = if has_key { colors.text } else { colors.dim };
+                            row = row.child(key_el).child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(value_color)
+                                    .child(value),
+                            );
+                            card = card.child(row);
+                        }
+                        self.row_targets.push((first_line, last_block_line));
+                        row_els.push(card.into_any_element());
+                    }
+                }
                 Group::Para(idxs) => {
                     // Consecutive paragraphs render as ONE block (preview
                     // parity: joined into a single paragraph there, so no
@@ -8331,8 +8609,17 @@ impl Render for LiveMarkdownView {
                     if is_last {
                         d = d.mb_0();
                     }
+                    let mut toc_outline: Option<Vec<(usize, u8, String)>> = None;
                     for pi in idxs {
                         let src = self.buffer.line(rows[*pi].line).unwrap_or("");
+                        // `[TOC]` 单独成段：非 reveal 态渲染目录卡片；光标进入
+                        // 该行（plan.revealed）自动切回原文 `[TOC]` 可编辑。
+                        if !rows[*pi].plan.revealed && is_toc_line(src) {
+                            let outline = toc_outline
+                                .get_or_insert_with(|| outline_entries(rows.as_slice()));
+                            d = d.child(self.toc_card(outline, rows[*pi].line, cx));
+                            continue;
+                        }
                         // 纯图片行（一张或多张）渲染成图片；含文字的行走文本。
                         match (!rows[*pi].plan.revealed)
                             .then(|| parse_image_line_multi(src))
@@ -16464,6 +16751,91 @@ mod links_and_footnotes_tests {
                 (2, 2, "简介".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn front_matter_helpers_and_toc_detection() {
+        assert_eq!(
+            front_matter_kv("title: DeepTerm"),
+            Some(("title", "DeepTerm"))
+        );
+        assert_eq!(
+            front_matter_kv("url: https://x.dev"),
+            Some(("url", "https://x.dev"))
+        );
+        assert_eq!(front_matter_kv("key:"), Some(("key", "")));
+        assert_eq!(front_matter_kv("  - item"), None);
+        assert_eq!(front_matter_kv("plain line"), None);
+        assert!(is_toc_line("[TOC]"));
+        assert!(is_toc_line("  [toc]  "));
+        assert!(!is_toc_line("[toc] extra"));
+        assert!(!is_toc_line("## [TOC]"));
+    }
+
+    #[test]
+    fn front_matter_plans_as_one_group() {
+        let text = "---\ntitle: DeepTerm\nauthor: Alice\n---\n\nbody\n";
+        let lines = lines_from_text(text);
+        let rows: Vec<Rc<PlannedRow>> = plan_document(&lines, Reveal::default())
+            .into_iter()
+            .map(Rc::new)
+            .collect();
+        let geo = PlanGeometry::build_owned(&rows, &lines);
+        let mut fm = None;
+        for gi in 0..geo.group_count() {
+            if let Some(Group::FrontMatter(idxs)) = geo.group_at(gi) {
+                fm = Some(idxs.clone());
+            }
+        }
+        let idxs = fm.expect("front matter group");
+        assert_eq!(idxs.len(), 4);
+        assert!(idxs.iter().all(|pi| matches!(rows[*pi].block, Block::FrontMatter)));
+    }
+
+    #[gpui::test]
+    fn frontmatter_and_toc_render_without_panicking(cx: &mut gpui::TestAppContext) {
+        struct Host(gpui::Entity<LiveMarkdownView>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.0.clone()
+            }
+        }
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let text = "---\ntitle: DeepTerm\nauthor: Alice\nversion: 0.1.3\n---\n\n# Heading One\n\n## Sub Heading\n\n[TOC]\n\nTail paragraph\n";
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(text, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        // 光标在末尾：front matter 与 [TOC] 都处于非编辑渲染态。
+        view.update(cx, |v, cx| {
+            v.edit_no_scroll(cx, |m| m.move_to(12, 0, false));
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        // 光标进入 [TOC] 行 → reveal 原文可编辑。
+        view.update(cx, |v, cx| {
+            v.edit_no_scroll(cx, |m| m.move_to(10, 0, false));
+        });
+        cx.refresh().unwrap();
+        // 光标进入 front matter 任一行 → 整块 reveal 源码。
+        view.update(cx, |v, cx| {
+            v.edit_no_scroll(cx, |m| m.move_to(1, 0, false));
+        });
+        cx.refresh().unwrap();
+        let revealed: Vec<usize> = view.update(cx, |v, cx| {
+            v.planned_rows(true)
+                .iter()
+                .filter(|r| r.plan.revealed)
+                .map(|r| r.line)
+                .collect()
+        });
+        assert!(revealed.contains(&0) && revealed.contains(&4));
     }
 
     #[gpui::test]
