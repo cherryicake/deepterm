@@ -40,15 +40,17 @@ use crate::editor::markdown_live::element::{
     runs_for_row,
 };
 use crate::editor::markdown_live::highlight::HighlightCache;
+use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
 use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
 use crate::editor::markdown_live::images::{assets_dir, format_extension, unique_file_name};
 use crate::editor::markdown_live::inline;
 use crate::editor::markdown_live::interactions::{
     OrderedCounter, SLASH_COMMANDS, backspace_marker, cell_content_cols, classify_alone,
-    insert_link, line_selection, list_cols, on_enter_block, on_tab, pos_of_offset, slash_items,
-    slash_query_for, table_cell_at, table_cell_bounds, table_goto_cell, table_insert_row_below,
-    table_last_row_line, table_nav, table_row_line, toggle_task, toggle_wrap,
+    line_selection, list_cols, on_enter_block, on_tab, pos_of_offset, slash_items, slash_query_for,
+    table_cell_at, table_cell_bounds, table_goto_cell, table_insert_row_below, table_last_row_line,
+    table_nav, table_row_line, toggle_task,
 };
+use crate::editor::markdown_live::paste;
 use crate::editor::markdown_live::layout::{
     RowKind, byte_for_col, col_for_byte, plan_cell, src_for_vis, vis_for_src,
 };
@@ -4025,9 +4027,35 @@ impl LiveMarkdownView {
                 cx.stop_propagation();
             }
             // Typora 的表格选择快捷键：Cmd/Ctrl+E 选格、Cmd/Ctrl+L 选整行。
+            // 表格外 Cmd/Ctrl+E 切换行内代码（与 Cmd+B/I 同一套 toggle）。
             "e" if platform => {
                 if self.select_table_cell_contents(cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                if !shift && !self.read_only {
+                    let literal = self.cursor_is_source_only();
+                    self.edit(cx, |m| {
+                        if literal {
+                            m.insert("`");
+                        } else {
+                            toggle_wrap(m, "`");
+                        }
+                    });
+                    self.after_edit(cx);
+                }
+            }
+            "h" if platform && shift && !alt => {
+                if !self.read_only {
+                    let literal = self.cursor_is_source_only();
+                    self.edit(cx, |m| {
+                        if literal {
+                            m.insert("==");
+                        } else {
+                            toggle_wrap(m, "==");
+                        }
+                    });
+                    self.after_edit(cx);
                 }
             }
             "l" if platform => {
@@ -4112,6 +4140,19 @@ impl LiveMarkdownView {
                 self.copy_selection_or_table_row(cx);
                 cx.stop_propagation();
             }
+            "x" if platform && shift && !alt => {
+                if !self.read_only {
+                    let literal = self.cursor_is_source_only();
+                    self.edit(cx, |m| {
+                        if literal {
+                            m.insert("~~");
+                        } else {
+                            toggle_wrap(m, "~~");
+                        }
+                    });
+                    self.after_edit(cx);
+                }
+            }
             "x" if platform => {
                 if self.read_only {
                     if let Some(t) = self.selected_source_text() {
@@ -4165,7 +4206,17 @@ impl LiveMarkdownView {
                                 self.after_edit(cx);
                                 return;
                             }
-                            self.edit(cx, |m| m.insert(&text));
+                            let transformed = {
+                                let selected = if self.buffer.selection().is_some() {
+                                    self.selected_source_text()
+                                } else {
+                                    None
+                                };
+                                let cur = self.buffer.cursor();
+                                let line = self.buffer.line(cur.line).unwrap_or("");
+                                paste::transform(&text, selected.as_deref(), line)
+                            };
+                            self.edit(cx, |m| m.insert(&transformed));
                             self.after_edit(cx);
                             return;
                         }
@@ -14471,9 +14522,9 @@ mod live_table_regression_tests {
         );
     }
 
-    /// 回归：表格外 Cmd+E 不得吞键（表内才拦截选格）。
+    /// 表格外 Cmd+E 不选整行，而是切换光标词的**行内代码**（表格内仍选格）。
     #[gpui::test]
-    fn live_cmd_e_outside_table_not_consumed(cx: &mut gpui::TestAppContext) {
+    fn live_cmd_e_outside_table_toggles_inline_code(cx: &mut gpui::TestAppContext) {
         const DOC: &str = "第一段\n\n第二段\n";
         let (view, cx) = setup(cx, DOC);
         view.update(cx, |v, cx| {
@@ -14484,12 +14535,19 @@ mod live_table_regression_tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("cmd-e");
         cx.run_until_parked();
-        assert!(
-            view.read_with(cx, |v, _| v.buffer.selection()).is_none(),
-            "表格外 Cmd+E 不得产生整行选区"
+        assert_eq!(
+            view.read_with(cx, |v, _| v.buffer.text()),
+            "`第一段`\n\n第二段\n",
+            "表格外 Cmd+E 应切换当前词的行内代码"
         );
-        let c = view.read_with(cx, |v, _| v.buffer.cursor());
-        assert_eq!((c.line, c.col), (0, 2), "光标不应被移动");
+        // 再按一次撤销代码标记。
+        cx.simulate_keystrokes("cmd-e");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.buffer.text()),
+            "第一段\n\n第二段\n",
+            "再次 Cmd+E 应移除行内代码标记"
+        );
     }
 
     /// 回归（评审发现）：紧邻表格前、只是恰好含 `|` 的段落行不得被表格
@@ -16828,7 +16886,7 @@ mod links_and_footnotes_tests {
             v.edit_no_scroll(cx, |m| m.move_to(1, 0, false));
         });
         cx.refresh().unwrap();
-        let revealed: Vec<usize> = view.update(cx, |v, cx| {
+        let revealed: Vec<usize> = view.update(cx, |v, _cx| {
             v.planned_rows(true)
                 .iter()
                 .filter(|r| r.plan.revealed)
@@ -16936,5 +16994,105 @@ mod links_and_footnotes_tests {
             assert!(v.jump_to_footnote_ref("n", cx));
             assert_eq!(v.buffer.cursor().line, 6);
         });
+    }
+}
+
+#[cfg(test)]
+mod format_and_smart_paste_tests {
+    use super::*;
+
+    struct Host(gpui::Entity<LiveMarkdownView>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    fn open<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        doc: &str,
+    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        cx.update(|window, cx| {
+            window.focus(&view.read(cx).focus_handle(), cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn shortcuts_toggle_code_strike_and_highlight(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "hello world");
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| m.move_to(0, 3, false));
+            v.after_move(cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        for (keys, wrapped) in [
+            ("cmd-shift-x", "~~hello~~ world"),
+            ("cmd-shift-x", "hello world"),
+            ("cmd-e", "`hello` world"),
+            ("cmd-e", "hello world"),
+            ("cmd-shift-h", "==hello== world"),
+            ("cmd-shift-h", "hello world"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            assert_eq!(
+                view.read_with(cx, |v, _| v.buffer.text()),
+                wrapped,
+                "after {keys}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn smart_paste_wraps_selection_url(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "DeepTerm\n");
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| {
+                m.move_to(0, 0, false);
+                m.move_to(0, 8, true);
+            });
+            v.after_move(cx);
+        });
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "https://example.com/docs".to_string(),
+        ));
+        cx.simulate_keystrokes("cmd-v");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.buffer.text()),
+            "[DeepTerm](https://example.com/docs)\n"
+        );
+    }
+
+    #[gpui::test]
+    fn smart_paste_tsv_becomes_table(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "ab\n");
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| {
+                m.move_to(0, 0, false);
+                m.move_to(0, 2, true);
+            });
+            v.after_move(cx);
+        });
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "Name\tAge\nAlice\t30\n".to_string(),
+        ));
+        cx.simulate_keystrokes("cmd-v");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.buffer.text()),
+            "| Name  | Age  |\n| ----- | ---- |\n| Alice | 30   |\n"
+        );
     }
 }

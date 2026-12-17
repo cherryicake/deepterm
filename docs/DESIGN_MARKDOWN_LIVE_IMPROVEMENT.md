@@ -145,7 +145,7 @@ flowchart LR
 
 ### Phase 2 — 写作体验（约 5–7 人日）
 
-#### 2.1 行内格式体系统一（1.5d）
+#### 2.1 行内格式体系统一（1.5d）— ✅ 已完成（2026-12-17）
 
 - 将 `view.rs:3936,3949` 的 `toggle_wrap(m, "**"/"*")` 泛化为 `markdown_live/format.rs`：
   - 支持 `**`、`*`、`~~`、`==`、`` ` ``、链接 `[]()`。
@@ -158,6 +158,7 @@ flowchart LR
   - 现有：Cmd+B 加粗、Cmd+I 斜体、Cmd+K 链接。
   - 新增建议（需对 `src/keymap` 现有绑定做冲突检查）：Cmd+E 行内代码、Cmd+Shift+X 删除线、Cmd+Shift+H 高亮（或按 macOS/Typora 习惯最终拍板）。
   - 在命令面板注册 `Markdown: 格式化…` 系列动作，与 `keymap/mod.rs` 模块注册机制一致。
+- 落地：`markdown_live/format.rs` 完整移植 Winc `toggle`/`active`（含 `***` 复合标记、首尾空格外移、空选区成对/跳过/移除）+ `toggle_wrap` 模型包装；`view.rs` 接入 Cmd+E（表格内仍选格，表格外切换代码）/ Cmd+Shift+X 删除线 / Cmd+Shift+H 高亮，源码块按字面插入；单测覆盖空选区、标记移除、空格外移与模型往返。
 
 #### 2.2 选区格式工具栏（1d）
 
@@ -198,11 +199,12 @@ flowchart LR
 - 设置面板 UI 与命令面板切换入口（先把「专注模式/打字机模式」做成动作：淡化非当前段、光标行居中，参考 Winc `writing.rs`、`live_caret.rs:688`；可放 Phase 4 实现，字段与读取先打通）。
 - 测试：设置序列化缺省/覆盖、live view 读取生效。
 
-#### 2.6 Slash 菜单增强（0.5–1d）
+#### 2.6 Slash 菜单增强（0.5–1d）— ⏳ 部分完成（2026-12-17）
 
 - `interactions.rs` `SLASH_COMMANDS` 加分类；补充：数学块（`$$\n\n$$`）、分隔线、引用、脚注、Mermaid 各图模板（flowchart/sequence/gantt/class/state/pie）。
 - 增加最近使用（内存 `RECENT = 3`，按命令 id 记，文档会话间不落盘可选）；菜单前部网格「快捷项」+ 下方列表，对齐 Winc `slash.rs:11-21,296-325`。
 - 键盘：Up/Down/Enter/Esc/Tab 补全，过滤匹配继续支持拼音别名。
+- 落地：已补数学块、脚注、Mermaid 流程图/时序图/甘特图/类图/状态图/饼图六个模板（可输入 `/mermaid` `/math` `/footnote` 过滤）；最近使用/网格布局仍待做。
 
 **Phase 2 总验收**：所有行内格式可通过工具栏/快捷键双向切换；代码块有 Wrap/行号/语言切换；标题可折叠；设置分节可读可写；Slash 覆盖常用块。
 
@@ -273,7 +275,7 @@ flowchart LR
 
 | 任务 | 估算 | 设计要点 | 验收 |
 |---|---|---|---|
-| 4.1 智能粘贴 | 1.5d | 新建 `markdown_live/paste.rs`：选区粘 URL → `[选中文字](url)`；空行图片 URL → `![](url)`；TSV → GFM 表格（复用表格 prettify）；剪贴板 HTML → Markdown 子集转换（h1-6/p/strong/em/code/a/img/ul/ol/li/blockquote/pre/br/简单表格） | 各类粘贴场景单测 + 手工验证 |
+| 4.1 智能粘贴 | 1.5d | 新建 `markdown_live/paste.rs`：选区粘 URL → `[选中文字](url)`；空行图片 URL → `![](url)`；TSV → GFM 表格（复用表格 prettify）；剪贴板 HTML → Markdown 子集转换（h1-6/p/strong/em/code/a/img/ul/ol/li/blockquote/pre/br/简单表格） | 各类粘贴场景单测 + 手工验证（✅ 2026-12-17：`paste.rs` 已落地 URL 选区包裹 / 空行图片 URL / TSV→GFM 表格；GPUI `ClipboardItem` 不暴露 HTML，HTML 转换待平台支持） |
 | 4.2 图片拖拽缩放 | 1.5d | 选中图片出现在右侧把手，拖动显示尺寸预览，松手改源为 `<img src width>` 或百分比（依赖 3.4 `<img>` 支持）；右键菜单可设 25/50/75/100%/原始尺寸 | 松开后源文本改写且可撤销；跨主题重渲染正常 |
 | 4.3 全屏图表查看 | 1d | 参考 Winc `viewer.rs`：Mermaid/公式卡片双击或按钮进全屏遮罩，拖拽平移、滚轮/捏合以指针为中心缩放、Esc/点击背景关闭 | 打开/关闭/缩放/平移测试，不泄漏键盘事件到编辑器 |
 | 4.4 链接/图片路径补全 | 2d | 新建 `suggest.rs`，复用 Slash 弹层定位：`](` 后列文档目录文件相对路径，图片模式只列图片；`#` 调 `HeadingIndex` 列标题写 slug；支持 `/` 分段、模糊匹配、Enter/Tab 上屏、Esc 关闭；带空格路径用 `<...>` 包裹 | 目录枚举/过滤/上屏单测；键盘导航与 IME 不冲突 |

@@ -273,89 +273,6 @@ pub fn toggle_task(model: &mut EditorModel, line_text: &str, line: usize) -> boo
     true
 }
 
-/// Toggle `marker` (`**`/`*`) around the selection or word at caret.
-/// Returns true when handled (read-only and multiline are rejected by the
-/// caller; source-only lines must be checked before calling).
-pub fn toggle_wrap(model: &mut EditorModel, marker: &str) -> bool {
-    if model.selection().is_none() {
-        model.select_word();
-    }
-    let Some((s, e)) = model.selection() else {
-        // Empty spot: insert a pair and park inside.
-        model.insert(&format!("{marker}{marker}"));
-        let cur = model.cursor();
-        let back = marker.chars().count();
-        model.move_to(cur.line, cur.col.saturating_sub(back), false);
-        return true;
-    };
-    if s.line != e.line {
-        return true; // multiline: handled (no-op), stop propagation
-    }
-    let mlen = marker.chars().count();
-    // Expand when the selection sits exactly inside markers.
-    let line = model.line(s.line).unwrap_or_default().to_string();
-    let chars: Vec<char> = line.chars().collect();
-    let starts_inside = s.col >= mlen
-        && chars
-            .get(s.col - mlen..s.col)
-            .map(|w| w.iter().collect::<String>())
-            == Some(marker.to_string());
-    let ends_inside = chars
-        .get(e.col..e.col + mlen)
-        .map(|w| w.iter().collect::<String>())
-        == Some(marker.to_string());
-    let (mut s, mut e) = (s, e);
-    if starts_inside && ends_inside {
-        s = Pos::new(s.line, s.col - mlen);
-        e = Pos::new(e.line, e.col + mlen);
-    }
-    let sel_text = {
-        let line = model.line(s.line).unwrap_or_default();
-        let chars: Vec<char> = line.chars().collect();
-        let (a, b) = (s.col.min(chars.len()), e.col.min(chars.len()));
-        if a >= b {
-            None
-        } else {
-            Some(chars[a..b].iter().collect::<String>())
-        }
-    };
-    let unwrapped = sel_text
-        .as_ref()
-        .is_some_and(|t| t.starts_with(marker) && t.ends_with(marker) && t.len() >= 2 * mlen);
-    let replacement = match sel_text {
-        Some(t) if unwrapped => t[mlen..t.len() - mlen].to_string(),
-        Some(t) => format!("{marker}{t}{marker}"),
-        None => return true,
-    };
-    model.move_to(s.line, s.col, false);
-    model.move_to(e.line, e.col, true);
-    model.insert(&replacement);
-    true
-}
-
-/// Wrap the selection as `[sel]()` (caret into parens) or insert `[]()`
-/// (caret into brackets). Single-line selections only; caller checks.
-pub fn insert_link(model: &mut EditorModel) -> bool {
-    match model.selection() {
-        Some((s, e)) if s.line == e.line => {
-            let cur = e;
-            model.insert("]()");
-            // Re-select original + brackets: insert `[` at start.
-            model.move_to(s.line, s.col, false);
-            model.insert("[");
-            // Park caret inside parens: end moved by `[` (1) + `]()` (3).
-            model.move_to(cur.line, cur.col + 1 + 3 - 1, false);
-            true
-        }
-        _ => {
-            model.insert("[]()");
-            let cur = model.cursor();
-            model.move_to(cur.line, cur.col.saturating_sub(3), false);
-            true
-        }
-    }
-}
-
 /// The selected char-column range on `line` for normalized `(start, end)`,
 /// or `None` on a miss. Bool = continues past this line's end.
 /// 文档字数统计（Typora 状态栏 parity）：非空白字符数 + 行数。
@@ -706,6 +623,70 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         insert: "---",
         back: 0,
         middle: false,
+    },
+    SlashCommand {
+        title: "数学块",
+        hint: "$$",
+        filter: "数学块 公式 math formula latex shu xue kuai gong shi",
+        insert: "$$\n\n$$",
+        back: 0,
+        middle: true,
+    },
+    SlashCommand {
+        title: "脚注",
+        hint: "[^1]:",
+        filter: "脚注 footnote note jiao zhu",
+        insert: "[^1]: ",
+        back: 0,
+        middle: false,
+    },
+    SlashCommand {
+        title: "Mermaid 流程图",
+        hint: "flowchart",
+        filter: "mermaid 流程图 flowchart liu cheng tu",
+        insert: "```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```",
+        back: 0,
+        middle: true,
+    },
+    SlashCommand {
+        title: "Mermaid 时序图",
+        hint: "sequence",
+        filter: "mermaid 时序图 sequence shi xu tu",
+        insert: "```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n  Bob-->>Alice: Hi\n```",
+        back: 0,
+        middle: true,
+    },
+    SlashCommand {
+        title: "Mermaid 甘特图",
+        hint: "gantt",
+        filter: "mermaid 甘特图 gantt gan te tu",
+        insert: "```mermaid\ngantt\n  title 计划\n  section 阶段\n  任务 :a1, 2026-01-01, 7d\n```",
+        back: 0,
+        middle: true,
+    },
+    SlashCommand {
+        title: "Mermaid 类图",
+        hint: "class",
+        filter: "mermaid 类图 class lei tu",
+        insert: "```mermaid\nclassDiagram\n  class Animal {\n    +String name\n    +eat()\n  }\n```",
+        back: 0,
+        middle: true,
+    },
+    SlashCommand {
+        title: "Mermaid 状态图",
+        hint: "state",
+        filter: "mermaid 状态图 state zhuang tai tu",
+        insert: "```mermaid\nstateDiagram-v2\n  [*] --> Idle\n  Idle --> Done\n  Done --> [*]\n```",
+        back: 0,
+        middle: true,
+    },
+    SlashCommand {
+        title: "Mermaid 饼图",
+        hint: "pie",
+        filter: "mermaid 饼图 pie bing tu",
+        insert: "```mermaid\npie title 占比\n  \"A\" : 40\n  \"B\" : 60\n```",
+        back: 0,
+        middle: true,
     },
     SlashCommand {
         title: "链接",
