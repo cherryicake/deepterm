@@ -189,17 +189,12 @@ flowchart LR
 - 交互：折叠后目录/锚点跳转到被折叠标题时先展开该节再滚动。
 - 测试：折叠后行几何、光标移入展开、编辑增行后 key 稳定、跨文档切换状态独立。
 
-#### 2.5 Markdown 设置分节（0.5d）
+#### 2.5 Markdown 设置分节（0.5d）— ✅ 已完成（2026-12-18）
 
-- `src/settings/content.rs` 的 `SettingsContent` 增加 `pub markdown: MarkdownContent`（默认值、merge、serde 全部按现有结构体惯例），先落字段：
-  - `focus_mode: bool = false`
-  - `typewriter_mode: bool = false`
-  - `soft_breaks: SoftBreaks = Spaces`（或 Lines，对齐 Winc `parse_options.rs`）
-  - `selection_toolbar: bool = true`
-  - `code_wrap: bool = false`（默认新块行为）
-  - `code_line_numbers: bool = false`
-- 设置面板 UI 与命令面板切换入口（先把「专注模式/打字机模式」做成动作：淡化非当前段、光标行居中，参考 Winc `writing.rs`、`live_caret.rs:688`；可放 Phase 4 实现，字段与读取先打通）。
-- 测试：设置序列化缺省/覆盖、live view 读取生效。
+- `SettingsContent` 新增 `markdown: MarkdownContent`（注册到 `SettingsStore` 与 `assets/default_settings.json`）：
+  - `focus_mode` / `typewriter_mode` / `soft_breaks` / `selection_toolbar` / `code_wrap` / `code_line_numbers` / `heading_numbers` / `image_name_template`
+- LiveMarkdownView 新建时读取该快照（无 store 回退默认）；选区工具栏受 `selection_toolbar` 控制；图片落盘使用 `image_name_template`（`${filename}`/`${date}`/`${time}`）。
+- 状态条新增「专注」「打字机」「编号」切换芯片（分别控制淡化非光标块、光标行居中滚动、标题/目录自动编号）。
 
 #### 2.6 Slash 菜单增强（0.5–1d）— ⏳ 部分完成（2026-12-17）
 
@@ -281,11 +276,11 @@ flowchart LR
 | 4.2 图片拖拽缩放 | 1.5d | 选中图片出现在右侧把手，拖动显示尺寸预览，松手改源为 `<img src width>` 或百分比（依赖 3.4 `<img>` 支持）；右键菜单可设 25/50/75/100%/原始尺寸 | 松开后源文本改写且可撤销；跨主题重渲染正常（✅ 2026-12-18：`image_resize.rs` 纯逻辑 + Markdown 纯图片行改写 `<img>` / HTML `<img>` 属性改写与清尺寸；hover 图片右侧把手 on_drag + 拖拽尺寸胶囊预览 + 松手单步撤销；右键 25/50/75/100%/原始尺寸；md 纯图片行与 HTML `<img>` 均支持，带列表/引用/标题前缀的图片行暂不显示把手） |
 | 4.3 全屏图表查看 | 1d | 参考 Winc `viewer.rs`：Mermaid/公式卡片双击或按钮进全屏遮罩，拖拽平移、滚轮/捏合以指针为中心缩放、Esc/点击背景关闭 | 打开/关闭/缩放/平移测试，不泄漏键盘事件到编辑器 |
 | 4.4 链接/图片路径补全 | 2d | 新建 `suggest.rs`，复用 Slash 弹层定位：`](` 后列文档目录文件相对路径，图片模式只列图片；`#` 调 `HeadingIndex` 列标题写 slug；支持 `/` 分段、模糊匹配、Enter/Tab 上屏、Esc 关闭；带空格路径用 `<...>` 包裹 | 目录枚举/过滤/上屏单测；键盘导航与 IME 不冲突（✅ 2026-12-18：`markdown_live/suggest.rs` 纯逻辑 + 底部补全条 + 链接/图片/锚点三模式 + 模糊打分 + 空格 `<...>` 包裹 + Enter/Tab/Esc/↑↓；单元与 gpui 集成测试覆盖） |
-| 4.5 专注模式/打字机模式 | 1d | 基于 2.5 设置：专注模式淡化非当前段/块的文字（透明度变更绘制）；打字机模式滚动使光标行居中（复用滚动补偿逻辑）；命令面板/设置项开关 | 开关切换即时生效；滚动不抖动；退出恢复 |
-| 4.6 标题自动编号 | 1d | 按 `HeadingIndex` 算 `1 / 1.1 / 1.1.1`，显示在标题前缀（虚显，不改源文）；TOC 同步显示；是否显示走设置与命令切换 | 增删标题编号即时重算；标题文本选择/复制不受影响（虚显不占缓冲） |
+| 4.5 专注模式/打字机模式 | 1d | 基于 2.5 设置：专注模式淡化非当前段/块的文字（透明度变更绘制）；打字机模式滚动使光标行居中（复用滚动补偿逻辑）；命令面板/设置项开关 | 开关切换即时生效；滚动不抖动；退出恢复（✅ 2026-12-18：设置默认值 + 状态条「专注」「打字机」芯片；专注模式非当前行元素 opacity 0.3；打字机模式 `correct_caret_scroll` 以光标行垂直居中为目标滚动） |
+| 4.6 标题自动编号 | 1d | 按 `HeadingIndex` 算 `1 / 1.1 / 1.1.1`，显示在标题前缀（虚显，不改源文）；TOC 同步显示；是否显示走设置与命令切换 | 增删标题编号即时重算；标题文本选择/复制不受影响（虚显不占缓冲）（✅ 2026-12-18：`heading_number_map` 层级编号，状态条「编号」+ 设置 `heading_numbers` 控制，标题行与 TOC 卡片显示编号） |
 | 4.7 块菜单（MVP） | 2–3d | 块左侧 gutter 把手 hover → 菜单：复制 Markdown 原文 / 剪切 / 删除 / 上移 / 下移 / 转换为（正文、标题 1-3、引用、无序/有序/任务列表、代码块）；改写走单次事务（`EditorModel` 现为快照撤销，保证一步撤销） | 每类转换后重新分类正确；有序列表重编；撤销一步恢复 |
 | 4.8 块拖拽 | 3–4d（后置） | 参考 Winc `drag.rs`/`drag/rewrite.rs`：拖把手重排顶层块与同级列表项，落点指示线，松手改写原文并校验重解析结构；列表随动重编号 | 拖拽乱序/跨类型/取消/撤销用例；性能在 5k 行文档可接受 |
-| 4.9 配置模板（可选） | 0.5d | 图片粘贴目录/命名模板 `${filename}`/`${date}`（对齐 Winc `config.rs:300-310`） | 设置读写 + 落盘命名验证 |
+| 4.9 配置模板（可选） | 0.5d | 图片粘贴目录/命名模板 `${filename}`/`${date}`（对齐 Winc `config.rs:300-310`） | 设置读写 + 落盘命名验证（✅ 2026-12-18：`markdown.image_name_template` 支持 `${filename}`/`${date}`/`${time}`，非法文件名字符替换为 `-`，空值回退 `image`；`images.rs` 单测覆盖） |
 
 > 4.7/4.8 体量大，建议单独立项评审；若排期紧，先交付 4.1–4.5。
 

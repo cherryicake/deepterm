@@ -462,6 +462,18 @@ flowchart TD
 
 ---
 
+## 13.5 状态条排版开关（live 模式）
+
+状态条右侧新增三个可点开关（默认值取自 `settings.json` 的 `markdown.*`）：
+
+- **专注**：开启后淡化除光标所在行/块外的正文（`opacity 0.3`），提示当前只专注这一段。
+- **打字机**：开启后光标移动/输入时自动滚动使光标行保持在视口垂直居中（内容不足时贴顶）。
+- **编号**：开启后在标题前缀与 `[TOC]` 目录卡片中显示层级编号 `1` / `1.1` / `1.1.1`（只虚显，不修改源文本）。
+
+`settings.json` 的 `markdown` 分节支持：`focus_mode`、`typewriter_mode`、`soft_breaks`、`selection_toolbar`、`code_wrap`、`code_line_numbers`、`heading_numbers`、`image_name_template`（支持 `${filename}` `${date}` `${time}`，控制粘贴/拖拽图片落盘文件名）。
+
+---
+
 ## 14. 尾声 · 验证清单
 
 > 若平滑滚动至此且所有色块、间距、圆角在亮/暗主题下保持一致，说明 Typora/Notion 风格的 Tier 1 + Tier 2 美化已生效。
@@ -476,7 +488,7 @@ flowchart TD
 6. 链接：只读点击/Cmd+Click 触发；外链走系统浏览器，站内锚点滚动跳转，相对路径/wikilink 打开本地文件，危险协议被拒
 7. 图片：本地 `icon.png` 真图、远程占位、点击外部打开
 8. 公式：行内斜体、`$$` 居中块、货币 `$5` 不误判、点进公式切源码
-9. 大纲字数（live 模式）：底部字数行数、选区计数、大纲开关跳转高亮
+9. 大纲字数（live 模式）：底部字数行数、选区计数、大纲开关跳转高亮；状态条「专注 / 打字机 / 编号」开关与 `settings.json` 的 `markdown` 分节
 10. 表格编辑（live 模式，Typora 语义）：格内直接编辑（点格打字不退回源码）、行内元素级标记展开、Tab 跨格/追行、Enter 下方同列、Shift+Enter 换行、Cmd+Enter 插行、↑↓ 按列索引、Cmd+A 只选当前格
 11. 查找替换（live 模式）：Cmd+F 预填跳转、Cmd+G 全局跳转、正则无效提示、替换单步撤销
 12. 图片粘贴拖拽（live 模式）：截图粘贴落盘、拖拽导入、重名顺延、图片卡片渲染

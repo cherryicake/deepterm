@@ -70,6 +70,7 @@ use crate::editor::markdown_live::scrollbar::{
     BAR_THICKNESS, ScrollBarMap, ScrollBarState, h_bar_strip, scroll_bar, table_natural_width,
 };
 use crate::editor::md_image::MAX_IMAGE_BYTES;
+use crate::settings::{MarkdownContent, SettingsStore};
 use crate::theme::ActiveTheme;
 use ropey::Rope;
 
@@ -247,6 +248,12 @@ pub struct LiveMarkdownView {
     /// `false` = 标宽。状态条「全宽」按钮切换，是**视图偏好**：
     /// 换文档（`set_text`）不重置，与 `show_source` / `show_outline` 一致。
     wide_doc: bool,
+    /// Markdown 偏好（来自设置 `markdown.*`，可在状态条/快捷键切换）。
+    focus_mode: bool,
+    typewriter_mode: bool,
+    heading_numbers: bool,
+    selection_toolbar_enabled: bool,
+    image_name_template: String,
     /// 撤销/重做进行中：跳过一次表格自动重排（spec #13，历史保持原样）。
     skip_reformat: bool,
     /// 表格工具栏「尺寸」弹层是否展开（Typora 的 resize popover，spec #14）。
@@ -347,6 +354,10 @@ impl LiveMarkdownView {
             // 图片在后台加载完成时由缓存实体 notify，这里转发成整视图重绘。
             cx.observe(&image_cache, |_, _, cx| cx.notify()),
         ];
+        let md_settings = cx
+            .try_global::<SettingsStore>()
+            .and_then(|store| store.get::<MarkdownContent>().cloned())
+            .unwrap_or_default();
         Self {
             buffer: LiveBuffer::new(text),
             focus: cx.focus_handle(),
@@ -411,6 +422,11 @@ impl LiveMarkdownView {
             image_roots: Vec::new(),
             show_source: false,
             wide_doc: false,
+            focus_mode: md_settings.focus_mode,
+            typewriter_mode: md_settings.typewriter_mode,
+            heading_numbers: md_settings.heading_numbers,
+            selection_toolbar_enabled: md_settings.selection_toolbar,
+            image_name_template: md_settings.image_name_template,
             skip_reformat: false,
             table_resize_open: false,
             table_menu: None,
@@ -654,7 +670,14 @@ impl LiveMarkdownView {
             None => (std::env::temp_dir().join("deepterm-md-images"), false),
         };
         std::fs::create_dir_all(&dir).ok()?;
-        let name = unique_file_name(&dir, "image", ext);
+        let now = chrono::Local::now();
+        let prefix = crate::editor::markdown_live::images::image_name_prefix(
+            &self.image_name_template,
+            self.doc_path.as_deref(),
+            &now.format("%Y%m%d").to_string(),
+            &now.format("%H%M%S").to_string(),
+        );
+        let name = unique_file_name(&dir, &prefix, ext);
         std::fs::write(dir.join(&name), bytes).ok()?;
         if relative {
             Some(format!("{}/{name}", dir.file_name()?.to_str()?))
@@ -4966,6 +4989,7 @@ impl LiveMarkdownView {
     fn toc_card(
         &self,
         outline: &[(usize, u8, String)],
+        numbers: &HashMap<usize, String>,
         toc_line: usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -5064,7 +5088,10 @@ impl LiveMarkdownView {
                         cx.stop_propagation();
                     }),
                 )
-                .child(title.clone());
+                .child(match numbers.get(&target) {
+                    Some(num) => format!("{num} {title}"),
+                    None => title.clone(),
+                });
             card = card.child(row);
         }
         card.into_any_element()
@@ -5960,6 +5987,26 @@ fn front_matter_kv(line: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+/// 标题自动编号：按大纲层级计算 `1` / `1.1` / `1.1.1`。
+fn heading_number_map(entries: &[(usize, u8, String)]) -> HashMap<usize, String> {
+    let mut counters = [0u32; 6];
+    let mut map = HashMap::new();
+    for (line, level, _) in entries {
+        let lvl = (*level).clamp(1, 6) as usize;
+        counters[lvl - 1] += 1;
+        for c in &mut counters[lvl..] {
+            *c = 0;
+        }
+        let num = counters[..lvl]
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(".");
+        map.insert(*line, num);
+    }
+    map
 }
 
 /// Outline display title: single line, max 42 chars.
@@ -7700,7 +7747,9 @@ impl LiveMarkdownView {
         let vp_top = -f32::from(self.scroll.offset().y);
         let vp_bottom = vp_top + vp_h;
         let row_h = (row_bottom - row_top).max(1.0);
-        let target_top = if row_h >= vp_h || row_top < vp_top {
+        let target_top = if self.typewriter_mode {
+            (row_top - (vp_h - row_h) / 2.0).max(0.0)
+        } else if row_h >= vp_h || row_top < vp_top {
             row_top
         } else if row_bottom > vp_bottom {
             row_bottom - vp_h
@@ -7783,6 +7832,7 @@ impl Render for LiveMarkdownView {
         let selection_toolbar_pos = selection.and_then(|(s, e)| {
             if !focused
                 || self.read_only
+                || !self.selection_toolbar_enabled
                 || s.line != e.line
                 || self.planned_version != self.buffer.text_version()
                 || self.cursor_in_table()
@@ -7882,6 +7932,11 @@ impl Render for LiveMarkdownView {
         let rows: Rc<Vec<Rc<PlannedRow>>> = self.planned_rows(focused);
         let last_line = rows.len().saturating_sub(1);
         let footnote_numbers = footnote_number_map(&rows, &self.buffer);
+        let heading_numbers: HashMap<usize, String> = if self.heading_numbers {
+            heading_number_map(&outline_entries(rows.as_slice()))
+        } else {
+            HashMap::new()
+        };
         let entity = cx.entity();
 
         // ---- geometry (cached by text version; NOT rebuilt per frame) -----
@@ -8329,6 +8384,15 @@ impl Render for LiveMarkdownView {
                                 && let Some(color) = style.heading_border_color
                             {
                                 head = head.border_b_1().border_color(color);
+                            }
+                            if let Some(num) = heading_numbers.get(&row.line) {
+                                head = head.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .mr_1()
+                                        .text_color(ui.text_muted.opacity(0.75))
+                                        .child(format!("{num}")),
+                                );
                             }
                             let anchor = div()
                                 .ml_2()
@@ -9539,7 +9603,7 @@ impl Render for LiveMarkdownView {
                         if !rows[*pi].plan.revealed && is_toc_line(src) {
                             let outline = toc_outline
                                 .get_or_insert_with(|| outline_entries(rows.as_slice()));
-                            d = d.child(self.toc_card(outline, rows[*pi].line, cx));
+                            d = d.child(self.toc_card(outline, &heading_numbers, rows[*pi].line, cx));
                             continue;
                         }
                         // 纯图片行（一张或多张）渲染成图片；含文字的行走文本。
@@ -10536,6 +10600,9 @@ impl Render for LiveMarkdownView {
         let (stat_chars, stat_lines, sel_chars) = self.status_bar_counts();
         let show_outline = self.show_outline;
         let show_source = self.show_source;
+        let focus_mode = self.focus_mode;
+        let typewriter_mode = self.typewriter_mode;
+        let heading_numbers_on = self.heading_numbers;
         let status = div()
             .id("live-status-bar")
             .debug_selector(|| "live-status".into())
@@ -10640,6 +10707,69 @@ impl Render for LiveMarkdownView {
                                 cx.listener(|this, _e, window, cx| {
                                     window.focus(&this.focus, cx);
                                     this.show_outline = !this.show_outline;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("live-focus-toggle")
+                            .debug_selector(|| "live-focus-toggle".into())
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .text_color(if focus_mode { ui.accent } else { ui.text_muted })
+                            .hover(|this| this.bg(ui.tab_hover_background))
+                            .child("专注")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.focus_mode = !this.focus_mode;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("live-typewriter-toggle")
+                            .debug_selector(|| "live-typewriter-toggle".into())
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .text_color(if typewriter_mode { ui.accent } else { ui.text_muted })
+                            .hover(|this| this.bg(ui.tab_hover_background))
+                            .child("打字机")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.typewriter_mode = !this.typewriter_mode;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("live-numbers-toggle")
+                            .debug_selector(|| "live-numbers-toggle".into())
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .text_color(if heading_numbers_on { ui.accent } else { ui.text_muted })
+                            .hover(|this| this.bg(ui.tab_hover_background))
+                            .child("编号")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.heading_numbers = !this.heading_numbers;
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -11013,6 +11143,12 @@ impl Render for LiveMarkdownView {
         // 「全宽」状态按块首行记账，行号会随编辑漂移 —— 收帧时裁到仍存在的块。
         self.prune_wide_blocks();
 
+        let focus_active_el_ix = if self.focus_mode {
+            caret_el_ix
+        } else {
+            None
+        };
+
         // Preview-parity container: centered 780px column, no editor chrome.
         div()
             .id("live-markdown")
@@ -11127,6 +11263,13 @@ impl Render for LiveMarkdownView {
                                             // 文档级全宽时**所有行**都走全宽包装。
                                             .children(row_els.into_iter().enumerate().map(
                                                 |(ix, el)| {
+                                                    let el = if let Some(active) = focus_active_el_ix
+                                                        && active != ix
+                                                    {
+                                                        div().opacity(0.3).child(el).into_any_element()
+                                                    } else {
+                                                        el
+                                                    };
                                                     if wide_doc || wide_rows.contains(&ix) {
                                                         wide_row(el)
                                                     } else {

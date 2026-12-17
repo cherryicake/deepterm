@@ -30,6 +30,16 @@
     "normal_cursor_shape": "block",
     "relative_line_numbers": false
   },
+  "markdown": {
+    "focus_mode": false,
+    "typewriter_mode": false,
+    "soft_breaks": "spaces",
+    "selection_toolbar": true,
+    "code_wrap": false,
+    "code_line_numbers": false,
+    "heading_numbers": false,
+    "image_name_template": "image"
+  },
   "lsp": {
     "enabled": false,
     "servers": {}

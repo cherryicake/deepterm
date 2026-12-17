@@ -44,6 +44,40 @@ pub fn unique_file_name(dir: &Path, prefix: &str, ext: &str) -> String {
     name
 }
 
+/// 展开图片命名模板：`${filename}`（文档主文件名）、`${date}`、`${time}`；
+/// 文件系统非法分隔符替换为 `-`，空结果回退 `image`。
+pub fn image_name_prefix(
+    template: &str,
+    doc_path: Option<&Path>,
+    date: &str,
+    time: &str,
+) -> String {
+    let stem = doc_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("note");
+    let out = template
+        .replace("${filename}", stem)
+        .replace("${date}", date)
+        .replace("${time}", time);
+    let clean: String = out
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_matches('.').trim();
+    if clean.is_empty() {
+        "image".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,6 +89,18 @@ mod tests {
         assert_eq!(format_extension(Jpeg), "jpg");
         assert_eq!(format_extension(Svg), "svg");
         assert_eq!(format_extension(Pnm), "ppm");
+    }
+
+    #[test]
+    fn image_name_template_expands_and_sanitizes() {
+        let p = Path::new("/tmp/notes/readme.md");
+        assert_eq!(image_name_prefix("image", Some(p), "20261218", "0905"), "image");
+        assert_eq!(
+            image_name_prefix("${filename}-${date}-${time}", Some(p), "20261218", "0905"),
+            "readme-20261218-0905"
+        );
+        assert_eq!(image_name_prefix("a/b", None, "", ""), "a-b");
+        assert_eq!(image_name_prefix("   ", None, "", ""), "image");
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub struct SettingsContent {
     pub editor: EditorContent,
     pub terminal: TerminalContent,
     pub vim: VimContent,
+    /// Markdown 实时编辑器设置（专注/打字机/工具栏/代码块/标题编号/图片命名）。
+    pub markdown: MarkdownContent,
     /// 语言服务器配置。缺省时走 [`crate::editor::lsp::registry`] 的内置默认表。
     pub lsp: LspContent,
 }
@@ -38,6 +40,7 @@ impl SettingsContent {
         merge(&mut self.editor, &other.editor);
         merge(&mut self.terminal, &other.terminal);
         merge(&mut self.vim, &other.vim);
+        merge(&mut self.markdown, &other.markdown);
         merge(&mut self.lsp, &other.lsp);
     }
 }
@@ -225,6 +228,45 @@ impl Default for VimContent {
     }
 }
 
+// ============================== markdown ==============================
+
+/// Markdown 实时编辑器的行为偏好。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkdownContent {
+    /// 专注模式：淡化非光标所在块/行。
+    pub focus_mode: bool,
+    /// 打字机模式：滚动时让光标行保持在视口垂直居中。
+    pub typewriter_mode: bool,
+    /// 软换行策略（`spaces` / `lines`；当前渲染统一按段落软换行）。
+    pub soft_breaks: String,
+    /// 有选区时显示格式工具栏。
+    pub selection_toolbar: bool,
+    /// 新建代码块默认开启自动换行。
+    pub code_wrap: bool,
+    /// 新建代码块默认显示行号。
+    pub code_line_numbers: bool,
+    /// 标题与目录显示自动编号（1 / 1.1 / 1.1.1）。
+    pub heading_numbers: bool,
+    /// 图片落盘命名模板：支持 `${filename}` `${date}` `${time}`。
+    pub image_name_template: String,
+}
+
+impl Default for MarkdownContent {
+    fn default() -> Self {
+        Self {
+            focus_mode: false,
+            typewriter_mode: false,
+            soft_breaks: "spaces".to_string(),
+            selection_toolbar: true,
+            code_wrap: false,
+            code_line_numbers: false,
+            heading_numbers: false,
+            image_name_template: "image".to_string(),
+        }
+    }
+}
+
 // ============================== 注册 ==============================
 //
 // 每个子系统都能作为独立类型被 `Settings::get_global` 读取。`from_settings`
@@ -257,6 +299,12 @@ impl Settings for TerminalContent {
 impl Settings for VimContent {
     fn from_settings(content: &SettingsContent) -> Self {
         content.vim.clone()
+    }
+}
+
+impl Settings for MarkdownContent {
+    fn from_settings(content: &SettingsContent) -> Self {
+        content.markdown.clone()
     }
 }
 
