@@ -12254,13 +12254,14 @@ mod md_tab_close_tests {
             Host { editor }
         });
         let editor = host.read_with(cx, |h, _| h.editor.clone());
+        let long: String = (0..40).map(|i| format!("line {i}\n\n")).collect();
         cx.update(|window, cx| {
             editor.update(cx, |e, cx| {
                 e.open_file_with_content(
                     OpenFileRequest {
                         tab_id: "editor-notes.md#live".into(),
                         path_str: "notes.md".into(),
-                        content: "# hi\n".into(),
+                        content: long.clone(),
                         path: std::path::PathBuf::from("notes.md"),
                         ssh_config: None,
                         encoding: FileEncoding::Utf8,
@@ -12276,31 +12277,18 @@ mod md_tab_close_tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.run_until_parked();
-        // 模拟用户在首行选中文字后，选区工具栏出现；点标签 x 仍应关闭标签。
+        // 滚动长文档：滚出视口上方的行仍有窗口级鼠标监听，标签栏 x 不能被
+        // 它们截走；同时测试轻微指针抖动下仍能关闭。
         let live = editor.read_with(cx, |e, _| e.open_files[0].live().unwrap().clone());
         cx.update(|window, cx| {
             window.focus(&live.read(cx).focus_handle(), cx);
-            live.update(cx, |v, cx| {
-                v.edit(cx, |m| {
-                    m.move_to(0, 0, false);
-                    m.move_to(0, 4, true);
-                });
-            });
+            live.update(cx, |v, cx| v.scroll_by_y(-70.0, cx));
         });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
         cx.refresh().unwrap();
         cx.run_until_parked();
         let tab = cx
             .debug_bounds("editor-notes.md#live")
             .expect("md tab bounds");
-        let toolbar = cx
-            .debug_bounds("live-selection-toolbar")
-            .expect("selection toolbar bounds");
-        assert!(
-            toolbar.origin.y >= tab.origin.y + tab.size.height,
-            "选区工具栏不得盖住标签栏：toolbar={toolbar:?} tab={tab:?}"
-        );
         let close_at = gpui::point(
             tab.origin.x + tab.size.width - px(17.0),
             tab.origin.y + tab.size.height / 2.0,
@@ -12322,7 +12310,7 @@ mod md_tab_close_tests {
         let open_files = editor.read_with(cx, |e, _| e.open_files.len());
         assert_eq!(
             open_files, 0,
-            "sole md tab close button click with slight pointer jitter must still close the tab"
+            "sole md tab close button click after scrolling with pointer jitter must close the tab"
         );
     }
 

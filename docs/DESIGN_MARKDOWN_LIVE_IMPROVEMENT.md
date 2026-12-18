@@ -245,7 +245,7 @@ flowchart LR
 - 安全：白名单解析、不解析 `script/style` 内部为内容表现（原样弱化）。
 - 落地：`markdown_live/html.rs` 块级解析（7 组单测）+ 行内 pass（`inline.rs::mark_html_tags`）与 `layout::Builder` 实体解码/`<br>`/行内 `<img>` alt；`Group::Html` 富渲染（对齐/标题/图片/链接/`details`/代码/`script` 弱化）；`jump_to_anchor`/`outline_entries` 纳入 HTML 锚点与标题；README 1–23 验收测试。
 
-#### 3.5 公式真实排版（4–5d，可作为 Phase 4 首个任务）
+#### 3.5 公式真实排版（4–5d，可作为 Phase 4 首个任务）— ✅ 已落地结构化基础版（2026-12-18；矩阵/重音等完整 TeX 子集仍可扩展）
 
 - **步骤 1：解析与结构（1d）**
   - 行内数学允许跨行（到下一个 `$`，不跨空行）、转义 `\$`、货币 `$5` 误判抑制；块级 `$$` 汇总为单个 `MathBlock` 卡片（替换现在逐行样式）。
@@ -258,6 +258,7 @@ flowchart LR
   - SVG/布局缓存按 `(tex, font_size, color)` 键控；失败回退当前近似样式（保证永不可见坏块）。
   - 宽屏/缩放/复制源码等行为与 Mermaid 卡片对齐。
 - **验收**：分式、根号、上下标、括号缩放、矩阵、`\text`、希腊字母、重音正确；深浅主题颜色随动；单测覆盖解析树，渲染做快照/冒烟。
+- 落地（2026-12-18）：新增 `markdown_live/math.rs` TeX 子集解析 → `MathNode` AST（`Fraction`/`Sqrt`/`Sup`/`Sub`/`SupSub`/`Row`/`Text`，希腊字母与常用运算符映射，未知命令回退字面文字）；`RowKind::Math` 非 reveal 态用 GPUI flex 盒子渲染分式横线/根号上划线/上下标偏移/主题文字色，reveal 态仍为可编辑源码；解析单测覆盖分式/根号/上下标/`\text`/未知命令回退。
 
 #### 3.6 底部脚注汇总（可选，1d，取决于 3.1 方案 B 是否落地）
 

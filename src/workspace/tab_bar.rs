@@ -2067,6 +2067,7 @@ impl TabBar {
         } else if show_close {
             div()
                 .id(format!("tab-close-{}", tab_id))
+                .debug_selector(|| "tab-close".into())
                 .size(px(EDITOR_TAB_CLOSE_SIZE_PX))
                 .flex_none()
                 .rounded(px(4.0))

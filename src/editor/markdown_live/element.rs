@@ -746,7 +746,11 @@ impl Element for LiveLine {
                 // 的 y 判定，被当成“行尾空白”认领 —— window.focus 会把焦点抢回
                 // live 编辑器并 stop_propagation，终端永远拿不到焦点。
                 let vp = view.read(cx).content_viewport_bounds();
-                if event.position.x < vp.left() || event.position.x > vp.right() {
+                if event.position.x < vp.left()
+                    || event.position.x > vp.right()
+                    || event.position.y < vp.top()
+                    || event.position.y > vp.bottom()
+                {
                     return;
                 }
                 // Claim clicks anywhere on this row's horizontal band so the
@@ -792,7 +796,11 @@ impl Element for LiveLine {
                 // 同上：只认领落在内容视口横向范围内的拖拽，避免在终端面板上
                 // 拖动时被 live 的选择逻辑接管。
                 let vp = view.read(cx).content_viewport_bounds();
-                if event.position.x < vp.left() || event.position.x > vp.right() {
+                if event.position.x < vp.left()
+                    || event.position.x > vp.right()
+                    || event.position.y < vp.top()
+                    || event.position.y > vp.bottom()
+                {
                     return;
                 }
                 if bounds.top() > event.position.y || event.position.y > bounds.bottom() {
@@ -818,6 +826,12 @@ impl Element for LiveLine {
                 return;
             }
             if event.button != gpui::MouseButton::Left {
+                return;
+            }
+            // 只认领落在编辑器内容视口内的 mouse-up：标签栏等视图外区域的
+            // 松手不应干扰 selecting/工具栏状态。
+            let vp = view.read(cx).content_viewport_bounds();
+            if event.position.y < vp.top() || event.position.y > vp.bottom() {
                 return;
             }
             view.update(cx, |v, cx| v.on_line_mouse_up(cx));

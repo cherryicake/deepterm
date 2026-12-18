@@ -23,6 +23,7 @@ pub mod inline;
 pub mod interactions;
 pub mod layout;
 pub mod links;
+pub mod math;
 pub mod mermaid;
 pub mod model;
 pub mod paste;

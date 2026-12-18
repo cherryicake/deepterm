@@ -43,6 +43,7 @@ use crate::editor::markdown_live::highlight::HighlightCache;
 use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
 use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
 use crate::editor::markdown_live::image_resize::{self, Width as ImageWidth};
+use crate::editor::markdown_live::math;
 use crate::editor::markdown_live::images::{assets_dir, format_extension, unique_file_name};
 use crate::editor::markdown_live::inline;
 use crate::editor::markdown_live::interactions::{
@@ -5709,6 +5710,89 @@ impl LiveMarkdownView {
     }
 }
 
+/// 把 TeX 子集 AST 渲染成 GPUI flex 盒子（分数/根号/上下标/希腊符号）。
+fn render_math_node(node: &math::MathNode, colors: &LiveColors, scale: f32) -> gpui::AnyElement {
+    use math::MathNode;
+    let size = px(17.0 * scale);
+    let sub_size = 17.0 * scale * 0.62;
+    match node {
+        MathNode::Text(t) => div().text_size(size).child(t.clone()).into_any_element(),
+        MathNode::Row(items) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(0.5))
+            .children(items.iter().map(|n| render_math_node(n, colors, scale)))
+            .into_any_element(),
+        MathNode::Frac(a, b) => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .pb(px(1.0))
+                    .border_b_1()
+                    .border_color(colors.text.opacity(0.85))
+                    .child(render_math_node(a, colors, scale * 0.88)),
+            )
+            .child(div().pt(px(1.0)).child(render_math_node(b, colors, scale * 0.88)))
+            .into_any_element(),
+        MathNode::Sqrt(a) => div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .child(div().text_size(px(19.0 * scale)).child("√"))
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(colors.text.opacity(0.85))
+                    .pl(px(1.5))
+                    .pb(px(0.5))
+                    .child(render_math_node(a, colors, scale)),
+            )
+            .into_any_element(),
+        MathNode::Sup(base, sup) => div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .child(render_math_node(base, colors, scale))
+            .child(
+                div()
+                    .text_size(px(sub_size))
+                    .mt(px(1.0))
+                    .child(render_math_node(sup, colors, scale * 0.62)),
+            )
+            .into_any_element(),
+        MathNode::Sub(base, sub) => div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .child(render_math_node(base, colors, scale))
+            .child(
+                div()
+                    .text_size(px(sub_size))
+                    .pt(px(8.0 * scale))
+                    .child(render_math_node(sub, colors, scale * 0.62)),
+            )
+            .into_any_element(),
+        MathNode::SupSub(base, sub, sup) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(render_math_node(base, colors, scale))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .text_size(px(sub_size))
+                    .child(render_math_node(sup, colors, scale * 0.62))
+                    .child(render_math_node(sub, colors, scale * 0.62)),
+            )
+            .into_any_element(),
+    }
+}
+
 /// HTML 内联序列按 `<br>` 拆成视觉行，每行保留该行内的 Text/Image 引用。
 fn html_split_lines(inlines: &[HInline]) -> Vec<Vec<&HInline>> {
     let mut lines: Vec<Vec<&HInline>> = vec![Vec::new()];
@@ -8559,17 +8643,46 @@ impl Render for LiveMarkdownView {
                             }
                         }
                         RowKind::Math => {
-                            // Display formula: centered italic line
-                            // (Typora-style; KaTeX approx, no TeX engine).
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .flex()
-                                .justify_center()
-                                .my_2()
-                                .line_height(rems(1.75))
-                                .child(live_line(pi, &mut paints, &entity, &colors))
-                                .into_any_element()
+                            // 显示公式：非 reveal 态渲染结构化 TeX 子集排版
+                            // （分数/根号/上下标/希腊字母）；光标进入整块时
+                            // reveal 显示可编辑源码。
+                            if row.plan.revealed {
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .my_2()
+                                    .line_height(rems(1.75))
+                                    .child(live_line(pi, &mut paints, &entity, &colors))
+                                    .into_any_element()
+                            } else {
+                                let tex = match &row.block {
+                                    Block::Math { start, end } => self
+                                        .buffer
+                                        .line(row.line)
+                                        .and_then(|l| l.get(*start..*end))
+                                        .unwrap_or(""),
+                                    _ => "",
+                                };
+                                let ast = math::parse(tex);
+                                let body = render_math_node(&ast, &colors, 1.0);
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .items_center()
+                                    .my_2()
+                                    .text_color(colors.text)
+                                    .child(
+                                        div()
+                                            .text_size(px(17.0))
+                                            .line_height(rems(1.5))
+                                            .child(body),
+                                    )
+                                    .into_any_element()
+                            }
                         }
                         RowKind::MathDelim { .. } => {
                             // A hidden `$$` delimiter: revealed it shows the
