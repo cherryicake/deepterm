@@ -2,6 +2,7 @@
 // 改名会波及全仓 `use crate::editor::editor::...` 路径，收益不足，因此显式允许该 lint。
 #![allow(clippy::module_inception)]
 
+pub mod code_action_menu;
 pub mod completion;
 pub mod diff;
 

@@ -1,11 +1,10 @@
-/// 把状态栏的弹出菜单挂到点击处。
+/// 把编辑区内的弹出菜单（状态栏菜单 / Code Action 菜单）挂到指定锚点。
 ///
 /// 两层 `anchored`：外层铺满整个窗口，负责「点外面就关」；内层按锚点定位。
 ///
-/// **`Anchor::BottomRight` 是刻意的**：状态栏在窗口底部，菜单从 chip 正上方
-/// 往上长，是唯一不会挡住编辑区的方向；右对齐则保证它不会从窗口右边缘跑
-/// 出去（`snap_to_window_with_margin` 管左/上/下三侧）。默认的 `TopLeft`
-/// 会让菜单从点击点往右下长，压在编辑器正文上。
+/// 状态栏菜单传 `Anchor::BottomRight`：菜单从 chip 正上方往上长，右对齐保证
+/// 它不会从窗口右边缘跑出去（`snap_to_window_with_margin` 管左/上/下三侧）。
+/// Code Action 菜单传 `TopLeft`，从光标下方往右下长，贴着触发位置。
 ///
 /// ## 为什么关闭要挂在外层 div 上，而不是菜单自己的 `on_mouse_down_out`
 ///
@@ -21,14 +20,14 @@
 /// 菜单点击外部时触发的关闭回调。
 ///
 /// 抽成别名而不是在签名里重复 `Rc<dyn Fn(&mut Window, &mut App)>`：
-/// 它出现在状态栏菜单、语言菜单与 LSP 菜单三处，读代码时应该一眼看出
-/// 「这是一个关闭回调」而不是先解析一遍泛型。
+/// 它出现在状态栏菜单、语言菜单、LSP 菜单与 Code Action 菜单等处，读代码
+/// 时应该一眼看出「这是一个关闭回调」而不是先解析一遍泛型。
 type DismissCallback = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
-/// 泛型在 `E` 上：语言菜单（`PopupMenu`）与 LSP 菜单（`LspMenu`）只有
-/// `Render` 不同，锚定逻辑完全一样。
-fn render_status_menu<E: Render + 'static>(
+/// 泛型在 `E` 上：不同菜单只有 `Render` 与锚点不同，外层遮罩和定位逻辑一样。
+fn render_anchored_menu<E: Render + 'static>(
     menu: &Entity<E>,
+    anchor: gpui::Anchor,
     position: gpui::Point<Pixels>,
     window: &Window,
     on_dismiss: DismissCallback,
@@ -45,7 +44,7 @@ fn render_status_menu<E: Render + 'static>(
                 })
                 .child(
                     gpui::anchored()
-                        .anchor(gpui::Anchor::BottomRight)
+                        .anchor(anchor)
                         .position(position)
                         .snap_to_window_with_margin(px(8.0))
                         .child(menu.clone()),
@@ -54,6 +53,21 @@ fn render_status_menu<E: Render + 'static>(
     )
     .with_priority(1)
     .into_any_element()
+}
+
+fn render_status_menu<E: Render + 'static>(
+    menu: &Entity<E>,
+    position: gpui::Point<Pixels>,
+    window: &Window,
+    on_dismiss: DismissCallback,
+) -> gpui::AnyElement {
+    render_anchored_menu(
+        menu,
+        gpui::Anchor::BottomRight,
+        position,
+        window,
+        on_dismiss,
+    )
 }
 
 use std::collections::HashMap;
@@ -154,7 +168,7 @@ actions!(
         CompletionCancel,
         /// 文档符号大纲（cmd-shift-o）。
         DocumentSymbols,
-        /// 应用首选 Code Action（快速修复，cmd-.）。
+        /// 打开 Code Action 选择菜单（快速修复，cmd-.）。
         CodeAction,
         /// 切换 hover 浮层的键盘接管（vim normal 下的 `K`）。
         ///
@@ -763,6 +777,15 @@ pub struct Editor {
     lsp_menu: Option<Entity<crate::editor::lsp_menu::LspMenu>>,
     _lsp_menu_subscription: Option<Subscription>,
     lsp_menu_position: gpui::Point<Pixels>,
+    /// LSP Code Action 选择菜单（cmd-.）。
+    code_action_menu: Option<Entity<crate::components::menu::PopupMenu>>,
+    _code_action_menu_subscription: Option<Subscription>,
+    code_action_menu_position: Option<gpui::Point<Pixels>>,
+    /// 菜单关闭后下一帧把键盘焦点还给当前文本编辑器。
+    ///
+    /// DismissEvent 回调拿不到 `Window`；与其在回调里 spawn 一个窗口任务，
+    /// 不如像 markdown 语言菜单那样留一个标志，由下一帧 `render` 归还焦点。
+    code_action_restore_focus: bool,
     /// LSP 悬浮提示浮层状态。
     hover: hover::HoverState,
     /// LSP 补全菜单状态。
@@ -1002,6 +1025,10 @@ impl Editor {
             lsp_menu: None,
             _lsp_menu_subscription: None,
             lsp_menu_position: gpui::point(px(0.0), px(0.0)),
+            code_action_menu: None,
+            _code_action_menu_subscription: None,
+            code_action_menu_position: None,
+            code_action_restore_focus: false,
             hover: hover::HoverState::new(),
             completion: completion::CompletionState::new(),
             rename_panel: None,
@@ -2179,6 +2206,10 @@ impl Editor {
         self.unwatch_all_files(cx);
         self.open_files.clear();
         self.active_file_id = None;
+        self.code_action_menu = None;
+        self._code_action_menu_subscription = None;
+        self.code_action_menu_position = None;
+        self.code_action_restore_focus = false;
         self.preview_file_id = None;
         self.loading_gens.clear();
         self.editor_state_subscriptions.clear();
@@ -4314,95 +4345,214 @@ impl Editor {
     ///
     /// 只做括号配平的粗判：不解析字符串/注释里的括号。签名帮助是提示性的，
     /// 偶尔多弹一次比引入一套词法分析划算。
-    /// 应用 Code Action（快速修复）：取服务器给的**首选**动作并应用。
+    /// 打开 Code Action 选择菜单（快速修复，cmd-.）。
     ///
-    /// 首选 = `isPreferred` 为 true 的那条；没有则取第一条。完整的动作选择
-    /// 菜单要一个新的浮层；首版先保证「一键修复」这条最常用路径可用。
-    fn apply_code_action(&mut self, _: &CodeAction, _window: &mut Window, cx: &mut Context<Self>) {
+    /// 请求当前行范围和其上重叠的诊断；服务器返回多条时用 `PopupMenu`
+    /// 列出候选（首选与可用项排前），不再静默只应用第一条。再次触发同一
+    /// 快捷键会关闭已打开的菜单。
+    fn apply_code_action(&mut self, _: &CodeAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code_action_menu.is_some() {
+            self.close_code_action_menu(Some(window), cx);
+            return;
+        }
         let Some((editor, client, uri)) = self.lsp_context(cx) else {
             return;
         };
-        // 用整行范围请求：服务器在整行上给出的动作（如「移除未使用的导入」）
-        // 比单字符范围全得多。
-        let line_range = {
+        let (line_range, context_diagnostics, menu_position) = {
             let state = editor.read(cx);
             let text = state.text();
             let row = text.byte_to_line_idx(state.cursor().min(text.len()), ropey::LineType::LF);
-            lsp_types::Range::new(
-                crate::editor::lsp::features::offset_to_position(text, text.line_start_offset(row)),
-                crate::editor::lsp::features::offset_to_position(
-                    text,
-                    text.line_content_end_offset(row),
-                ),
-            )
+            let line_start = text.line_start_offset(row);
+            let line_end = text.line_content_end_offset(row);
+            let line_range = lsp_types::Range::new(
+                crate::editor::lsp::features::offset_to_position(text, line_start),
+                crate::editor::lsp::features::offset_to_position(text, line_end),
+            );
+            let context_diagnostics = state
+                .diagnostics()
+                .map(|set| code_action_context_diagnostics(text, set, line_start..line_end))
+                .unwrap_or_default();
+            let position = state.cursor_bounds().map(|bounds| {
+                gpui::point(
+                    bounds.origin.x,
+                    bounds.origin.y + bounds.size.height + px(2.0),
+                )
+            });
+            (line_range, context_diagnostics, position)
         };
-
-        cx.spawn(async move |_this, cx| {
-            let Ok(response) = client.code_actions(&uri, line_range, Vec::new()).await else {
-                return;
-            };
-            // 首选优先，否则第一条。
-            let chosen = response
-                .iter()
-                .find(|a| {
-                    matches!(a, lsp_types::CodeActionOrCommand::CodeAction(a)
-                        if a.is_preferred == Some(true))
-                })
-                .or_else(|| response.first())
-                .cloned();
-            let Some(chosen) = chosen else {
-                return;
-            };
-
-            // `Command` 形态：动作本体是服务器命令，必须让它执行。
-            // 此前直接跳过，用户看到的是「点了没反应」。
-            if let lsp_types::CodeActionOrCommand::Command(cmd) = &chosen {
-                if let Err(e) = client
-                    .execute_command(&cmd.command, cmd.arguments.clone().unwrap_or_default())
-                    .await
-                {
-                    log::warn!("lsp: executeCommand `{}` failed: {e}", cmd.command);
-                }
-                return;
-            }
-
-            let lsp_types::CodeActionOrCommand::CodeAction(action) = chosen else {
-                return;
-            };
-
-            // 惰性动作：服务器可能只给了标题，`edit` 要通过 `codeAction/resolve`
-            // 现取（对照 LSP 的 `resolveProvider`）。
-            let action = match client.resolve_code_action(action).await {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    log::debug!("lsp: codeAction/resolve failed: {e}");
-                    return;
-                }
-            };
-
-            // resolve 之后仍可能只有 command（例如「应用到所有」类动作）。
-            if action.edit.is_none()
-                && let Some(cmd) = action.command.as_ref()
-            {
-                if let Err(e) = client
-                    .execute_command(&cmd.command, cmd.arguments.clone().unwrap_or_default())
-                    .await
-                {
-                    log::warn!("lsp: executeCommand `{}` failed: {e}", cmd.command);
-                }
-                return;
-            }
-
-            let Some(edits) = action
-                .edit
-                .as_ref()
-                .and_then(|e| crate::editor::lsp::features::edits_for_uri(e, &uri))
+        let menu_position = menu_position.unwrap_or_else(|| gpui::point(px(80.0), px(120.0)));
+        let request_editor = editor.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(response) = client
+                .code_actions(&uri, line_range, context_diagnostics)
+                .await
             else {
                 return;
             };
-            cx.update_entity(&editor, |state, cx| {
-                crate::editor::lsp::session::apply_text_edits(state, edits, cx);
+            if response.is_empty() {
+                let request_editor = request_editor.clone();
+                this.update_in(cx, |this, _window, cx| {
+                    if this
+                        .active_text_editor(cx)
+                        .is_some_and(|active| active == request_editor)
+                    {
+                        this.show_notification("没有可用的代码操作", NotificationKind::Info, cx);
+                    }
+                })
+                .ok();
+                return;
+            }
+            let action_client = client.clone();
+            let action_uri = uri.clone();
+            this.update_in(cx, |this, window, cx| {
+                // 请求期间用户切走了标签：不要把菜单弹到另一个文件上。
+                if this
+                    .active_text_editor(cx)
+                    .is_none_or(|active| active != request_editor)
+                {
+                    return;
+                }
+                this.open_code_action_menu(
+                    request_editor,
+                    action_client,
+                    action_uri,
+                    response,
+                    menu_position,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 把服务器返回的 Code Action 列表变成可选择菜单。
+    #[allow(clippy::too_many_arguments)]
+    fn open_code_action_menu(
+        &mut self,
+        editor: Entity<InputState>,
+        client: std::sync::Arc<crate::editor::lsp::client::LspClient>,
+        uri: lsp_types::Url,
+        actions: lsp_types::CodeActionResponse,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::Focusable as _;
+
+        self.code_action_menu.take();
+        self._code_action_menu_subscription.take();
+        let host = cx.entity();
+        let dismiss_host = cx.entity().downgrade();
+        let menu = crate::editor::code_action_menu::build_menu(
+            actions,
+            window,
+            cx,
+            move |_index, action, window, cx| {
+                let editor = editor.clone();
+                let client = client.clone();
+                let uri = uri.clone();
+                host.update(cx, |this, cx| {
+                    this.close_code_action_menu(Some(window), cx);
+                    this.execute_code_action(editor, client, uri, action, window, cx);
+                });
+            },
+        );
+        let subscription = window.subscribe(&menu, cx, move |_, _: &gpui::DismissEvent, _, cx| {
+            let _ = dismiss_host.update(cx, |this: &mut Editor, cx| {
+                this.code_action_menu = None;
+                this._code_action_menu_subscription = None;
+                this.code_action_menu_position = None;
+                this.code_action_restore_focus = true;
+                cx.notify();
             });
+        });
+        let handle = menu.focus_handle(cx);
+        window.focus(&handle, cx);
+        self.code_action_menu = Some(menu);
+        self._code_action_menu_subscription = Some(subscription);
+        self.code_action_menu_position = Some(position);
+        self.code_action_restore_focus = false;
+        cx.notify();
+    }
+
+    fn close_code_action_menu(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let had = self.code_action_menu.take().is_some();
+        self._code_action_menu_subscription = None;
+        self.code_action_menu_position = None;
+        if !had {
+            return;
+        }
+        if let Some(window) = window {
+            self.code_action_restore_focus = false;
+            self.restore_code_action_focus(window, cx);
+        } else {
+            self.code_action_restore_focus = true;
+        }
+        cx.notify();
+    }
+
+    fn restore_code_action_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_text_editor(cx) {
+            let focus = editor.read(cx).focus_handle.clone();
+            focus.focus(window, cx);
+        }
+    }
+
+    /// 执行用户从菜单中选择的 Code Action。
+    ///
+    /// 与旧实现不同：`edit` 与 `command` 同时存在时按 LSP 规范先应用
+    /// `edit` 再执行 `command`；`Command` 形态直接执行服务器命令。
+    fn execute_code_action(
+        &mut self,
+        editor: Entity<InputState>,
+        client: std::sync::Arc<crate::editor::lsp::client::LspClient>,
+        uri: lsp_types::Url,
+        action: lsp_types::CodeActionOrCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| match action {
+            lsp_types::CodeActionOrCommand::Command(command) => {
+                if let Err(error) = client
+                    .execute_command(&command.command, command.arguments.unwrap_or_default())
+                    .await
+                {
+                    log::warn!("lsp: executeCommand `{}` failed: {error}", command.command);
+                }
+            }
+            lsp_types::CodeActionOrCommand::CodeAction(action) => {
+                let action = match client.resolve_code_action(action).await {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        log::debug!("lsp: codeAction/resolve failed: {error}");
+                        return;
+                    }
+                };
+                if let Some(edits) = action
+                    .edit
+                    .as_ref()
+                    .and_then(|edit| crate::editor::lsp::features::edits_for_uri(edit, &uri))
+                {
+                    this.update_in(cx, |_this, _window, cx| {
+                        editor.update(cx, |state, cx| {
+                            crate::editor::lsp::session::apply_text_edits(state, edits, cx);
+                        });
+                    })
+                    .ok();
+                }
+                if let Some(command) = action.command.as_ref()
+                    && let Err(error) = client
+                        .execute_command(
+                            &command.command,
+                            command.arguments.clone().unwrap_or_default(),
+                        )
+                        .await
+                {
+                    log::warn!("lsp: executeCommand `{}` failed: {error}", command.command);
+                }
+            }
         })
         .detach();
     }
@@ -7507,10 +7657,15 @@ impl Editor {
         // 切 tab 前收起旧 tab 的补全菜单：`CompletionState` 挂在 Editor 上
         // （不随 tab 走），不清的话菜单锚点/替换区间会属于旧文件，确认时
         // 把候选插进新文件。点当前 tab 不算切换，保留菜单。
-        if self.active_file_id.as_deref() != Some(id)
-            && let Some(previous) = self.active_text_editor(cx)
-        {
-            self.completion.hide_in(&previous, cx);
+        if self.active_file_id.as_deref() != Some(id) {
+            if let Some(previous) = self.active_text_editor(cx) {
+                self.completion.hide_in(&previous, cx);
+            }
+            // 菜单锚在旧标签的光标上；切标签后不能继续挂在原处。
+            self.code_action_menu = None;
+            self._code_action_menu_subscription = None;
+            self.code_action_menu_position = None;
+            self.code_action_restore_focus = false;
         }
         self.active_file_id = Some(id.into());
         self.tab_bar.update(cx, |tab_bar, cx| {
@@ -8491,6 +8646,13 @@ impl Render for Editor {
         }
         let theme = cx.theme().ui;
 
+        // Code Action 菜单通过 Esc/回车/点外部关闭时没有 Window 可用：
+        // 下一帧在这里把焦点还给编辑器，避免键盘输入失联。
+        if self.code_action_restore_focus && self.code_action_menu.is_none() {
+            self.code_action_restore_focus = false;
+            self.restore_code_action_focus(window, cx);
+        }
+
         let inner = self.tab_bar.clone();
 
         let tab_bar: gpui::AnyElement = if is_empty {
@@ -8976,6 +9138,15 @@ impl Render for Editor {
                 .ok();
             })
         };
+        let close_code_action_menu = {
+            let weak = editor_weak.clone();
+            std::rc::Rc::new(move |_window: &mut Window, cx: &mut gpui::App| {
+                weak.update(cx, |editor: &mut Editor, cx| {
+                    editor.close_code_action_menu(None, cx);
+                })
+                .ok();
+            })
+        };
         let root: gpui::AnyElement = if is_empty {
             with_panel_actions(
                 div()
@@ -9006,6 +9177,20 @@ impl Render for Editor {
                     close_lsp_menu.clone(),
                 ))
             })
+            .when_some(
+                self.code_action_menu
+                    .clone()
+                    .zip(self.code_action_menu_position),
+                |this, (menu, position)| {
+                    this.child(render_anchored_menu(
+                        &menu,
+                        gpui::Anchor::TopLeft,
+                        position,
+                        window,
+                        close_code_action_menu.clone(),
+                    ))
+                },
+            )
             .into_any_element()
         } else {
             // island 卡片（侧边栏玻璃同款）：不随焦点画高亮边框——光标
@@ -9081,6 +9266,20 @@ impl Render for Editor {
                     close_lsp_menu.clone(),
                 ))
             })
+            .when_some(
+                self.code_action_menu
+                    .clone()
+                    .zip(self.code_action_menu_position),
+                |this, (menu, position)| {
+                    this.child(render_anchored_menu(
+                        &menu,
+                        gpui::Anchor::TopLeft,
+                        position,
+                        window,
+                        close_code_action_menu.clone(),
+                    ))
+                },
+            )
             .into_any_element()
         };
 
@@ -9622,6 +9821,41 @@ pub(crate) enum LspJumpAction {
     Ignore,
 }
 
+/// 把当前行范围内重叠的诊断转回 LSP 形态，作为 `codeAction` 的上下文。
+///
+/// 服务器（尤其 rust-analyzer / clangd）常依赖 `context.diagnostics` 才能
+/// 给出针对性的快速修复（例如「补上缺失的 trait import」）。内部诊断只
+/// 保存 UI 需要的字段，这里按位置、严重级别、来源与消息还原最小必要信息；
+/// 诊断集合里没有的其他字段（code/data）无法还原，保持缺省。
+fn code_action_context_diagnostics(
+    text: &ropey::Rope,
+    diagnostics: &crate::editor::syntax::DiagnosticSet,
+    line_range: std::ops::Range<usize>,
+) -> Vec<lsp_types::Diagnostic> {
+    use crate::editor::syntax::DiagnosticSeverity;
+
+    diagnostics
+        .items()
+        .iter()
+        .filter(|d| d.range.start <= line_range.end && d.range.end >= line_range.start)
+        .map(|d| lsp_types::Diagnostic {
+            range: lsp_types::Range::new(
+                crate::editor::lsp::features::offset_to_position(text, d.range.start),
+                crate::editor::lsp::features::offset_to_position(text, d.range.end),
+            ),
+            severity: Some(match d.severity {
+                DiagnosticSeverity::Error => lsp_types::DiagnosticSeverity::ERROR,
+                DiagnosticSeverity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+                DiagnosticSeverity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
+                DiagnosticSeverity::Hint => lsp_types::DiagnosticSeverity::HINT,
+            }),
+            source: d.source.clone(),
+            message: d.message.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// 由 `Location` 与「是否当前文件」决定跳转动作。
 ///
 /// 对照 Zed 的 `go_to_definition_of_kind`：它拿到 `Location` 后一律打开目标
@@ -9972,6 +10206,34 @@ mod tests {
                 "live tab must keep its LiveMarkdownView after restore"
             );
         });
+    }
+
+    /// Code Action 请求要把当前行重叠的诊断转回 LSP 形态一并送出；
+    /// 其它行的诊断不能混进来。
+    #[test]
+    fn code_action_context_diagnostics_filters_to_line_and_converts() {
+        use crate::editor::syntax::{Diagnostic, DiagnosticSet, DiagnosticSeverity};
+
+        let text = ropey::Rope::from("let a = 1;\nlet b = 2;\nlet c = 3;\n");
+        let mut set = DiagnosticSet::new(&text);
+        set.set(
+            vec![
+                Diagnostic::new(0..3, DiagnosticSeverity::Warning, "first").with_source("rustc"),
+                Diagnostic::new(11..14, DiagnosticSeverity::Error, "second")
+                    .with_source("rust-analyzer"),
+                Diagnostic::new(26..29, DiagnosticSeverity::Hint, "third"),
+            ],
+            &text,
+        );
+        let line = 1;
+        let range = text.line_start_offset(line)..text.line_content_end_offset(line);
+        let got = super::code_action_context_diagnostics(&text, &set, range);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].message, "second");
+        assert_eq!(got[0].severity, Some(lsp_types::DiagnosticSeverity::ERROR));
+        assert_eq!(got[0].source.as_deref(), Some("rust-analyzer"));
+        assert_eq!(got[0].range.start, lsp_types::Position::new(1, 0));
+        assert_eq!(got[0].range.end, lsp_types::Position::new(1, 3));
     }
 
     /// LSP 报文日志是编辑器标签，而不是盖在底部的小弹窗：

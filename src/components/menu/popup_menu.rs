@@ -305,6 +305,26 @@ impl PopupMenu {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn selected_index(&self) -> Option<usize> {
+        self.selected_index
+    }
+
+    /// 默认选中第一条可点击项：打开菜单后直接按回车即可确认，不必先按方向键。
+    pub fn select_first_clickable(&mut self, cx: &mut Context<Self>) {
+        if self.selected_index.is_some() {
+            return;
+        }
+        if let Some((ix, _)) = self
+            .menu_items
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.is_clickable())
+        {
+            self.set_selected_index(ix, cx);
+        }
+    }
+
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let ix = self.selected_index.unwrap_or(0);
