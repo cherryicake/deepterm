@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! ●  rust-analyzer                ← 标题行，灯 + 名字
-//!    View Logs                    ← 报文面板
+//!    View Logs                    ← 报文日志标签页
 //!    Restart Server
 //!    Stop Server  /  Start Server
 //!    ────────────────────────────
@@ -117,7 +117,7 @@ impl LspMenu {
         self.host
             .update(cx, |editor, cx| editor.open_lsp_log_view(&key, window, cx))
             .ok();
-        // 打开日志面板后把自己关掉：两块浮层叠在一起只会互相挡。
+        // 菜单动作点完即关；日志标签已经在编辑器标签栏里激活。
         cx.emit(DismissEvent);
     }
 }

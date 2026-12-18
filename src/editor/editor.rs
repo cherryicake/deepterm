@@ -301,6 +301,8 @@ enum TabContent {
         /// diff 所属仓库；会话恢复时可能暂时缺失，由 DiffView 自行重载。
         repo: Option<crate::editor::git_repository::GitRepository>,
     },
+    /// LSP 报文日志标签页（View Logs）：只读输出，占满内容区。
+    LspLog(Entity<crate::editor::lsp_log_view::LspLogView>),
 }
 
 impl TabContent {
@@ -328,6 +330,13 @@ impl TabContent {
     fn diff_repo(&self) -> Option<&crate::editor::git_repository::GitRepository> {
         match self {
             Self::Diff { repo, .. } => repo.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn log(&self) -> Option<&Entity<crate::editor::lsp_log_view::LspLogView>> {
+        match self {
+            Self::LspLog(view) => Some(view),
             _ => None,
         }
     }
@@ -382,6 +391,10 @@ impl EditorFile {
 
     fn diff_repo(&self) -> Option<&crate::editor::git_repository::GitRepository> {
         self.content.diff_repo()
+    }
+
+    fn log(&self) -> Option<&Entity<crate::editor::lsp_log_view::LspLogView>> {
+        self.content.log()
     }
 
     /// 这个标签的语言是否匹配某个服务器 key。
@@ -750,9 +763,6 @@ pub struct Editor {
     lsp_menu: Option<Entity<crate::editor::lsp_menu::LspMenu>>,
     _lsp_menu_subscription: Option<Subscription>,
     lsp_menu_position: gpui::Point<Pixels>,
-    /// LSP 报文日志面板（View Logs）。
-    lsp_log_view: Option<Entity<crate::editor::lsp_log_view::LspLogView>>,
-    _lsp_log_view_subscription: Option<Subscription>,
     /// LSP 悬浮提示浮层状态。
     hover: hover::HoverState,
     /// LSP 补全菜单状态。
@@ -992,8 +1002,6 @@ impl Editor {
             lsp_menu: None,
             _lsp_menu_subscription: None,
             lsp_menu_position: gpui::point(px(0.0), px(0.0)),
-            lsp_log_view: None,
-            _lsp_log_view_subscription: None,
             hover: hover::HoverState::new(),
             completion: completion::CompletionState::new(),
             rename_panel: None,
@@ -1177,6 +1185,10 @@ impl Editor {
     pub fn active_location(&self) -> Option<(PathBuf, Option<SshConnectionConfig>)> {
         let id = self.active_file_id.as_ref()?;
         let file = self.open_files.iter().find(|file| file.id == *id)?;
+        // 日志标签没有磁盘位置。
+        if file.log().is_some() {
+            return None;
+        }
         Some((PathBuf::from(&file.path), file.ssh_config.clone()))
     }
 
@@ -1188,6 +1200,9 @@ impl Editor {
     pub fn get_open_files_info(&self, cx: &App) -> Vec<EditorOpenFileInfo> {
         self.open_files
             .iter()
+            // 日志标签是进程内的临时输出页：不随文件树状态持久化，切换
+            // 标签页组时自然关闭（日志本身仍在全局日志存储里）。
+            .filter(|f| f.log().is_none())
             .map(|f| EditorOpenFileInfo {
                 id: f.id.clone(),
                 path: f.path.clone(),
@@ -1222,7 +1237,11 @@ impl Editor {
             // 图片文件不走文本 InputState 恢复，无需缓存。
             // diff tab 的 InputState 只是占位的空 disabled state，内容由 DiffView
             // 后台从 git 重载：不缓存，避免恢复时走纯文本路径导致空白。
-            if !file.is_loading && file.image().is_none() && file.diff().is_none() {
+            if !file.is_loading
+                && file.image().is_none()
+                && file.diff().is_none()
+                && file.log().is_none()
+            {
                 let state = file.editor_state.clone();
                 cached_states.insert(file.id.clone(), state);
             }
@@ -1271,7 +1290,11 @@ impl Editor {
         // 会话的 `Drop` 会补发 `didClose`，切回来就只剩一个“进程还在、没人
         // 连得上”的空壳（hover/跳转/补全静默失效）。
         let cached_lsp_sessions = self.take_cached_lsp_sessions();
-        let active_file_id = self.active_file_id.clone();
+        let active_file_id = self.active_file_id.clone().filter(|id| {
+            self.open_files
+                .iter()
+                .any(|f| f.id == *id && f.log().is_none())
+        });
 
         // 清空编辑器
         self.clear(cx);
@@ -2129,6 +2152,9 @@ impl Editor {
         // 才能定位到 watch 引用计数（同一编辑器可打开多台主机的文件）。
         let mut paths: Vec<(PathBuf, Option<crate::ssh::SshConnectionConfig>)> = Vec::new();
         for f in &self.open_files {
+            if f.log().is_some() {
+                continue;
+            }
             let path = PathBuf::from(&f.path);
             if !paths.iter().any(|(p, _)| p == &path) {
                 paths.push((path, f.ssh_config.clone()));
@@ -2605,6 +2631,9 @@ impl Editor {
         else {
             return Err("当前文件不存在".into());
         };
+        if self.open_files[index].log().is_some() {
+            return Err("日志标签没有可重新加载的文件".into());
+        }
         if !force && self.file_is_dirty(&self.open_files[index], cx) {
             return Err("有未保存的修改，使用 :e! 强制重新加载".into());
         }
@@ -4590,7 +4619,9 @@ impl Editor {
         self.open_files
             .iter()
             .find(|f| f.path == want)
-            .filter(|f| f.diff().is_none() && f.image().is_none() && f.live().is_none())
+            .filter(|f| {
+                f.diff().is_none() && f.image().is_none() && f.live().is_none() && f.log().is_none()
+            })
             .is_some_and(|f| f.editor_state.read(cx).focus_handle.is_focused(window))
     }
 
@@ -4623,7 +4654,11 @@ impl Editor {
     pub(crate) fn active_text_editor(&self, _cx: &App) -> Option<Entity<InputState>> {
         let active_id = self.active_file_id.as_ref()?;
         let file = self.open_files.iter().find(|f| f.id == *active_id)?;
-        if file.diff().is_some() || file.image().is_some() || file.live().is_some() {
+        if file.diff().is_some()
+            || file.image().is_some()
+            || file.live().is_some()
+            || file.log().is_some()
+        {
             return None;
         }
         Some(file.editor_state.clone())
@@ -4724,7 +4759,7 @@ impl Editor {
             return;
         };
         if let Some(file) = self.open_files.iter().find(|f| f.id == tab_id)
-            && (file.image().is_some() || file.diff().is_some())
+            && (file.image().is_some() || file.diff().is_some() || file.log().is_some())
         {
             return;
         }
@@ -4900,6 +4935,9 @@ impl Editor {
     /// `Failed`……），那些是「用户已授权的操作」的结果，不该被这里抹掉。
     fn reconcile_lsp_placeholder(&mut self, cx: &mut Context<Self>) {
         for file in &self.open_files {
+            if file.log().is_some() {
+                continue;
+            }
             let (language, is_placeholder) = {
                 let state = file.editor_state.read(cx);
                 (
@@ -4993,7 +5031,16 @@ impl Editor {
         })
     }
 
-    /// 打开某个服务器的报文日志面板（View Logs）。
+    /// 服务器日志标签的稳定 id：同一进程重复点 View Logs 复用同一个标签。
+    fn lsp_log_tab_id(key: &crate::editor::lsp::project::ServerKey) -> String {
+        let host = match key.ssh_config.as_ref() {
+            Some(cfg) => format!("{}@{}:{}", cfg.username, cfg.host, cfg.port),
+            None => "local".to_string(),
+        };
+        format!("lsp-log:{host}:{}:{}", key.language, key.root.display())
+    }
+
+    /// 打开某个服务器的报文日志标签页（View Logs）。
     pub(crate) fn open_lsp_log_view(
         &mut self,
         key: &crate::editor::lsp::project::ServerKey,
@@ -5002,28 +5049,67 @@ impl Editor {
     ) {
         use crate::editor::lsp_log_view::LspLogView;
 
+        let tab_id = Self::lsp_log_tab_id(key);
+        // 已经开着：直接切过去，不重复建标签/轮询任务。
+        if self.open_files.iter().any(|f| f.id.as_ref() == tab_id) {
+            self.switch_to_file(&tab_id, cx);
+            return;
+        }
+
         // 一次查表拿标题与状态：菜单点开的那个 key 一定在表里，但服务器可能
-        // 刚被停掉，那时 state 会是 Stopped，面板顶栏照样说得清。
+        // 刚被停掉，那时 state 会是 Stopped，标签页顶栏照样说得清。
         let snapshot = crate::editor::lsp::LspManager::snapshots(cx)
             .into_iter()
             .find(|s| &s.key == key);
         let title = snapshot
             .as_ref()
             .map(|s| s.command.clone())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| key.language.clone());
         let state = snapshot
             .map(|s| s.state)
             .unwrap_or(crate::editor::lsp::project::ServerState::Stopped);
 
-        let view = cx.new(|cx| LspLogView::new(key.clone(), title, state, cx));
+        let view = cx.new(|cx| LspLogView::new(key.clone(), title.clone(), state, cx));
         // 轮询在这里起而不是在 `LspLogView::new` 里：那会儿还没有实体句柄。
         crate::editor::lsp_log_view::spawn_refresh(&view, &mut cx.to_async());
-        let subscription = cx.subscribe_in(&view, window, |this: &mut Editor, _, _, _, cx| {
-            this.lsp_log_view = None;
-            cx.notify();
+        let editor_state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).multi_line(true);
+            state.disabled = true;
+            state
         });
-        self.lsp_log_view = Some(view);
-        self._lsp_log_view_subscription = Some(subscription);
+
+        if self.open_files.is_empty() {
+            self.begin_open_animation();
+        }
+        self.open_files.push(EditorFile {
+            id: tab_id.clone().into(),
+            // 日志标签没有文件路径：用 tab id 占位，但所有文件 I/O / watcher
+            // 路径都显式跳过日志标签。
+            path: tab_id.clone(),
+            label: title.clone(),
+            ssh_config: None,
+            editor_state,
+            original_content: String::new(),
+            encoding: FileEncoding::Utf8,
+            read_only: true,
+            pending_reload: false,
+            reload_prompt_pending: false,
+            is_loading: false,
+            saving: false,
+            close_prompt_pending: false,
+            last_checked_text_version: 0,
+            dirty: false,
+            content: TabContent::LspLog(view),
+            lsp: None,
+        });
+        self.tab_bar.update(cx, |tab_bar, cx| {
+            tab_bar.add_tab(
+                TabItem::new(&tab_id, title).with_icon(Some(Icon::Server)),
+                cx,
+            );
+        });
+        self.switch_to_file(&tab_id, cx);
         cx.notify();
     }
 
@@ -5044,6 +5130,10 @@ impl Editor {
         self.open_files
             .iter()
             .filter(|f| {
+                // 日志标签没有文档、不接 LSP 会话。
+                if f.log().is_some() {
+                    return false;
+                }
                 // 归属必须一致：本地标签只归本地 key，远端标签只归同一台主机的 key。
                 //
                 // 按**主机身份**比而不是整份 `SshConnectionConfig`：`os` 是连上后
@@ -5680,7 +5770,8 @@ impl Editor {
         self.open_files
             .iter()
             .find(|f| {
-                f.path == path
+                f.log().is_none()
+                    && f.path == path
                     && match (&f.ssh_config, ssh) {
                         (None, None) => true,
                         (Some(a), Some(b)) => {
@@ -5704,9 +5795,10 @@ impl Editor {
         let Some(file) = self.open_files.iter().find(|f| f.id.as_ref() == tab_id) else {
             return;
         };
-        // 这几种标签渲染的不是 InputState（diff / 图片 / 实时 md 各有自己的
-        // 视图），聚焦一个屏幕上不存在的输入框等于把键盘焦点从界面上拿走。
-        if file.diff().is_some() || file.image().is_some() {
+        // 这几种标签渲染的不是 InputState（diff / 图片 / 实时 md / 日志各有
+        // 自己的视图），聚焦一个屏幕上不存在的输入框等于把键盘焦点从界面上
+        // 拿走。
+        if file.diff().is_some() || file.image().is_some() || file.log().is_some() {
             return;
         }
         if let Some(live) = file.live().cloned() {
@@ -7201,7 +7293,10 @@ impl Editor {
         };
         // 图片、diff 视图不走 LSP（没有可分析的文本内容）。
         // 远程文件**走**：服务器跑在那台主机上，见 `LspSession` 的 ssh_config。
-        if self.open_files[idx].image().is_some() || self.open_files[idx].diff().is_some() {
+        if self.open_files[idx].image().is_some()
+            || self.open_files[idx].diff().is_some()
+            || self.open_files[idx].log().is_some()
+        {
             return;
         }
         let language = self.open_files[idx]
@@ -7426,6 +7521,10 @@ impl Editor {
 
     /// 判断文件当前是否有未保存的修改（编辑器文本 vs 磁盘基线）。
     fn file_is_dirty(&self, file: &EditorFile, cx: &mut App) -> bool {
+        // 日志标签是只读输出，不参与未保存确认。
+        if file.log().is_some() {
+            return false;
+        }
         let state = file.editor_state.read(cx);
         // 普通编辑器：直接与基线逐字节比较，不构造 `value()` 的全文副本。
         // 同长度替换（改写字符、替换选中内容、撤销回原样）是每键都会走到的
@@ -7453,6 +7552,10 @@ impl Editor {
         let Some(file) = self.open_files.iter().find(|f| f.id.as_ref() == tab_id) else {
             return;
         };
+        // 日志标签没有磁盘文件，跳过 Git 行标记。
+        if file.log().is_some() {
+            return;
+        }
         let path = file.path.clone();
         let ssh_config = file.ssh_config.clone();
         let weak = cx.entity().downgrade();
@@ -7550,7 +7653,7 @@ impl Editor {
         let ids: Vec<gpui::SharedString> = self
             .open_files
             .iter()
-            .filter(|f| f.diff().is_none())
+            .filter(|f| f.diff().is_none() && f.log().is_none())
             .map(|f| f.id.clone())
             .collect();
         for id in ids {
@@ -7915,6 +8018,11 @@ impl Editor {
             return;
         };
 
+        // 日志标签是只读输出，不写盘。
+        if self.open_files[idx].log().is_some() {
+            return;
+        }
+
         // diff 视图走 DiffView 自己的保存逻辑（基于 Git 后端，本地/远程）。
         if let Some(diff) = self.open_files[idx].diff().cloned() {
             diff.update(cx, |view, cx| view.save(cx));
@@ -8096,7 +8204,8 @@ impl Editor {
         if let Some(index) = pos {
             // 关闭的是当前 tab：先收起它的补全菜单，否则 `CompletionState`
             // 会保留一个指向已移除 InputState 的可见状态。
-            if self.active_file_id.as_deref() == Some(id) {
+            if self.active_file_id.as_deref() == Some(id) && self.open_files[index].log().is_none()
+            {
                 let editor = self.open_files[index].editor_state.clone();
                 self.completion.hide_in(&editor, cx);
             }
@@ -8107,14 +8216,16 @@ impl Editor {
             }
             let path = self.open_files[index].path.clone();
             let is_remote = self.open_files[index].ssh_config.is_some();
+            let is_log = self.open_files[index].log().is_some();
             // 同一路径可能同时打开预览/编辑两个 tab：
             // 仅当这是最后一个引用该路径的 tab 时才取消文件监听并清理内容缓存。
+            // 日志标签没有磁盘路径，不碰 watcher / 远端缓存。
             let has_other_tab = self
                 .open_files
                 .iter()
                 .find(|f| f.path == path && f.id.as_ref() != id)
                 .is_some();
-            if !has_other_tab {
+            if !is_log && !has_other_tab {
                 // 文件关闭后同步清理 RemoteFileTreeCache 中的内容缓存，避免重新打开时看到旧内容
                 if is_remote {
                     // 关键防御：用 let-else 替代 unwrap，状态不一致时跳过缓存清理，
@@ -8175,6 +8286,10 @@ impl Editor {
     ) {
         let mut renamed = 0usize;
         for file in &mut self.open_files {
+            // 日志标签没有磁盘路径，不跟随文件重命名。
+            if file.log().is_some() {
+                continue;
+            }
             // 后端必须匹配：两台主机上可能有同名路径的文件。
             if file.ssh_config.as_ref() != ssh_config {
                 continue;
@@ -8216,7 +8331,8 @@ impl Editor {
             .open_files
             .iter()
             .filter(|f| {
-                f.ssh_config.as_ref() == ssh_config
+                f.log().is_none()
+                    && f.ssh_config.as_ref() == ssh_config
                     && path_is_under(Path::new(&f.path), removed)
                     && !self.file_is_dirty(f, cx)
             })
@@ -8480,6 +8596,21 @@ impl Render for Editor {
                             .pb(px(self.content_bottom_padding))
                             .child(live.clone())
                             .into_any_element()
+                    } else if let Some(log) = file.log() {
+                        // LSP 报文日志现在是编辑器内的完整标签页：直接占满
+                        // 内容区，不再作为底部浮层盖在状态栏上。
+                        div()
+                            .id("lsp-log-tab")
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .bg(gpui::transparent_black())
+                            .px(px(6.0))
+                            .pl(px(self.content_left_padding + 6.0))
+                            .pb(px(self.content_bottom_padding))
+                            .child(log.clone())
+                            .into_any_element()
                     } else {
                         let status_bar = self.render_status_bar(file, window, cx);
                         div()
@@ -8664,21 +8795,6 @@ impl Render for Editor {
                                         )
                                     }),
                             )
-                            // LSP 报文日志（View Logs）：底部居中，盖在状态栏上方。
-                            // 跟上面几个面板不同，它要的是「贴底」而不是「贴顶」
-                            // ——那是状态栏 chip 的方向，日志从那儿长出来最自然。
-                            .when_some(self.lsp_log_view.clone(), |this, panel| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(8.0))
-                                        .left_0()
-                                        .right_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(panel),
-                                )
-                            })
                             .child(status_bar)
                             .into_any_element()
                     }
@@ -9855,6 +9971,127 @@ mod tests {
                 live_ok,
                 "live tab must keep its LiveMarkdownView after restore"
             );
+        });
+    }
+
+    /// LSP 报文日志是编辑器标签，而不是盖在底部的小弹窗：
+    /// 同一服务器重复打开复用同一标签，多个服务器各有自己的标签；
+    /// 它不参与文本编辑/保存/文件树状态持久化。
+    #[gpui::test]
+    fn lsp_log_view_opens_as_editor_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+            crate::file_manager::watcher::init(cx);
+            crate::editor::vim::init(cx);
+            crate::keymap::init(cx);
+            crate::editor::lsp::LspManager::init(cx);
+        });
+        struct Host {
+            editor: gpui::Entity<Editor>,
+        }
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.editor.clone())
+            }
+        }
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| Editor::new(window, cx));
+            editor.update(cx, |e, _| e.suppress_open_animation = true);
+            Host { editor }
+        });
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+
+        let mk_key = |root: &str, language: &str| crate::editor::lsp::project::ServerKey {
+            root: std::path::PathBuf::from(root),
+            language: language.to_string(),
+            ssh_config: None,
+        };
+        let key_a = mk_key("/tmp/proj-a", "rust");
+        let key_b = mk_key("/tmp/proj-b", "rust");
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.open_lsp_log_view(&key_a, window, cx);
+                // 同一服务器再次 View Logs：复用已打开的日志标签。
+                editor.open_lsp_log_view(&key_a, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.open_files.len(), 1);
+            assert_eq!(editor.tab_bar.read(cx).tabs.len(), 1);
+            let file = &editor.open_files[0];
+            assert_eq!(file.id, "lsp-log:local:rust:/tmp/proj-a");
+            assert!(file.log().is_some(), "log tab must use TabContent::LspLog");
+            assert!(editor.active_file_id.as_ref() == Some(&file.id));
+            assert!(
+                editor.active_text_editor(cx).is_none(),
+                "log tab is not a text editor"
+            );
+            assert!(editor.active_location().is_none());
+            assert!(
+                editor.get_open_files_info(cx).is_empty(),
+                "log tabs are ephemeral and must not enter file-tree state"
+            );
+        });
+        editor.update(cx, |editor, cx| {
+            assert!(!editor.file_is_dirty(&editor.open_files[0], cx));
+        });
+
+        // 另一个服务器：新开一个日志标签并激活。
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.open_lsp_log_view(&key_b, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.open_files.len(), 2);
+            assert_eq!(editor.tab_bar.read(cx).tabs.len(), 2);
+            assert_eq!(
+                editor.active_file_id.as_deref(),
+                Some("lsp-log:local:rust:/tmp/proj-b")
+            );
+        });
+
+        // 切回 A：命中的是已有标签，不新增。
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.open_lsp_log_view(&key_a, window, cx);
+            });
+        });
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.open_files.len(), 2);
+            assert_eq!(editor.tab_bar.read(cx).tabs.len(), 2);
+            assert_eq!(
+                editor.active_file_id.as_deref(),
+                Some("lsp-log:local:rust:/tmp/proj-a")
+            );
+        });
+
+        // 关闭 A 后回落到 B；再关掉 B，编辑器清空。
+        editor.update(cx, |editor, cx| {
+            editor.close_file_direct("lsp-log:local:rust:/tmp/proj-a", cx);
+        });
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.open_files.len(), 1);
+            assert_eq!(editor.tab_bar.read(cx).tabs.len(), 1);
+            assert_eq!(
+                editor.active_file_id.as_deref(),
+                Some("lsp-log:local:rust:/tmp/proj-b")
+            );
+        });
+        editor.update(cx, |editor, cx| {
+            editor.close_file_direct("lsp-log:local:rust:/tmp/proj-b", cx);
+        });
+        editor.read_with(cx, |editor, cx| {
+            assert!(editor.open_files.is_empty());
+            assert!(editor.tab_bar.read(cx).tabs.is_empty());
+            assert!(editor.active_file_id.is_none());
         });
     }
 

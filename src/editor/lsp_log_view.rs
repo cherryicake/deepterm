@@ -1,8 +1,11 @@
-//! LSP 报文日志面板（View Logs）。
+//! LSP 报文日志标签页（View Logs）。
 //!
 //! 对照 Zed 的 `language_tools/src/lsp_log_view.rs`：它渲染全项目的服务器树，
 //! 每个服务器一个 tab。这里只做**单个服务器**的报文流——菜单在哪个服务器上
-//! 点的 View Logs，面板就看那一个，顶栏写明是哪个进程。
+//! 点的 View Logs，标签页就看那一个，标签写明是哪个进程。
+//!
+//! 它现在是编辑器标签体系里的一员（`TabContent::LspLog`）：占满整个内容区，
+//! 可以切换、关闭、拖拽重排，不再是盖在编辑器底部的小弹窗。
 //!
 //! 布局刻意像 VSCode 的 Output 面板：一行一帧，方向箭头 + 方法 + 预览。
 //! 时间戳**不显示**：帧的先后已经由顺序表达，逐帧打时间戳只会让每行变长、
@@ -15,10 +18,7 @@
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{
-    App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle, ScrollHandle,
-    Styled, Window, div, px,
-};
+use gpui::{App, ClickEvent, Context, Entity, FocusHandle, ScrollHandle, Styled, Window, div, px};
 
 use crate::components::button::{Icon, Sizable, Size};
 use crate::editor::lsp::log::{self, Direction, LogMessage, MessageKind};
@@ -27,9 +27,6 @@ use crate::theme::ActiveTheme as _;
 
 /// 轮询间隔：报文是流式的，250ms 的滞后肉眼看不出来，又不会变成每帧重绘。
 const REFRESH_MS: u64 = 250;
-
-/// 列表区的最大高度（px）：报文多时内部滚动，不把编辑器顶跑。
-const LIST_MAX_H: f32 = 300.0;
 
 pub struct LspLogView {
     /// 看哪个服务器的日志。
@@ -68,6 +65,13 @@ impl LspLogView {
             last_len: 0,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// 这个标签页看的是哪个服务器的日志。
+    ///
+    /// 菜单再次点同一个服务器的 View Logs 时，靠它命中已打开的标签并切换过去。
+    pub fn key(&self) -> &ServerKey {
+        &self.key
     }
 
     /// 重新拉一次日志。
@@ -148,12 +152,12 @@ impl LspLogView {
     }
 }
 
-impl EventEmitter<DismissEvent> for LspLogView {}
 crate::impl_focusable!(LspLogView);
 
 impl Render for LspLogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let background = cx.theme().editor_background();
         let state_text = match self.server_state {
             ServerState::Running => "运行中",
             ServerState::Starting => "启动中",
@@ -164,22 +168,12 @@ impl Render for LspLogView {
         div()
             .id("lsp-log-view")
             .track_focus(&self.focus_handle)
+            .size_full()
             .flex()
             .flex_col()
-            .w(px(600.0))
-            .bg(theme.menu_background)
+            .overflow_hidden()
+            .bg(background)
             .text_color(theme.text)
-            .border(px(0.5))
-            .border_color(theme.menu_border)
-            .rounded(px(12.0))
-            .shadow(vec![gpui::BoxShadow {
-                color: theme.shadow.opacity(0.3),
-                offset: gpui::point(px(0.0), px(8.0)),
-                blur_radius: px(24.0),
-                spread_radius: px(-8.0),
-                inset: false,
-            }])
-            .occlude()
             // ── 顶栏 ────────────────────────────────────────────────
             .child(
                 div()
@@ -187,8 +181,9 @@ impl Render for LspLogView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(26.0))
-                    .px(px(8.0))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
                     .border_b(px(0.5))
                     .border_color(theme.menu_border)
                     .child(
@@ -219,30 +214,19 @@ impl Render for LspLogView {
                                         view.update(cx, |view, cx| view.clear_log(cx));
                                     }
                                 },
-                            ))
-                            .child(tool_button(
-                                "log-close",
-                                "icons/xmark.circle.fill.svg",
-                                theme.text_muted,
-                                theme.tab_hover_background,
-                                {
-                                    let view = cx.entity();
-                                    move |_, _, cx| {
-                                        view.update(cx, |_, cx| cx.emit(DismissEvent));
-                                    }
-                                },
                             )),
                     ),
             )
-            // ── 报文列表 ────────────────────────────────────────────
+            // ── 报文列表：占满标签剩余高度，内部滚动 ────────────────
             .child(
                 div()
                     .id("lsp-log-scroll")
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_h_0()
                     .gap_y(px(1.0))
                     .p(px(6.0))
-                    .max_h(px(LIST_MAX_H))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(
@@ -299,7 +283,11 @@ pub fn spawn_refresh(view: &Entity<LspLogView>, cx: &mut gpui::AsyncApp) {
     let weak = view.downgrade();
     cx.spawn(async move |cx| {
         loop {
-            smol::Timer::after(Duration::from_millis(REFRESH_MS)).await;
+            // 走 gpui 的 executor 计时器而不是全局 `smol::Timer`：后台执行器
+            // 在测试里由 TestScheduler 驱动，避免真实 reactor 线程打断测试。
+            cx.background_executor()
+                .timer(Duration::from_millis(REFRESH_MS))
+                .await;
             let Some(view) = weak.upgrade() else {
                 break;
             };
