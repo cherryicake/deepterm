@@ -1419,6 +1419,7 @@ impl LiveMarkdownView {
     /// Correctness is pinned by a differential test against the full planner
     /// (`incremental_matches_full_plan`) over a random edit stream.
     fn planned_rows(&mut self, focused: bool) -> Rc<Vec<Rc<PlannedRow>>> {
+        let old_key = self.planned_key;
         let key = (
             self.buffer.cursor(),
             self.buffer.selection(),
@@ -1551,6 +1552,7 @@ impl LiveMarkdownView {
                 &self.planned_classified,
                 &self.planned_refs,
                 &revealed,
+                &reveal,
                 0,
                 lines.len(),
                 false,
@@ -1659,6 +1661,26 @@ impl LiveMarkdownView {
         for l in self.plan_revealed.symmetric_difference(&revealed) {
             dirty(*l, &mut lo, &mut hi);
         }
+        // Granular editing reveal depends on the caret column / head line, not
+        // only on the line-level reveal flag: moving inside one revealed line
+        // (or between two already-revealed selection lines) must re-plan the
+        // old and new cursor lines. Toggling whole-document source mode flips
+        // every row between granular and raw, including rows already revealed
+        // before the toggle.
+        if old_key != key {
+            if old_key.4 != key.4 {
+                if !lines.is_empty() {
+                    lo = 0;
+                    hi = lines.len() - 1;
+                }
+            } else if !self.show_source {
+                for l in [old_key.0.line, cursor.line] {
+                    if l < lines.len() {
+                        dirty(l, &mut lo, &mut hi);
+                    }
+                }
+            }
+        }
         if lo > hi {
             // Nothing to re-plan (e.g. a cursor move that changed no line's
             // reveal state, like moving inside an already-revealed line).
@@ -1697,6 +1719,7 @@ impl LiveMarkdownView {
             &self.planned_classified,
             &self.planned_refs,
             &revealed,
+            &reveal,
             lo,
             hi + 1,
             prev_was_quote,
@@ -8037,6 +8060,31 @@ impl Render for LiveMarkdownView {
             }
         });
 
+        // 光标所在表格是否离内容视口顶部太近：工具栏浮在表格上方（top:-30）
+        // 会被滚动视口裁剪/点不到，此时改为叠在表格上沿内侧（top:2），
+        // 两种位置都不改变表格的文档流布局（Winc 同样的「上方放不下就贴边
+        // 覆盖」策略）。
+        let table_toolbar_inside = if let Some(gi) = self
+            .planned_geometry
+            .group_of_row
+            .get(cursor.line)
+            .copied()
+            .map(|g| g as usize)
+            && self.planned_geometry.group_is_table(gi)
+            && let Some((a, _)) = self.planned_geometry.group_row_bounds(gi)
+        {
+            let top_line = self.planned.get(a).map(|r| r.line).unwrap_or(a);
+            self.row_layouts
+                .get(&top_line)
+                .or_else(|| self.row_layouts.get(&cursor.line))
+                .and_then(|info| info.layout.position_for_index(0))
+                .is_some_and(|p| {
+                    f32::from(p.y) - 8.0 < f32::from(self.content_viewport_bounds().top()) + 32.0
+                })
+        } else {
+            false
+        };
+
         // Highlight colors are baked into cached runs; a theme/base-style
         // change (appearance switch, font size change) must invalidate them.
         let hl_key = style_fingerprint(&style, is_dark);
@@ -9993,6 +10041,8 @@ impl Render for LiveMarkdownView {
                     if is_last {
                         outer = outer.mb_0();
                     }
+                    let toolbar_inside = cursor_in_table && table_toolbar_inside;
+                    let mut table_toolbar_el: Option<gpui::AnyElement> = None;
                     // Pinned for the duration of a pointer gesture: revealing
                     // the toolbar mid-drag slides the rows down under the
                     // pointer (see `toolbar_frozen`).
@@ -10034,17 +10084,26 @@ impl Render for LiveMarkdownView {
                         // 移入弹层/菜单。
                         let resize_open = self.table_resize_open;
                         let resize_ent = entity.clone();
-                        outer = outer.child(
+                        // 工具栏浮在表格**上方**（Winc 风格）：绝对定位，不占
+                        // 文档流高度。光标进入/离开表格时工具栏显隐不会把表格
+                        // 向下挤/向上拉，避免编辑时整张表跳动。顶部空间不够时
+                        // 它贴表格上沿内侧（覆盖而非推挤），同样不改变表格位置。
+                        table_toolbar_el = Some(
                             div()
                                 .id(("live-table-toolbar", start_line))
                                 .debug_selector(|| "live-table-toolbar".into())
+                                .absolute()
+                                .top(if toolbar_inside { px(2.0) } else { px(-30.0) })
+                                .left(px(-1.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
                                 .px(px(6.0))
                                 .py(px(3.0))
-                                .border_b(px(1.0))
+                                .rounded(px(6.0))
+                                .border_1()
                                 .border_color(colors.table_border)
+                                .bg(ui.panel_background)
                                 // 工具栏内部点击不得冒泡到外层「点表格跳块首」
                                 // 监听：按下时被打回块首会让工具栏操作作用到
                                 // 错误的行列上。
@@ -10156,7 +10215,8 @@ impl Render for LiveMarkdownView {
                                                     },
                                                 )
                                         })
-                                }),
+                                })
+                                .into_any_element(),
                         );
                     }
                     // Click the grid to jump the cursor into the block source.
@@ -10518,6 +10578,11 @@ impl Render for LiveMarkdownView {
                         ui.border_strong,
                         h_handle.max_offset().x > px(0.5),
                     ));
+                    // 浮层工具栏排在 grid / 横条之后绘制：命中框后画者优先，
+                    // 否则贴表格上沿（top:2）时会点不到按钮。
+                    if let Some(el) = table_toolbar_el {
+                        outer = outer.child(el);
+                    }
                     // 尺寸弹层（Typora 的 resize popover，spec #14）：行/列数
                     // 步进器（行 2..=99、列 1..=40，超限由 `set_*_count` 内部
                     // 夹紧 → 点到头就是无变化）。必须排在 grid **之后**（否则
@@ -10624,7 +10689,7 @@ impl Render for LiveMarkdownView {
                                 )))
                                 .debug_selector(|| "live-table-resize-panel".into())
                                 .absolute()
-                                .top(px(30.0))
+                                .top(if toolbar_inside { px(30.0) } else { px(2.0) })
                                 .left(px(6.0))
                                 .flex()
                                 .flex_col()
@@ -18979,6 +19044,177 @@ mod image_resize_view_tests {
         assert_eq!(
             view.read_with(&*cx, |v, _| v.buffer.text()),
             "<img src=\"1.png\" alt=\"one\"> <img src=\"2.png\" alt=\"two\" width=\"75%\">\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_reveal_stability_tests {
+    use super::*;
+
+    struct Host(gpui::Entity<LiveMarkdownView>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    fn setup(
+        cx: &mut gpui::TestAppContext,
+        doc: &str,
+    ) -> (gpui::Entity<LiveMarkdownView>, gpui::VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let cell = std::cell::RefCell::new(None);
+        let handle = cx.open_window(gpui::size(px(900.), px(700.)), |_, cx| {
+            let view = cx.new(|cx| LiveMarkdownView::with_text(doc, cx));
+            *cell.borrow_mut() = Some(view.clone());
+            Host(view)
+        });
+        let view = cell.into_inner().unwrap();
+        let mut vc = gpui::VisualTestContext::from_window(handle.into(), cx);
+        vc.update(|window, cx| {
+            window.focus(&view.read(cx).focus_handle(), cx);
+        });
+        vc.refresh().unwrap();
+        vc.run_until_parked();
+        (view, vc)
+    }
+
+    fn settle(vc: &mut gpui::VisualTestContext) {
+        for _ in 0..2 {
+            vc.refresh().unwrap();
+            vc.run_until_parked();
+        }
+    }
+
+    fn move_cursor(
+        view: &gpui::Entity<LiveMarkdownView>,
+        vc: &mut gpui::VisualTestContext,
+        line: usize,
+        col: usize,
+    ) {
+        view.update(vc, |v, cx| {
+            v.edit_no_scroll(cx, |m| m.move_to(line, col, false));
+            v.after_move(cx);
+        });
+        settle(vc);
+    }
+
+    #[gpui::test]
+    fn granular_cursor_reveal_keeps_line_rendered_and_replans_markers(cx: &mut gpui::TestAppContext) {
+        const DOC: &str = "see **bold** and [link](https://x.dev) ok\n\ntail\n";
+        let (view, mut vc) = setup(cx, DOC);
+        let line = DOC.lines().next().unwrap();
+        let bold_col = line[..line.find("bold").unwrap()].chars().count() + 1;
+        let link_col = line[..line.find("link").unwrap()].chars().count() + 1;
+
+        // 光标在普通文字上：整行保持渲染态，** 和链接标记全部隐藏。
+        move_cursor(&view, &mut vc, 0, 2);
+        let (visible, markers) = view.read_with(&vc, |v, _| {
+            let row = &v.planned[0];
+            (
+                row.plan.visible.to_string(),
+                row.plan
+                    .runs
+                    .iter()
+                    .filter(|r| r.marker)
+                    .map(|r| r.len)
+                    .sum::<usize>(),
+            )
+        });
+        assert_eq!(visible, "see bold and link ok");
+        assert_eq!(markers, 0, "普通文字处不得显示标记");
+        let para_plain = vc.debug_bounds("live-para").expect("段落");
+
+        // 光标进入粗体内容：只显示 **，链接仍渲染、整行仍用渲染样式。
+        view.update(&mut vc, |v, _| v.planned_rows(true).len());
+        vc.update(|window, cx| {
+            window.focus(&view.read(cx).focus_handle(), cx);
+        });
+        move_cursor(&view, &mut vc, 0, bold_col);
+        let (visible, markers) = view.read_with(&vc, |v, _| {
+            let row = &v.planned[0];
+            (
+                row.plan.visible.to_string(),
+                row.plan
+                    .runs
+                    .iter()
+                    .filter(|r| r.marker)
+                    .map(|r| r.len)
+                    .sum::<usize>(),
+            )
+        });
+        assert_eq!(visible, "see **bold** and link ok");
+        assert_eq!(markers, 4, "只显示粗体两侧的 4 字节标记");
+        let para_bold = vc.debug_bounds("live-para").expect("段落");
+        assert!(
+            (f32::from(para_plain.origin.y) - f32::from(para_bold.origin.y)).abs() < 1.0,
+            "同一行内切换标记可见性不应让整段上下跳动：{para_plain:?} → {para_bold:?}"
+        );
+
+        // 光标进入链接文字：只显示 [text](url)，粗体标记重新隐藏。
+        move_cursor(&view, &mut vc, 0, link_col);
+        let visible = view.read_with(&vc, |v, _| v.planned[0].plan.visible.to_string());
+        assert_eq!(visible, "see bold and [link](https://x.dev) ok");
+
+        // 光标回到行首普通文字：所有标记再次隐藏（增量规划器按光标列重排）。
+        move_cursor(&view, &mut vc, 0, 0);
+        let visible = view.read_with(&vc, |v, _| v.planned[0].plan.visible.to_string());
+        assert_eq!(visible, "see bold and link ok");
+    }
+
+    #[gpui::test]
+    fn table_toolbar_floats_above_without_shifting_table(cx: &mut gpui::TestAppContext) {
+        const DOC: &str = "intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\ntail\n";
+        let (view, mut vc) = setup(cx, DOC);
+        move_cursor(&view, &mut vc, 0, 0);
+        let before = vc.debug_bounds("live-table-outer").expect("表格外框");
+        assert!(
+            vc.debug_bounds("live-table-toolbar").is_none(),
+            "光标不在表内时不显示表格工具栏"
+        );
+
+        // 光标进入表格：工具栏出现，且浮在表格上方，而不是把表格向下挤。
+        move_cursor(&view, &mut vc, 2, 6);
+        let after = vc.debug_bounds("live-table-outer").expect("表格外框");
+        let toolbar = vc
+            .debug_bounds("live-table-toolbar")
+            .expect("进入表格后工具栏出现");
+        assert!(
+            (f32::from(after.origin.y) - f32::from(before.origin.y)).abs() < 0.5,
+            "工具栏出现不得移动表格：{before:?} → {after:?}"
+        );
+        assert!(
+            (f32::from(after.size.height) - f32::from(before.size.height)).abs() < 0.5,
+            "工具栏出现不得改变表格高度"
+        );
+        assert!(
+            toolbar.origin.y < after.origin.y,
+            "工具栏应浮在表格上方：toolbar={toolbar:?} table={after:?}"
+        );
+
+        // 浮层上面的按钮仍能点中（点击「尺寸」开合弹层）。
+        let resize = vc
+            .debug_bounds("live-table-toolbar-resize")
+            .expect("尺寸按钮");
+        vc.simulate_click(resize.center(), gpui::Modifiers::none());
+        settle(&mut vc);
+        assert!(
+            vc.debug_bounds("live-table-resize-panel").is_some(),
+            "浮动工具栏按钮应可点击"
+        );
+
+        // 光标离开表格：工具栏收起，表格位置仍与初始一致。
+        move_cursor(&view, &mut vc, 0, 0);
+        assert!(vc.debug_bounds("live-table-toolbar").is_none());
+        let back = vc.debug_bounds("live-table-outer").expect("表格外框");
+        assert!(
+            (f32::from(back.origin.y) - f32::from(before.origin.y)).abs() < 0.5
+                && (f32::from(back.size.height) - f32::from(before.size.height)).abs() < 0.5,
+            "工具栏收起不得移动表格：{before:?} → {back:?}"
         );
     }
 }

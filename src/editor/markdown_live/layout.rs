@@ -315,6 +315,91 @@ pub fn plan_with_refs(
     b.finish(kind)
 }
 
+/// Plan a prose row for the **editing caret** (Winc-style granular reveal):
+/// the line keeps its rendered style, and only the syntax markers of the
+/// inline element the caret touches (or the heading/quote prefix it touches)
+/// are shown as dimmed markers. `caret` is the source byte offset on `line`
+/// (`None` = no markers shown, e.g. other selected lines).
+///
+/// Unlike [`plan_with_refs`] with `reveal = true`, this never turns a whole
+/// line into raw source; the returned plan still records `revealed = true`
+/// so existing cursor-line / editing state rules stay intact.
+pub fn plan_edit(
+    line: &str,
+    block: &Block,
+    code_lang: Option<&str>,
+    refs: &HashMap<String, String>,
+    caret: Option<usize>,
+) -> RowPlan {
+    let mut b = Builder::new(line, false, refs);
+    b.touch_caret = caret;
+    let touched = |src: &Range<usize>| caret.is_some_and(|c| src.start <= c && c <= src.end);
+    let kind = match *block {
+        Block::Paragraph => {
+            b.inline_range(0..line.len(), false);
+            RowKind::Paragraph
+        }
+        Block::Definition { content } => {
+            b.hide(0..content);
+            b.inline_range(content..line.len(), false);
+            RowKind::Paragraph
+        }
+        Block::Heading { level, content } => {
+            let prefix = 0..content;
+            if touched(&prefix) {
+                b.emit(prefix, true, false, InlineStyle::default());
+            } else {
+                b.hide(prefix);
+            }
+            b.inline_range(content..line.len(), false);
+            RowKind::Heading(level)
+        }
+        Block::Quote { depth, content } => {
+            let prefix = 0..content;
+            if touched(&prefix) {
+                b.emit(prefix, true, false, InlineStyle::default());
+            } else {
+                b.hide(prefix);
+            }
+            b.inline_range(content..line.len(), false);
+            RowKind::Quote { depth }
+        }
+        Block::Bullet { content, .. } => {
+            b.hide(0..content);
+            b.inline_range(content..line.len(), false);
+            RowKind::Bullet {
+                cols: indent_cols(line),
+            }
+        }
+        Block::Ordered {
+            number, content, ..
+        } => {
+            b.hide(0..content);
+            b.inline_range(content..line.len(), false);
+            RowKind::Ordered {
+                cols: indent_cols(line),
+                number,
+            }
+        }
+        Block::Task {
+            checked, content, ..
+        } => {
+            b.hide(0..content);
+            b.inline_range(content..line.len(), checked);
+            RowKind::Task {
+                cols: indent_cols(line),
+                checked,
+            }
+        }
+        // Safety net for any non-prose kind routed here: fall back to the
+        // legacy full-reveal plan.
+        _ => return plan_with_refs(line, block, code_lang, true, refs),
+    };
+    let mut plan = b.finish(kind);
+    plan.revealed = true;
+    plan
+}
+
 /// Accumulates visible text, runs, and segments while walking a source line.
 struct Builder<'a> {
     line: &'a str,
@@ -328,6 +413,10 @@ struct Builder<'a> {
     /// Typora `.md-expand`: reveal markers **only** inside this byte range
     /// (the inline element under the caret). `None` = hide every marker.
     expand: Option<Range<usize>>,
+    /// Winc-style editing caret: absolute source byte offset on this line;
+    /// each inline element's markers are shown iff the caret touches that
+    /// element (inclusive boundaries). `None` = no touched markers.
+    touch_caret: Option<usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -342,6 +431,7 @@ impl<'a> Builder<'a> {
             links: Vec::new(),
             footnotes: Vec::new(),
             expand: None,
+            touch_caret: None,
         }
     }
 
@@ -588,16 +678,26 @@ impl<'a> Builder<'a> {
         let line = self.line;
         let content = &line[range.clone()];
         let inline = inline::parse_with_refs(content, self.refs);
-        for span in &inline.spans {
+        let caret_rel = self.touch_caret.and_then(|c| {
+            if c >= at && c <= at + content.len() {
+                Some(c - at)
+            } else {
+                None
+            }
+        });
+        for (si, span) in inline.spans.iter().enumerate() {
             let src = at + span.range.start..at + span.range.end;
             // Markers hide unless revealed, or unless they sit inside the
-            // expanded element (Typora: only the caret's own inline element shows
-            // its delimiters; the rest of the line stays rendered).
+            // expanded element (Typora table cell), or the editing caret
+            // touches the element owning this marker (Winc-style granular
+            // reveal: only that element's markers show, the rest stay hidden).
             let expanded = self
                 .expand
                 .as_ref()
                 .is_some_and(|ex| ex.start <= src.start && src.end <= ex.end);
-            if span.marker && !self.reveal && !expanded {
+            let touched = caret_rel
+                .is_some_and(|c| inline.marker_visible_for_caret(si, c));
+            if span.marker && !self.reveal && !expanded && !touched {
                 self.emit_hidden_marker(src, dim, span.style);
             } else if span.marker {
                 self.emit(src, span.marker, dim, span.style);
@@ -1116,5 +1216,116 @@ mod tests {
         let plan = plan_cell(line, 2..6, Some(2..6), &HashMap::new());
         assert_eq!(plan.visible, "a\\|b");
         assert_eq!(plan.segs.last().unwrap().src.end, 6);
+    }
+}
+
+#[cfg(test)]
+mod plan_edit_tests {
+    use super::*;
+    use crate::editor::markdown_live::block::{DocState, classify};
+
+    fn block_of(line: &str) -> Block {
+        let mut st = DocState::default();
+        classify("x", &mut st);
+        classify(line, &mut st)
+    }
+
+    fn covers(plan: &RowPlan, line: &str) {
+        let mut src_at = 0;
+        let mut vis_at = 0;
+        for seg in &plan.segs {
+            assert_eq!(seg.src.start, src_at, "segs must cover source in order");
+            assert_eq!(seg.vis.start, vis_at);
+            src_at = seg.src.end;
+            vis_at = seg.vis.end;
+        }
+        assert_eq!(src_at, line.len());
+        assert_eq!(vis_at, plan.visible.len());
+        let run_total: usize = plan.runs.iter().map(|r| r.len).sum();
+        assert_eq!(run_total, plan.visible.len(), "runs must cover visible");
+    }
+
+    #[test]
+    fn caret_inside_bold_reveals_only_bold_markers() {
+        let refs = HashMap::new();
+        let line = "see **bold** and [link](https://x.dev) ok";
+        let bold_at = line.find("bold").unwrap() + 1;
+        let plan = plan_edit(line, &block_of(line), None, &refs, Some(bold_at));
+        assert!(plan.revealed, "编辑光标行仍标记为 revealed");
+        assert_eq!(plan.visible, "see **bold** and link ok");
+        let marker_bytes: usize = plan
+            .runs
+            .iter()
+            .filter(|r| r.marker)
+            .map(|r| r.len)
+            .sum();
+        assert_eq!(marker_bytes, 4, "只显示粗体两侧的 ** 标记");
+        let link_at = line.find("link").unwrap() + 1;
+        let plan = plan_edit(line, &block_of(line), None, &refs, Some(link_at));
+        assert_eq!(plan.visible, "see bold and [link](https://x.dev) ok");
+        let marker_bytes: usize = plan
+            .runs
+            .iter()
+            .filter(|r| r.marker)
+            .map(|r| r.len)
+            .sum();
+        assert_eq!(
+            marker_bytes,
+            "[link](https://x.dev)".len() - "link".len(),
+            "只显示链接的括号/地址标记，粗体标记保持隐藏"
+        );
+    }
+
+    #[test]
+    fn caret_in_plain_text_keeps_all_inline_markers_hidden() {
+        let refs = HashMap::new();
+        let line = "see **bold** and [link](https://x.dev) ok";
+        let plan = plan_edit(line, &block_of(line), None, &refs, Some(2));
+        assert_eq!(plan.visible, "see bold and link ok");
+        assert!(plan.runs.iter().all(|r| !r.marker), "纯文字处不应显示任何标记");
+        let plan = plan_edit(line, &block_of(line), None, &refs, None);
+        assert_eq!(plan.visible, "see bold and link ok");
+    }
+
+    #[test]
+    fn heading_and_quote_prefixes_only_show_near_the_marker() {
+        let refs = HashMap::new();
+        let heading = "## Title";
+        let block = block_of(heading);
+        // caret at content start (byte 3) touches prefix 0..=3 -> visible
+        let p = plan_edit(heading, &block, None, &refs, Some(3));
+        assert_eq!(p.visible, "## Title");
+        assert!(p.runs[0].marker);
+        // caret deeper in heading text -> prefix hidden, text stays styled
+        let p = plan_edit(heading, &block, None, &refs, Some(5));
+        assert_eq!(p.visible, "Title");
+        assert!(p.runs.iter().all(|r| !r.marker));
+        covers(&p, heading);
+
+        let quote = "> quoted **bold**";
+        let block = block_of(quote);
+        let p = plan_edit(quote, &block, None, &refs, Some(0));
+        assert_eq!(p.visible, "> quoted bold");
+        let p = plan_edit(quote, &block, None, &refs, Some(5));
+        assert_eq!(p.visible, "quoted bold");
+        assert!(p.runs.iter().all(|r| !r.marker));
+        let p = plan_edit(quote, &block, None, &refs, Some(12));
+        assert_eq!(p.visible, "quoted **bold**");
+    }
+
+    #[test]
+    fn list_markers_stay_decorations_in_granular_edit() {
+        let refs = HashMap::new();
+        for line in ["- item **b**", "1. item **b**", "  - [ ] task **b**"] {
+            let block = block_of(line);
+            let p = plan_edit(line, &block, None, &refs, Some(1));
+            assert!(
+                p.visible.starts_with("item") || p.visible.starts_with("task"),
+                "{line:?} -> {:?}",
+                p.visible
+            );
+            assert!(!p.visible.contains("- ") && !p.visible.contains("1. "));
+            covers(&p, line);
+        }
     }
 }

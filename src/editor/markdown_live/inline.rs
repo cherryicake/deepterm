@@ -263,6 +263,21 @@ impl Inline {
         };
         (on_marker || at <= content.start || at >= content.end).then_some(el)
     }
+
+    /// Winc 风格标记显示判定：光标**接触**到某个元素（位于其中或紧贴其两端，
+    /// 含标记字节）时显示该元素的标记；嵌套元素只显示光标实际接触的构造。
+    ///
+    /// `span_idx` 是标记 span 的索引，`at` 是相对本次行内解析输入的光标字节。
+    pub fn marker_visible_for_caret(&self, span_idx: usize, at: usize) -> bool {
+        let Some(span) = self.spans.get(span_idx) else {
+            return false;
+        };
+        if !span.marker {
+            return false;
+        }
+        let owner = self.element_at(span.range.start);
+        owner.is_some_and(|r| r.start <= at && at <= r.end)
+    }
 }
 
 const NO_LINK: usize = usize::MAX;

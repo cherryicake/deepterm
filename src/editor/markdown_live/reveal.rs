@@ -563,6 +563,25 @@ pub fn classify_incremental_in_place(
     reprocessed
 }
 
+/// Lines that keep legacy whole-line raw reveal when the caret enters them,
+/// instead of the granular prose reveal ([`layout::plan_edit`]).
+fn raw_reveal_line(line: &str, block: &Block) -> bool {
+    let content = match block {
+        Block::Paragraph => 0,
+        Block::Heading { content, .. }
+        | Block::Quote { content, .. }
+        | Block::Bullet { content, .. }
+        | Block::Ordered { content, .. }
+        | Block::Task { content, .. }
+        | Block::Definition { content } => *content,
+        _ => return true,
+    };
+    let rest = line.get(content..).unwrap_or("").trim_start();
+    rest.eq_ignore_ascii_case("[TOC]")
+        || rest.starts_with("![")
+        || rest.starts_with("[!")
+}
+
 /// Plan a single row, including callout-card tracking and the callout-opener
 /// prefix strip.
 ///
@@ -582,6 +601,7 @@ fn plan_one(
     lang_before: &[Option<Arc<str>>],
     refs: &std::collections::HashMap<String, String>,
     revealed: &BTreeSet<usize>,
+    reveal: &Reveal,
     i: usize,
     prev_was_quote: bool,
     callout_kind: Option<CalloutKind>,
@@ -627,7 +647,30 @@ fn plan_one(
         Block::CodeLine => lang_before.get(i).and_then(|l| l.as_deref()),
         _ => None,
     };
-    let row_plan = plan_with_refs(line, block, lang, revealed.contains(&i), refs);
+    let is_revealed = revealed.contains(&i);
+    // Winc-style granular reveal for prose rows: keep the rendered styles and
+    // show only the markers of the syntax element(s) the caret touches. Whole
+    // raw-source reveal is kept for source-only blocks and for special lines
+    // (TOC / image-only / callout opener / footnote definition) whose editing
+    // model relies on raw text.
+    let row_plan = if is_revealed
+        && reveal.focused
+        && !reveal.read_only
+        && !reveal.show_source
+        && !raw_reveal_line(line, block)
+    {
+        let caret = if reveal.cursor.line == i {
+            Some(crate::editor::markdown_live::layout::byte_for_col(
+                line,
+                reveal.cursor.col,
+            ))
+        } else {
+            None
+        };
+        crate::editor::markdown_live::layout::plan_edit(line, block, lang, refs, caret)
+    } else {
+        plan_with_refs(line, block, lang, is_revealed, refs)
+    };
     (
         PlannedRow {
             line: i,
@@ -651,6 +694,7 @@ pub fn plan_range(
     classified: &Classified,
     refs: &std::collections::HashMap<String, String>,
     revealed: &BTreeSet<usize>,
+    reveal: &Reveal,
     start: usize,
     end: usize,
     mut prev_was_quote: bool,
@@ -665,6 +709,7 @@ pub fn plan_range(
             &classified.lang_before,
             refs,
             revealed,
+            reveal,
             i,
             prev_was_quote,
             callout_kind,
@@ -699,6 +744,7 @@ pub fn plan_rows_with_refs(
         classified,
         refdefs,
         &revealed,
+        &reveal,
         0,
         lines.len(),
         false,
@@ -740,7 +786,9 @@ mod tests {
         assert!(!rows[0].plan.revealed);
         assert_eq!(rows[0].plan.visible, "Hi");
         assert!(rows[2].plan.revealed);
-        assert_eq!(rows[2].plan.visible, "body **b**");
+        // 光标在普通文字（col 0）上：Winc 风格只显示被光标接触的元素标记，
+        // 行内 `**b**` 的标记保持隐藏，整行仍是渲染态。
+        assert_eq!(rows[2].plan.visible, "body b");
     }
 
     #[test]
@@ -1397,5 +1445,115 @@ mod incremental_classify_tests {
         assert_changed_is_superset(&prev, &inc, "multi-region edit");
         assert_eq!(inc.blocks, full.blocks, "multi-region edit diverged");
         assert_eq!(inc.lang_before, full.lang_before);
+    }
+}
+
+#[cfg(test)]
+mod granular_reveal_tests {
+    use super::*;
+
+    fn lines(s: &str) -> Vec<Line> {
+        crate::editor::markdown_live::model::lines_from_text(s)
+    }
+
+    fn reveal_at(line: usize, col: usize) -> Reveal {
+        Reveal {
+            cursor: Pos::new(line, col),
+            selection: None,
+            focused: true,
+            read_only: false,
+            show_source: false,
+        }
+    }
+
+    #[test]
+    fn prose_cursor_reveals_only_touched_element_markers() {
+        let ls = lines("see **bold** and [link](https://x.dev) ok\n");
+        let refs = defs_for_plain(&ls);
+        let plain = plan_rows_with_refs(
+            &ls,
+            &classify_document(&ls),
+            &refs,
+            reveal_at(0, 2),
+        );
+        assert!(plain[0].plan.revealed);
+        assert_eq!(plain[0].plan.visible, "see bold and link ok");
+        let bold_col = "see **bold**".find("bold").unwrap() + 1;
+        let bold = plan_rows_with_refs(
+            &ls,
+            &classify_document(&ls),
+            &refs,
+            reveal_at(0, bold_col),
+        );
+        assert_eq!(bold[0].plan.visible, "see **bold** and link ok");
+        let link_col = "see **bold** and [link](https://x.dev) ok"
+            .find("link")
+            .unwrap()
+            + 1;
+        let link = plan_rows_with_refs(
+            &ls,
+            &classify_document(&ls),
+            &refs,
+            reveal_at(0, link_col),
+        );
+        assert_eq!(
+            link[0].plan.visible,
+            "see bold and [link](https://x.dev) ok"
+        );
+    }
+
+    fn defs_for_plain(lines: &[Line]) -> std::collections::HashMap<String, String> {
+        // No reference definitions needed for inline parsing; empty map is fine.
+        let _ = lines;
+        std::collections::HashMap::new()
+    }
+
+    #[test]
+    fn heading_prefix_visibility_follows_caret_contact() {
+        let ls = lines("# Title\n");
+        let cls = classify_document(&ls);
+        let refs = std::collections::HashMap::new();
+        let near = plan_rows_with_refs(&ls, &cls, &refs, reveal_at(0, 1));
+        assert_eq!(near[0].plan.visible, "# Title");
+        let inside = plan_rows_with_refs(&ls, &cls, &refs, reveal_at(0, 5));
+        assert_eq!(inside[0].plan.visible, "Title");
+        assert!(inside[0].plan.runs.iter().all(|r| !r.marker));
+    }
+
+    #[test]
+    fn selection_lines_stay_rendered_except_caret_line() {
+        let ls = lines("**one**\n**two**\n");
+        let cls = classify_document(&ls);
+        let refs = std::collections::HashMap::new();
+        let r = Reveal {
+            cursor: Pos::new(0, 3),
+            selection: Some((Pos::new(0, 0), Pos::new(1, 2))),
+            focused: true,
+            read_only: false,
+            show_source: false,
+        };
+        let rows = plan_rows_with_refs(&ls, &cls, &refs, r);
+        assert!(rows[0].plan.revealed && rows[1].plan.revealed);
+        assert_eq!(rows[0].plan.visible, "**one**");
+        assert_eq!(
+            rows[1].plan.visible, "two",
+            "选区内的非光标行保持渲染态，不整行变成源码"
+        );
+    }
+
+    #[test]
+    fn show_source_still_reveals_every_marker() {
+        let ls = lines("see **bold** [link](https://x.dev)\n");
+        let cls = classify_document(&ls);
+        let refs = std::collections::HashMap::new();
+        let r = Reveal {
+            cursor: Pos::new(0, 2),
+            selection: None,
+            focused: true,
+            read_only: false,
+            show_source: true,
+        };
+        let rows = plan_rows_with_refs(&ls, &cls, &refs, r);
+        assert_eq!(rows[0].plan.visible, "see **bold** [link](https://x.dev)");
     }
 }
