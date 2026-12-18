@@ -11350,6 +11350,104 @@ impl Render for LiveMarkdownView {
             None
         };
 
+        // 文末脚注汇总卡片（MVP：定义行仍保留原位置，额外在底部汇总一份可
+        // 点击回跳的清单；show_source 源码模式不显示）。
+        if !self.show_source && !rows.is_empty() {
+            let mut defs: Vec<(usize, usize, String)> = Vec::new();
+            for row in rows.iter() {
+                let Block::FootnoteDef {
+                    label_start,
+                    label_end,
+                    content,
+                } = &row.block
+                else {
+                    continue;
+                };
+                let Some(src) = self.buffer.line(row.line) else {
+                    continue;
+                };
+                let label = src.get(*label_start..*label_end).unwrap_or("");
+                let number = footnote_numbers
+                    .get(&inline::norm_label(label))
+                    .copied()
+                    .unwrap_or(defs.len() + 1);
+                let text = src.get(*content..).unwrap_or("").trim().to_string();
+                defs.push((row.line, number, text));
+            }
+            if !defs.is_empty() {
+                let mut card = div()
+                    .id("live-footnote-summary")
+                    .debug_selector(|| "live-footnote-summary".into())
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .my_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(ui.border.opacity(0.5))
+                    .bg(ui.panel_background)
+                    .px(px(14.))
+                    .py(px(10.))
+                    .text_size(px(13.5))
+                    .line_height(rems(1.55))
+                    .child(
+                        div()
+                            .pb(px(4.))
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(ui.text_muted)
+                            .child("脚注"),
+                    );
+                for (def_line, num, text) in defs {
+                    card = card.child(
+                        div()
+                            .id(("live-footnote-summary-item", def_line))
+                            .debug_selector(|| "live-footnote-summary-item".into())
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap_1()
+                            .rounded(px(4.))
+                            .px(px(2.))
+                            .py(px(1.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui.tab_hover_background))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.jump_to_line(def_line, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(colors.accent.opacity(0.12))
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors.accent)
+                                    .child(format!("[{num}]")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(ui.text.opacity(0.9))
+                                    .child(text),
+                            ),
+                    );
+                }
+                row_els.push(card.into_any_element());
+            }
+        }
+
         // Preview-parity container: centered 780px column, no editor chrome.
         div()
             .id("live-markdown")
@@ -18429,6 +18527,52 @@ mod links_and_footnotes_tests {
             assert!(v.jump_to_footnote_ref("n", cx));
             assert_eq!(v.buffer.cursor().line, 6);
         });
+    }
+
+    #[gpui::test]
+    fn footnote_summary_card_renders_and_hides_in_source_mode(cx: &mut gpui::TestAppContext) {
+        struct Host(gpui::Entity<LiveMarkdownView>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.0.clone()
+            }
+        }
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        const DOC: &str = "# Intro\n\nSee [^a] and [^b].\n\n[^a]: first note\n[^b]: second note\n";
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(DOC, cx))));
+        let view = host.read_with(cx, |h, _| h.0.clone());
+        view.update(cx, |v, cx| {
+            v.edit_no_scroll(cx, |m| m.move_to(0, 0, false));
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let card = cx
+            .debug_bounds("live-footnote-summary")
+            .expect("底部脚注汇总卡片必须渲染");
+        assert!(card.size.height > px(0.0), "脚注卡片高度应为正：{card:?}");
+        assert!(
+            cx.debug_bounds("live-footnote-summary-item").is_some(),
+            "脚注汇总至少列出条定义"
+        );
+        view.update(cx, |v, cx| v.toggle_show_source(cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("live-footnote-summary").is_none(),
+            "源码模式不应显示底部脚注汇总"
+        );
     }
 }
 
