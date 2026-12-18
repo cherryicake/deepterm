@@ -91,6 +91,8 @@ pub fn builtin_candidates() -> &'static HashMap<&'static str, Vec<Candidate>> {
         );
         insert("c", vec![("clangd", &[])]);
         insert("cpp", vec![("clangd", &[])]);
+        // CUDA 的 LSP 就是 C++ 的 clangd（clang 原生支持 `.cu` / CUDA 模式）。
+        insert("cuda", vec![("clangd", &[])]);
         insert("json", vec![("vscode-json-language-server", &["--stdio"])]);
         insert("html", vec![("vscode-html-language-server", &["--stdio"])]);
         insert("css", vec![("vscode-css-language-server", &["--stdio"])]);
@@ -990,6 +992,26 @@ mod tests {
                 false
             )
             .is_none()
+        );
+    }
+
+    /// CUDA 复用 C++ 的 clangd；此前内置表只认 `c`/`cpp`，`.cu` 文件
+    /// 即使语法识别成 `cuda`，状态栏也不会有 LSP 入口。
+    #[test]
+    fn cuda_uses_clangd_like_cpp() {
+        let settings = LspContent {
+            enabled: true,
+            servers: HashMap::new(),
+        };
+        assert!(language_known(&settings, "cuda"));
+        assert_eq!(
+            launch_gate("cuda", &settings, false),
+            vec![("clangd".to_string(), Vec::<String>::new())]
+        );
+        assert_eq!(
+            launch_gate("cpp", &settings, false),
+            launch_gate("cuda", &settings, false),
+            "CUDA 与 C++ 应走同一个 clangd 候选"
         );
     }
 

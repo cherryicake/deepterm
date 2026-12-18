@@ -1167,10 +1167,11 @@ impl InputState {
     pub(crate) fn line_comment_token(language: Option<&str>) -> Option<&'static str> {
         // 语言名与 editor::syntax::languages 的 Language::id 对应
         Some(match language? {
-            "rust" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp" | "kotlin"
-            | "swift" | "java" | "zig" => "//",
+            "rust" | "javascript" | "typescript" | "tsx" | "go" | "c" | "cpp" | "cuda"
+            | "kotlin" | "swift" | "java" | "zig" => "//",
             "python" | "bash" | "makefile" | "toml" | "yaml" | "ruby" | "perl" => "#",
             "lua" | "sql" => "--",
+            "asm" | "nasm" | "assembly" => ";",
             _ => return None,
         })
     }

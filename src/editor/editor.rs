@@ -9582,8 +9582,11 @@ pub(crate) fn guess_language_from_extension(path: &Path) -> String {
             // 也当 python 文档处理）。
             "py" | "pyi" => "python",
             "go" => "go",
-            "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp"
+            | "tpp" | "ixx" | "cppm" | "ino" | "C" => "cpp",
+            "cu" | "cuh" | "CU" | "CUH" => "cuda",
             "c" | "h" => "c",
+            "asm" | "s" | "S" | "nasm" => "asm",
             "html" | "htm" | "vue" | "svelte" => "html",
             "css" | "scss" | "sass" => "css",
             "md" | "markdown" => "markdown",

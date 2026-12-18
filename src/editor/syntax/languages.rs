@@ -7,8 +7,10 @@ pub enum Language {
     Json,
     Plain,
     Bash,
+    Asm,
     C,
     Cpp,
+    Cuda,
     Css,
     Go,
     Html,
@@ -44,8 +46,10 @@ impl Language {
         match self {
             Self::Plain => "text",
             Self::Bash => "bash",
+            Self::Asm => "asm",
             Self::C => "c",
             Self::Cpp => "cpp",
+            Self::Cuda => "cuda",
             Self::Css => "css",
             Self::Go => "go",
             Self::Html => "html",
@@ -73,8 +77,10 @@ impl Language {
         match self {
             Self::Plain => "Plain Text",
             Self::Bash => "Bash",
+            Self::Asm => "Assembly",
             Self::C => "C",
             Self::Cpp => "C++",
+            Self::Cuda => "CUDA",
             Self::Css => "CSS",
             Self::Go => "Go",
             Self::Html => "HTML",
@@ -103,8 +109,10 @@ impl Language {
     pub fn from_id(s: &str) -> Self {
         match s {
             "bash" | "sh" => Self::Bash,
+            "asm" | "assembly" | "nasm" => Self::Asm,
             "c" => Self::C,
             "cpp" | "c++" => Self::Cpp,
+            "cuda" | "cu" => Self::Cuda,
             "css" | "scss" => Self::Css,
             "go" => Self::Go,
             "html" => Self::Html,
@@ -196,7 +204,26 @@ impl Language {
             ),
             Self::Cpp => (
                 tree_sitter_cpp::LANGUAGE,
-                tree_sitter_cpp::HIGHLIGHT_QUERY,
+                // Vendored: tree-sitter-cpp's crate query declares
+                // `inherits: c`, which the Rust runtime does not expand, so
+                // use the combined C base + C++ rules.
+                include_str!("languages/cpp/highlights.scm"),
+                "",
+                "",
+            ),
+            Self::Cuda => (
+                tree_sitter_cuda::LANGUAGE,
+                concat!(
+                    include_str!("languages/cpp/highlights.scm"),
+                    "\n",
+                    include_str!("languages/cuda/highlights.scm"),
+                ),
+                "",
+                "",
+            ),
+            Self::Asm => (
+                tree_sitter_asm::LANGUAGE,
+                tree_sitter_asm::HIGHLIGHTS_QUERY,
                 "",
                 "",
             ),

@@ -126,6 +126,23 @@ fn type_stubs_are_python_not_text() {
     );
 }
 
+#[test]
+fn cuda_and_asm_extensions_are_recognized() {
+    for name in ["kernel.cu", "kernel.cuh", "/x/y/a.CU"] {
+        let got = super::guess_language_from_extension(std::path::Path::new(name));
+        assert_eq!(got, "cuda", "{name} 是 CUDA 源码");
+    }
+    for name in ["boot.asm", "start.S", "entry.s", "lib.nasm"] {
+        let got = super::guess_language_from_extension(std::path::Path::new(name));
+        assert_eq!(got, "asm", "{name} 是汇编源码");
+    }
+    // C++ header/source extensions still map to cpp after widening.
+    for name in ["a.cpp", "a.cc", "a.cxx", "a.hpp", "a.hh", "a.hxx", "a.ipp"] {
+        let got = super::guess_language_from_extension(std::path::Path::new(name));
+        assert_eq!(got, "cpp", "{name} 是 C++ 源码");
+    }
+}
+
 /// 跳转归属表的键**含主机**：`/srv/app/main.py` 在两台主机上是两个文件，
 /// 各自的服务器也是两个进程——键撞了就会让一台主机的根把另一台的顶掉。
 /// 这与 `ServerKey` 用 `(root, language, 主机)` 认身份是同一个理由。

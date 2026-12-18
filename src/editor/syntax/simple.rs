@@ -178,8 +178,24 @@ impl SimpleHighlighter {
             "cpp" | "c++" => Self::setup_language(
                 &mut parser,
                 tree_sitter_cpp::LANGUAGE.into(),
-                tree_sitter_cpp::HIGHLIGHT_QUERY,
+                include_str!("languages/cpp/highlights.scm"),
                 "cpp",
+            ),
+            "cuda" | "cu" => Self::setup_language(
+                &mut parser,
+                tree_sitter_cuda::LANGUAGE.into(),
+                concat!(
+                    include_str!("languages/cpp/highlights.scm"),
+                    "\n",
+                    include_str!("languages/cuda/highlights.scm"),
+                ),
+                "cuda",
+            ),
+            "asm" | "assembly" | "nasm" => Self::setup_language(
+                &mut parser,
+                tree_sitter_asm::LANGUAGE.into(),
+                tree_sitter_asm::HIGHLIGHTS_QUERY,
+                "asm",
             ),
             "bash" | "sh" => Self::setup_language(
                 &mut parser,
@@ -1336,5 +1352,135 @@ export function App() { return <div className="a">hi</div>; }
             styles.iter().any(|(r, _)| r.start <= pos && r.end > pos),
             "yaml key has a style"
         );
+    }
+
+    /// C++：运行时不会展开查询的 `inherits: c`，所以 vendored 查询必须
+    /// 自己包含 C 基础规则 + C++ 规则。这里守住整条链路：关键字、注释、
+    /// 字符串、数字、类型、函数声明/调用。
+    #[test]
+    fn test_cpp_highlights_full_query() {
+        let code = r#"#include <vector>
+// note
+class Foo {
+public:
+    int add(int a, int b) { return a + b; }
+};
+int main() {
+    std::vector<int> v;
+    Foo f;
+    const char* s = "hi";
+    return f.add(1, 2);
+}
+"#;
+        let mut h = SimpleHighlighter::new("cpp");
+        let rope = Rope::from_str(code);
+        assert!(h.update(None, &rope, None));
+        let theme = test_theme();
+        let styles = h.styles(&(0..code.len()), &theme);
+        let color_at = |needle: &str| {
+            let pos = code
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in code"));
+            styles
+                .iter()
+                .find(|(r, _)| r.start <= pos && r.end > pos)
+                .unwrap_or_else(|| panic!("style covers `{needle}`"))
+                .1
+                .color
+        };
+        assert_eq!(color_at("#include"), Some(gpui::red()), "preprocessor directive");
+        assert_eq!(color_at("// note"), Some(gpui::red()), "line comment");
+        assert_eq!(color_at("\"hi\""), Some(gpui::blue()), "string literal");
+        assert_eq!(color_at("return"), Some(gpui::red()), "keyword");
+        assert_eq!(color_at("int"), Some(gpui::blue()), "primitive type");
+        assert_eq!(color_at("Foo"), Some(gpui::blue()), "class name as type");
+        assert_eq!(color_at("std"), Some(gpui::blue()), "namespace as type");
+        assert_eq!(color_at("add"), Some(gpui::green()), "function declaration");
+        assert_eq!(color_at("main"), Some(gpui::green()), "main function");
+        assert_eq!(color_at("1"), Some(gpui::yellow()), "number literal");
+        assert_eq!(color_at("f"), Some(gpui::rgb(0xffeb3b).into()), "variable");
+    }
+
+    /// CUDA：并入 C++ 基础查询，同时命中 CUDA 修饰符 / 内建变量 / `<<<>>>`；
+    /// ASM：指令、寄存器、注释、数字。
+    #[test]
+    fn test_cuda_and_asm_highlights() {
+        let theme = test_theme();
+
+        let cuda = r#"__global__ void kernel(float* a) {
+    int i = threadIdx.x;
+    a[i] = 1.0f;
+}
+int main() {
+    kernel<<<1, 32>>>(nullptr);
+    return 0;
+}
+"#;
+        let mut h = SimpleHighlighter::new("cuda");
+        let rope = Rope::from_str(cuda);
+        assert!(h.update(None, &rope, None));
+        let styles = h.styles(&(0..cuda.len()), &theme);
+        let color_at = |needle: &str| {
+            let pos = cuda
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in cuda code"));
+            styles
+                .iter()
+                .find(|(r, _)| r.start <= pos && r.end > pos)
+                .unwrap_or_else(|| panic!("style covers `{needle}`"))
+                .1
+                .color
+        };
+        assert_eq!(
+            color_at("__global__"),
+            Some(gpui::red()),
+            "CUDA execution-space modifier"
+        );
+        assert_eq!(
+            color_at("kernel"),
+            Some(gpui::green()),
+            "kernel function declaration"
+        );
+        assert_eq!(
+            color_at("threadIdx"),
+            Some(gpui::rgb(0xff9800).into()),
+            "CUDA built-in index"
+        );
+        assert_eq!(
+            color_at("<<<"),
+            Some(gpui::rgb(0xcaccca).into()),
+            "kernel launch bracket"
+        );
+        assert_eq!(
+            color_at("return"),
+            Some(gpui::red()),
+            "C++ base keyword in CUDA"
+        );
+
+        let asm = "section .text\nglobal main\nmain:\n    mov eax, 1 ; note\n    ret\n";
+        let mut h = SimpleHighlighter::new("asm");
+        let rope = Rope::from_str(asm);
+        assert!(h.update(None, &rope, None));
+        let theme = test_theme();
+        let styles = h.styles(&(0..asm.len()), &theme);
+        let color_at = |needle: &str| {
+            let pos = asm
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in asm code"));
+            styles
+                .iter()
+                .find(|(r, _)| r.start <= pos && r.end > pos)
+                .unwrap_or_else(|| panic!("style covers `{needle}`"))
+                .1
+                .color
+        };
+        assert_eq!(color_at("mov"), Some(gpui::green()), "instruction mnemonic");
+        assert_eq!(
+            color_at("eax"),
+            Some(gpui::rgb(0xff9800).into()),
+            "register"
+        );
+        assert_eq!(color_at("; note"), Some(gpui::red()), "asm comment");
+        assert_eq!(color_at("1"), Some(gpui::yellow()), "immediate");
     }
 }

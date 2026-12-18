@@ -116,6 +116,8 @@ fn comment_tokens_by_language() {
     assert_eq!(InputState::line_comment_token(Some("rust")), Some("//"));
     assert_eq!(InputState::line_comment_token(Some("python")), Some("#"));
     assert_eq!(InputState::line_comment_token(Some("lua")), Some("--"));
+    assert_eq!(InputState::line_comment_token(Some("cuda")), Some("//"));
+    assert_eq!(InputState::line_comment_token(Some("asm")), Some(";"));
     // 无行注释语义/暂不支持的语言
     assert_eq!(InputState::line_comment_token(Some("json")), None);
     assert_eq!(InputState::line_comment_token(Some("css")), None);
