@@ -120,6 +120,11 @@ type ImageLoader = Arc<dyn Fn() -> Result<(Arc<gpui::Image>, (u32, u32)), String
 
 /// 编辑器展开/收起动画时长（与侧边栏展开动画一致，ease_in_out）。
 const EDITOR_OPEN_ANIMATION_MS: u64 = 120;
+/// Cmd/Ctrl 悬停探测 definition 的防抖时长（毫秒）。
+///
+/// 只在指针于同一个词上停稳后发一次 `textDocument/definition`；验证通过才
+/// 画下划线，避免在注释/字符串等不可跳转位置显示误导性提示。
+const GOTO_LINK_PROBE_DELAY_MS: u64 = 80;
 
 actions!(
     editor_panel,
@@ -470,6 +475,26 @@ pub struct EditorOpenFileInfo {
     pub diff_repo: Option<crate::editor::git_repository::GitRepository>,
 }
 
+/// 一次 Cmd/Ctrl 跳转链接探测的缓存键。
+///
+/// 指针在同一词内移动时键不变，不会重复请求 LSP；切词/切标签/文本变化/
+/// URI 变化都会生成新键，旧请求由代号比对丢弃。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GotoLinkProbeKey {
+    editor_id: gpui::EntityId,
+    uri: lsp_types::Url,
+    range: std::ops::Range<usize>,
+    offset: usize,
+    text_version: u64,
+}
+
+#[derive(Clone, Debug)]
+struct GotoLinkProbeState {
+    key: GotoLinkProbeKey,
+    /// `true` = LSP 已返回可跳转目标；`false` = 正在等待或已确认不可跳转。
+    verified: bool,
+}
+
 /// `open_local_file_inner` / `open_remote_file_inner` 的附加选项。
 ///
 /// 只剩「静默」一个维度：展示形态不再由调用方指定——`.md` 一律走实时
@@ -812,6 +837,12 @@ pub struct Editor {
     code_action_restore_focus: bool,
     /// 问题标签页快照指纹（`None` = 下次刷新必须重建）。
     problems_stamp: Option<u64>,
+    /// Cmd/Ctrl 悬停跳转链接的当前探测状态（见 [`GotoLinkProbeKey`]）。
+    goto_link_probe: Option<GotoLinkProbeState>,
+    /// 跳转链接探测代号：改写它即可作废旧后台响应。
+    goto_link_probe_generation: u64,
+    /// 跳转链接防抖/请求任务句柄（替换即 detach，由代号保证结果不写回）。
+    goto_link_probe_task: Option<gpui::Task<()>>,
     /// LSP 悬浮提示浮层状态。
     hover: hover::HoverState,
     /// LSP 补全菜单状态。
@@ -1056,6 +1087,9 @@ impl Editor {
             code_action_menu_position: None,
             code_action_restore_focus: false,
             problems_stamp: None,
+            goto_link_probe: None,
+            goto_link_probe_generation: 0,
+            goto_link_probe_task: None,
             hover: hover::HoverState::new(),
             completion: completion::CompletionState::new(),
             rename_panel: None,
@@ -2240,6 +2274,7 @@ impl Editor {
         self.code_action_menu_position = None;
         self.code_action_restore_focus = false;
         self.problems_stamp = None;
+        self.stop_goto_link_probe();
         self.preview_file_id = None;
         self.loading_gens.clear();
         self.editor_state_subscriptions.clear();
@@ -3501,11 +3536,19 @@ impl Editor {
         .detach();
     }
 
+    /// 停止当前跳转链接探测并让在飞响应作废（不碰 InputState 的下划线状态）。
+    fn stop_goto_link_probe(&mut self) {
+        self.goto_link_probe = None;
+        self.goto_link_probe_task = None;
+        self.goto_link_probe_generation = self.goto_link_probe_generation.wrapping_add(1);
+    }
+
     /// 更新 Cmd/Ctrl 悬停下的跳转链接下划线范围。
     ///
-    /// 与 `goto_definition_at_click` 使用同一套触发条件（secondary 修饰键 +
-    /// 指针在正文 + 当前 LSP 支持 definition）。有目标时把符号的词范围写进
-    /// `InputState`，由 `TextElement` 画实线下划线并切手型指针；否则清空。
+    /// 不再仅凭「指针下是个词」就画下划线：先以词起点向 LSP 发
+    /// `textDocument/definition`（80ms 防抖、同词复用），只有服务器真的返回
+    /// 可跳转目标时才写入 `InputState`，由 `TextElement` 画实线下划线与手型
+    /// 指针。注释、字符串、关键字等跳转无结果的位置不会出现标记。
     fn update_goto_link_highlight(
         &mut self,
         position: Option<gpui::Point<Pixels>>,
@@ -3513,31 +3556,125 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let Some(editor) = self.active_text_editor(cx) else {
+            self.stop_goto_link_probe();
             return;
         };
-        let range = if secondary
-            && self
+
+        let candidate = if secondary {
+            let client = self
                 .active_lsp_client(cx)
-                .is_some_and(|client| client.supports_definition())
-        {
-            position.and_then(|position| {
-                let state = editor.read(cx);
-                if !state.click_is_in_text(position)
-                    || state.hover_popover_contains(position)
-                    || state.hover_keyboard_takeover()
-                {
-                    return None;
-                }
-                let offset = state.hover_offset_for_mouse(position)?;
-                state.text.word_range(offset)
-            })
+                .filter(|client| client.supports_definition());
+            let uri = self
+                .active_lsp_session()
+                .map(|session| session.uri().clone());
+            match (client, uri) {
+                (Some(client), Some(uri)) => position.and_then(|position| {
+                    let state = editor.read(cx);
+                    if !state.click_is_in_text(position)
+                        || state.hover_popover_contains(position)
+                        || state.hover_keyboard_takeover()
+                    {
+                        return None;
+                    }
+                    let offset = state.hover_offset_for_mouse(position)?;
+                    let range = state.text.word_range(offset)?;
+                    let probe_offset = range.start;
+                    let text_version = state.text_version;
+                    let lsp_position = crate::editor::lsp::features::offset_to_position(
+                        state.text(),
+                        probe_offset,
+                    );
+                    let key = GotoLinkProbeKey {
+                        editor_id: editor.entity_id(),
+                        uri: uri.clone(),
+                        range: range.clone(),
+                        offset: probe_offset,
+                        text_version,
+                    };
+                    Some((key, range, lsp_position, client, uri))
+                }),
+                _ => None,
+            }
         } else {
             None
         };
-        editor.update(cx, |state, cx| state.set_goto_link_range(range, cx));
+
+        let Some((key, range, lsp_position, client, uri)) = candidate else {
+            self.clear_goto_link_highlight(cx);
+            return;
+        };
+
+        // 同一词上移动：复用已有探测结果（已通过 → 保持/恢复下划线；
+        // 等待中或已确认不可跳转 → 保持清除，不重复发请求）。
+        if let Some(probe) = self.goto_link_probe.as_ref()
+            && probe.key == key
+        {
+            let range = if probe.verified { Some(range) } else { None };
+            editor.update(cx, |state, cx| state.set_goto_link_range(range, cx));
+            return;
+        }
+
+        // 新目标：先清掉旧下划线与旧探测，等 LSP 验证通过再显示。
+        self.stop_goto_link_probe();
+        self.goto_link_probe = Some(GotoLinkProbeState {
+            key: key.clone(),
+            verified: false,
+        });
+        editor.update(cx, |state, cx| state.set_goto_link_range(None, cx));
+
+        self.goto_link_probe_generation = self.goto_link_probe_generation.wrapping_add(1);
+        let generation = self.goto_link_probe_generation;
+        let probe_editor = editor.downgrade();
+        let probe_range = range;
+        let text_version = key.text_version;
+        self.goto_link_probe_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(GOTO_LINK_PROBE_DELAY_MS))
+                .await;
+            let still_current = this
+                .update(cx, |this, _cx| {
+                    this.goto_link_probe_generation == generation
+                        && this
+                            .goto_link_probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.key == key)
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let has_location = client
+                .goto_definition(&uri, lsp_position)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|response| crate::editor::lsp::features::first_location(&response))
+                .is_some();
+            this.update(cx, |this, cx| {
+                if this.goto_link_probe_generation != generation {
+                    return;
+                }
+                let Some(probe) = this.goto_link_probe.as_mut() else {
+                    return;
+                };
+                if probe.key != key {
+                    return;
+                }
+                probe.verified = has_location;
+                if has_location {
+                    let _ = probe_editor.update(cx, |state, cx| {
+                        if state.text_version == text_version {
+                            state.set_goto_link_range(Some(probe_range), cx);
+                        }
+                    });
+                }
+            })
+            .ok();
+        }));
     }
 
     fn clear_goto_link_highlight(&mut self, cx: &mut Context<Self>) {
+        self.stop_goto_link_probe();
         if let Some(editor) = self.active_text_editor(cx) {
             editor.update(cx, |state, cx| state.set_goto_link_range(None, cx));
         }
@@ -3583,6 +3720,7 @@ impl Editor {
         if !editor.read(cx).click_is_in_text(event.position) {
             return;
         }
+        self.stop_goto_link_probe();
         editor.update(cx, |state, cx| state.set_goto_link_range(None, cx));
         self.goto_kind(LspGotoKind::Definition, window, cx);
     }
@@ -7970,6 +8108,7 @@ impl Editor {
         // （不随 tab 走），不清的话菜单锚点/替换区间会属于旧文件，确认时
         // 把候选插进新文件。点当前 tab 不算切换，保留菜单。
         if self.active_file_id.as_deref() != Some(id) {
+            self.stop_goto_link_probe();
             if let Some(previous) = self.active_text_editor(cx) {
                 // Cmd/Ctrl 跳转下划线属于旧标签，切走后不能留着。
                 previous.update(cx, |state, cx| state.set_goto_link_range(None, cx));
@@ -8728,6 +8867,7 @@ impl Editor {
 
             let was_active = self.active_file_id.as_ref().map(|s| s.as_ref()) == Some(id);
             if was_active {
+                self.stop_goto_link_probe();
                 let next_id = if index < self.open_files.len() {
                     Some(self.open_files[index].id.clone())
                 } else if !self.open_files.is_empty() {
