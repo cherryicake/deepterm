@@ -27,6 +27,7 @@ pub mod md_image;
 pub mod rename;
 pub mod symbols;
 pub mod syntax;
+pub mod vim;
 pub use editor::*;
 
 #[cfg(test)]

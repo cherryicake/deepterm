@@ -42,7 +42,7 @@ fn observe(cx: &mut App) {
         crate::keymap::reload(cx);
         // 关闭 vim 时清掉各编辑器残留的模式状态：否则 Normal 模式会继续
         // 吞掉按键，而 vim 键位表已卸载——编辑器在重启前无法输入。
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
     })
     .detach();
 }

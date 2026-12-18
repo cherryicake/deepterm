@@ -146,7 +146,7 @@ impl RenderOnce for EditorInput {
             // 嵌套在编辑器里的查找框会命中**祖先**的 `VimControl`。带上
             // 这个标记后，`vim.json` 里每段谓词的 `!NoVim` 在整条栈上求值，
             // 于是祖先再深也匹配不上。
-            key_context.add(crate::vim::NO_VIM_CONTEXT);
+            key_context.add(crate::editor::vim::NO_VIM_CONTEXT);
         }
         // 补全菜单可见时把状态写进键位上下文。
         //

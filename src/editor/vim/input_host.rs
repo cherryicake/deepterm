@@ -1,6 +1,6 @@
 //! `InputState`（代码编辑器 / 文本编辑器）的 [`VimHost`] 适配器。
 //!
-//! 与 `LiveMarkdownView` 的适配器共享 [`crate::vim::engine::VimActions`] 中
+//! 与 `LiveMarkdownView` 的适配器共享 [`crate::editor::vim::engine::VimActions`] 中
 //! 的全部按键处理、motion/object/operator 与寄存器逻辑；这里只提供
 //! `InputState` 的文本/选区/历史/视图原语与搜索/注释等宿主特定动作。
 
@@ -59,12 +59,7 @@ impl<'a> VimHost<Context<'a, InputState>> for InputState {
         self.selection_reversed = reversed;
     }
 
-    fn vim_move_to(
-        &mut self,
-        offset: usize,
-        _bias: Option<Bias>,
-        cx: &mut Context<InputState>,
-    ) {
+    fn vim_move_to(&mut self, offset: usize, _bias: Option<Bias>, cx: &mut Context<InputState>) {
         InputState::move_to(self, offset, None, cx);
     }
 
@@ -206,11 +201,7 @@ impl<'a> VimHost<Context<'a, InputState>> for InputState {
         }
     }
 
-    fn vim_toggle_comment_impl(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<InputState>,
-    ) {
+    fn vim_toggle_comment_impl(&mut self, window: &mut Window, cx: &mut Context<InputState>) {
         self.toggle_comment(&crate::components::input::ToggleComment, window, cx);
     }
 }

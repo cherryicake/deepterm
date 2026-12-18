@@ -63,9 +63,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, App, BoxShadow, Context, CursorStyle, Element, ElementId, Entity,
-    GlobalElementId, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
-    Subscription, WeakEntity, Window, actions, div, point, px,
+    Animation, AnimationExt, App, BoxShadow, ClickEvent, Context, CursorStyle, Element, ElementId,
+    Entity, GlobalElementId, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
+    Subscription, WeakEntity, Window, actions, div, point, px, svg,
 };
 
 use crate::assets::Icon;
@@ -84,11 +84,11 @@ use crate::editor::image_viewer::{ActualSize, FitToView, ResetZoom, ZoomIn, Zoom
 use crate::editor::rename;
 use crate::editor::symbols;
 use crate::editor::syntax::languages::Language;
+use crate::editor::vim::engine::VimActions as _;
 use crate::file_manager::filesystem::RemoteFileSystem;
 use crate::file_manager::watcher::{FsChangeEvent, FsChangeKind, WatcherContext};
 use crate::ssh::SshConnectionConfig;
 use crate::theme::ActiveTheme;
-use crate::vim::engine::VimActions as _;
 use crate::workspace::tab_bar::{DraggedTab, TabBar, TabItem};
 
 const EDITOR_DEFAULT_WIDTH: f32 = 680.0;
@@ -658,6 +658,9 @@ pub struct Editor {
     /// 文件树单击打开的临时预览标签；普通打开/编辑会将其固定。
     preview_file_id: Option<SharedString>,
     width: f32,
+    /// 用户通过面板右上角 `-` 按钮收起编辑器；文件与标签保留，重新打开/切换
+    /// 文件时自动展开。收起期间目标宽度为 0，主区占满剩余空间。
+    collapsed: bool,
     resize_drag_x: Option<Pixels>,
     /// 上帧窗口宽：`render` 用它算窗口增量并按比例跟随（`width` 保持
     /// 固定 px，拖拽/最小宽度语义不变）。0 表示尚未记录（首帧只记不跟）。
@@ -952,6 +955,7 @@ impl Editor {
             active_file_id: None,
             preview_file_id: None,
             width: EDITOR_DEFAULT_WIDTH,
+            collapsed: false,
             resize_drag_x: None,
             last_window_width: 0.0,
             window_follow_limit: f32::INFINITY,
@@ -1019,6 +1023,41 @@ impl Editor {
 
     pub fn is_empty(&self) -> bool {
         self.open_files.is_empty()
+    }
+
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    /// 收起编辑器面板（保留所有打开的文件与状态，仅将面板宽度动画收至 0）。
+    pub fn collapse_editor(&mut self, cx: &mut Context<Self>) {
+        if self.collapsed || self.open_files.is_empty() {
+            return;
+        }
+        self.collapsed = true;
+        self.resize_drag_x = None;
+        self.open_anim_epoch = self.open_anim_epoch.wrapping_add(1);
+        self.panel_anim_epoch = self.panel_anim_epoch.wrapping_add(1);
+        self.panel_anim_start = self.width;
+        self.panel_anim_end = 0.0;
+        self.panel_anim_ms = EDITOR_OPEN_ANIMATION_MS;
+        cx.notify();
+        self.notify_app_window(cx);
+    }
+
+    /// 重新展开被收起的编辑器面板（打开/切换文件时调用）。
+    pub fn expand_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.collapsed {
+            return;
+        }
+        self.collapsed = false;
+        self.open_anim_epoch = self.open_anim_epoch.wrapping_add(1);
+        self.panel_anim_epoch = self.panel_anim_epoch.wrapping_add(1);
+        self.panel_anim_start = 0.0;
+        self.panel_anim_end = self.width;
+        self.panel_anim_ms = EDITOR_OPEN_ANIMATION_MS;
+        cx.notify();
+        self.notify_app_window(cx);
     }
 
     /// 展开/收起动画纪元（供 AppWindow 同步标题栏 padding 动画）。
@@ -1106,8 +1145,8 @@ impl Editor {
         ms: u64,
         cx: &mut Context<Self>,
     ) {
-        // 空编辑器不参与布局（宽度目标为 0），变化的宽度全部归主区。
-        if self.is_empty() {
+        // 隐藏状态（空或无文件 / 用户收起）：宽度目标为 0，变化的宽度归主区。
+        if self.is_empty() || self.collapsed {
             return;
         }
         let max_w = limit.max(EDITOR_MIN_WIDTH);
@@ -2167,7 +2206,7 @@ impl Editor {
     /// 上限 `window_follow_limit`（窗口宽 − 侧边栏占位 − 主区最小宽）保证
     /// 跟随不会把主区挤出窗口。
     fn apply_window_follow(&mut self, win_w: f32) {
-        if self.last_window_width > 0.0 {
+        if self.last_window_width > 0.0 && !self.collapsed {
             let dw = win_w - self.last_window_width;
             if dw.abs() > 0.5 {
                 let max_w = self.window_follow_limit.max(EDITOR_MIN_WIDTH);
@@ -2208,14 +2247,14 @@ impl Editor {
         if cx.try_global::<crate::settings::SettingsStore>().is_none() {
             return;
         }
-        let enabled = crate::vim::enabled(cx);
+        let enabled = crate::editor::vim::enabled(cx);
         crate::settings::SettingsStore::update_user(cx, |content| {
             content.vim.enabled = !enabled;
         });
         // `settings::observe` 在正常启动路径也会做这两件事；这里显式调用是为了
         // 组件测试/嵌入式渲染没有注册 observe 时也能立刻生效。
         crate::keymap::reload(cx);
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
         cx.notify();
     }
 
@@ -2236,7 +2275,7 @@ impl Editor {
         let visual = editor.read(cx).vim.as_ref().is_some_and(|vim| {
             matches!(
                 vim.mode,
-                crate::vim::VimMode::Visual | crate::vim::VimMode::VisualLine
+                crate::editor::vim::VimMode::Visual | crate::editor::vim::VimMode::VisualLine
             )
         });
         // `2:` 这类前缀不应把计数留到命令执行后的下一次移动。
@@ -2265,7 +2304,8 @@ impl Editor {
                 if let Some(vim) = state.vim.as_ref() {
                     let was_visual = matches!(
                         vim.mode,
-                        crate::vim::VimMode::Visual | crate::vim::VimMode::VisualLine
+                        crate::editor::vim::VimMode::Visual
+                            | crate::editor::vim::VimMode::VisualLine
                     );
                     if was_visual {
                         let cursor = state.cursor();
@@ -2273,7 +2313,7 @@ impl Editor {
                     }
                 }
                 if state.vim.is_some() {
-                    state.vim_switch_mode(crate::vim::VimMode::Normal, cx);
+                    state.vim_switch_mode(crate::editor::vim::VimMode::Normal, cx);
                 }
             });
             editor.read(cx).focus_handle.clone().focus(window, cx);
@@ -2434,7 +2474,7 @@ impl Editor {
                 }
             }
             ex_command::LineExpr::Mark(name) => {
-                let offset = crate::vim::Marks::global(cx)
+                let offset = crate::editor::vim::Marks::global(cx)
                     .get(name)
                     .ok_or_else(|| format!("标记 {name} 未设置"))?;
                 text.offset_to_point(offset.min(text.len())).row
@@ -2653,7 +2693,7 @@ impl Editor {
             let yanked = state.text().slice(range.clone()).to_string();
             (range, yanked)
         };
-        cx.update_global::<crate::vim::Registers, _>(|registers, cx| {
+        cx.update_global::<crate::editor::vim::Registers, _>(|registers, cx| {
             registers.record_delete(&yanked, true, None, cx);
         });
         ex_replace_range(editor, range.clone(), "", range.start, window, cx);
@@ -2673,7 +2713,7 @@ impl Editor {
             let yanked = state.text().slice(range.clone()).to_string();
             (range, yanked)
         };
-        cx.update_global::<crate::vim::Registers, _>(|registers, cx| {
+        cx.update_global::<crate::editor::vim::Registers, _>(|registers, cx| {
             registers.record_yank(&yanked, None, cx);
         });
         editor.update(cx, |state, cx| {
@@ -2877,7 +2917,7 @@ impl Editor {
                 let range = ex_line_byte_range(text, *row, *row);
                 yanked.push_str(&text.slice(range).to_string());
             }
-            cx.update_global::<crate::vim::Registers, _>(|registers, cx| {
+            cx.update_global::<crate::editor::vim::Registers, _>(|registers, cx| {
                 registers.record_yank(&yanked, None, cx);
             });
             let first = *rows.first().unwrap_or(&start);
@@ -3072,7 +3112,7 @@ impl Editor {
     fn ex_marks_message(&self, editor: &Entity<InputState>, cx: &App) -> String {
         let state = editor.read(cx);
         let text = state.text();
-        let marks = crate::vim::Marks::global(cx).entries();
+        let marks = crate::editor::vim::Marks::global(cx).entries();
         if marks.is_empty() {
             return "No marks".into();
         }
@@ -6759,6 +6799,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 收起面板时打开文件（文件树新建 tab、链接跳转、对比视图等路径）也自动展开。
+        if self.collapsed {
+            self.expand_editor(cx);
+        }
         let OpenFileRequest {
             tab_id,
             path_str,
@@ -7361,6 +7405,10 @@ impl Editor {
     }
 
     fn switch_to_file(&mut self, id: &str, cx: &mut Context<Self>) {
+        // 收起面板后再次打开/切换文件时自动展开，文件树点击/链接跳转都能回到编辑器。
+        if self.collapsed && self.open_files.iter().any(|f| f.id.as_ref() == id) {
+            self.expand_editor(cx);
+        }
         // 切 tab 前收起旧 tab 的补全菜单：`CompletionState` 挂在 Editor 上
         // （不随 tab 走），不清的话菜单锚点/替换区间会属于旧文件，确认时
         // 把候选插进新文件。点当前 tab 不算切换，保留菜单。
@@ -8337,7 +8385,37 @@ impl Render for Editor {
                 .child(inner)
                 .into_any_element()
         } else {
-            let base = div().h(px(30.0)).w_full().px(px(2.0)).child(inner);
+            let collapse_button = div()
+                .id("editor-collapse-button")
+                .debug_selector(|| "editor-collapse-button".into())
+                .absolute()
+                .top(px(4.0))
+                .right(px(5.0))
+                .size(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.text.opacity(0.08)))
+                .child(
+                    svg()
+                        .size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .path(Icon::MinusThick.path()),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.collapse_editor(cx);
+                }));
+            let base = div()
+                .h(px(30.0))
+                .w_full()
+                .relative()
+                .px(px(2.0))
+                .pr(px(28.0))
+                .child(inner)
+                .child(collapse_button);
             let epoch = self.tab_bar_pad_epoch;
             let start = self.tab_bar_pad_start;
             let end = self.tab_bar_pad_end;
@@ -8649,7 +8727,11 @@ impl Render for Editor {
             self.panel_anim_end,
             self.panel_anim_ms,
         );
-        let target_width = if is_empty { 0.0 } else { self.width };
+        let target_width = if is_empty || self.collapsed {
+            0.0
+        } else {
+            self.width
+        };
         let animating = anim_epoch > 0
             && (anim_end - target_width).abs() <= 0.5
             && (anim_end - anim_start).abs() > 0.5;
@@ -9657,7 +9739,7 @@ fn ex_replace_range(
 }
 
 fn ex_registers_message(cx: &App) -> String {
-    let entries = crate::vim::Registers::global(cx).entries();
+    let entries = crate::editor::vim::Registers::global(cx).entries();
     if entries.is_empty() {
         return "No registers".into();
     }
@@ -11296,7 +11378,7 @@ mod tests {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
-            crate::vim::init(cx);
+            crate::editor::vim::init(cx);
             crate::keymap::init(cx);
         });
         struct Host {
@@ -11478,17 +11560,17 @@ mod tests {
     fn toggle_vim_from_status_bar(cx: &mut gpui::TestAppContext) {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         cx.update(|_, cx| crate::settings::SettingsStore::init_for_test(cx));
-        assert!(!cx.update(|_, cx| crate::vim::enabled(cx)));
+        assert!(!cx.update(|_, cx| crate::editor::vim::enabled(cx)));
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| editor.toggle_vim(window, cx));
         });
-        assert!(cx.update(|_, cx| crate::vim::enabled(cx)));
+        assert!(cx.update(|_, cx| crate::editor::vim::enabled(cx)));
         assert!(input.read_with(cx, |state, _| state.vim.is_some()));
 
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| editor.toggle_vim(window, cx));
         });
-        assert!(!cx.update(|_, cx| crate::vim::enabled(cx)));
+        assert!(!cx.update(|_, cx| crate::editor::vim::enabled(cx)));
         assert!(input.read_with(cx, |state, _| state.vim.is_none()));
     }
 
@@ -11498,7 +11580,7 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("one", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|_, cx| {
             crate::settings::SettingsStore::init_for_test(cx);
@@ -11523,7 +11605,7 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| state.set_text("abc", cx));
         input.update(&mut *cx, |state, _| {
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|_, cx| {
             crate::settings::SettingsStore::init_for_test(cx);
@@ -11565,7 +11647,7 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("abxc", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|_, cx| {
             crate::settings::SettingsStore::init_for_test(cx);
@@ -11603,7 +11685,7 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("abc\ndef", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|_, cx| {
             crate::settings::SettingsStore::init_for_test(cx);
@@ -11641,7 +11723,7 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("a\nb\nc", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|_, cx| {
             crate::settings::SettingsStore::init_for_test(cx);
@@ -11679,7 +11761,7 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("a1\nb2\na3", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|_, cx| {
             crate::settings::SettingsStore::init_for_test(cx);
@@ -11717,9 +11799,9 @@ mod tests {
         let (editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("one\ntwo", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
             if let Some(vim) = state.vim.as_mut() {
-                vim.mode = crate::vim::VimMode::Visual;
+                vim.mode = crate::editor::vim::VimMode::Visual;
             }
             state.selected_range = (0..3).into();
         });
@@ -11795,9 +11877,9 @@ mod tests {
         let (_editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, cx| {
             state.set_text("one\ntwo\nthree", cx);
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
             if let Some(vim) = state.vim.as_mut() {
-                vim.mode = crate::vim::VimMode::VisualLine;
+                vim.mode = crate::editor::vim::VimMode::VisualLine;
             }
             state.selected_range = (0..4).into();
         });
@@ -12014,6 +12096,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 面板右上角 `-` 按钮收起编辑器面板；收起后切换/打开文件自动展开。
+    #[gpui::test]
+    fn editor_collapse_button_collapses_and_switch_expands(cx: &mut gpui::TestAppContext) {
+        let (editor, _input, cx) = completion_key_fixture(cx, false);
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("editor-collapse-button")
+            .expect("编辑器面板右上角应有收起按钮");
+        assert!(button.size.width > px(10.0));
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(
+            editor.read_with(cx, |e, _| e.is_collapsed()),
+            "点击 - 按钮应收起编辑器面板"
+        );
+        assert!(
+            editor.read_with(cx, |e, _| e.panel_anim_end <= 0.5),
+            "收起动画目标宽度应为 0"
+        );
+        // 动画槽清空后渲染目标宽度 0（不依赖测试时钟驱动 with_animation）。
+        editor.update(&mut *cx, |e, cx| {
+            e.panel_anim_epoch = 0;
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let panel = cx
+            .debug_bounds("editor-panel-width")
+            .expect("面板 wrapper 仍存在但宽度为 0");
+        assert!(
+            panel.size.width <= px(1.0),
+            "收起后编辑器面板宽度应为 0，实际 {panel:?}"
+        );
+
+        // 通过文件树/标签切换再次激活文件时自动展开。
+        let id = editor.read_with(cx, |e, _| e.open_files[0].id.to_string());
+        editor.update(&mut *cx, |e, cx| e.switch_to_file(&id, cx));
+        cx.refresh().unwrap();
+        assert!(
+            !editor.read_with(cx, |e, _| e.is_collapsed()),
+            "切换文件应自动展开编辑器面板"
+        );
+
+        // 再次收起后打开一个全新的文件（新建 tab 路径）同样自动展开。
+        cx.update(|_window, cx| crate::editor::lsp::LspManager::init(cx));
+        editor.update(&mut *cx, |e, cx| e.collapse_editor(cx));
+        cx.refresh().unwrap();
+        assert!(editor.read_with(cx, |e, _| e.is_collapsed()));
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.open_file_with_content(
+                    OpenFileRequest {
+                        tab_id: "b.txt".into(),
+                        path_str: "b.txt".into(),
+                        content: "plain\n".into(),
+                        path: "b.txt".into(),
+                        ssh_config: None,
+                        encoding: FileEncoding::Utf8,
+                        read_only: false,
+                        is_loading: false,
+                        live_mode: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            !editor.read_with(cx, |e, _| e.is_collapsed()),
+            "打开新文件应自动展开编辑器面板"
+        );
+    }
+
     /// `:e!` 异步从磁盘重载。
     #[gpui::test]
     fn ex_reload_is_async(cx: &mut gpui::TestAppContext) {
@@ -12120,7 +12277,7 @@ mod tests {
             editor.update(cx, |editor, cx| {
                 assert!(editor.execute_ex_command("1y", window, cx).is_ok());
             });
-            let yanked = crate::vim::Registers::global(cx).read(None, cx);
+            let yanked = crate::editor::vim::Registers::global(cx).read(None, cx);
             assert_eq!(yanked, "a\n");
         });
 
@@ -12134,7 +12291,7 @@ mod tests {
             "a b\nc"
         );
 
-        cx.update(|_, cx| crate::vim::Marks::global_mut(cx).set('a', 0));
+        cx.update(|_, cx| crate::editor::vim::Marks::global_mut(cx).set('a', 0));
         let message = cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 match editor.execute_ex_command("marks", window, cx).unwrap() {
@@ -12161,7 +12318,7 @@ mod tests {
     fn ex_set_options_apply(cx: &mut gpui::TestAppContext) {
         let (_editor, input, cx) = completion_key_fixture(cx, false);
         input.update(&mut *cx, |state, _| {
-            state.vim = Some(crate::vim::VimState::default());
+            state.vim = Some(crate::editor::vim::VimState::default());
         });
         cx.update(|window, cx| {
             _editor.update(cx, |editor, cx| {
@@ -12515,7 +12672,7 @@ mod md_tab_close_tests {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
-            crate::vim::init(cx);
+            crate::editor::vim::init(cx);
             crate::keymap::init(cx);
         });
         cx.update(|cx| crate::editor::lsp::LspManager::init(cx));
@@ -12591,7 +12748,7 @@ mod md_tab_close_tests {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
             crate::file_manager::watcher::init(cx);
-            crate::vim::init(cx);
+            crate::editor::vim::init(cx);
             crate::keymap::init(cx);
             crate::editor::lsp::LspManager::init(cx);
         });

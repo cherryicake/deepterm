@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::components::input::state::InputState;
-use crate::vim::{VimMode, VimState};
+use crate::editor::vim::{VimMode, VimState};
 
 /// 一个最小的宿主视图，承载被测的 `InputState`。
 struct VimHost {
@@ -60,7 +60,7 @@ fn vim_editor_with_language<'a>(
         // 从未注册，用户按 `yy` 就 panic（`no global registered of type
         // deepterm::vim::registers::Registers`）。测试里手动 init 两个全局
         // 会让这个缺陷隐形——必须用与生产同一条路径。
-        crate::vim::init(cx);
+        crate::editor::vim::init(cx);
         // `InputState::init` 注册 App 级击键拦截器：`f`/`t`/`r` 的参数
         // 必须靠它才能在绑定解析之前被截住。
         crate::components::input::state::init(cx);
@@ -311,8 +311,8 @@ fn vim_disabled_leaves_editing_untouched(cx: &mut TestAppContext) {
         crate::sidebar_view::font_settings::FontState::init(cx);
         crate::keymap::reload(cx);
         // 寄存器是全局的，测试里也要装上。
-        crate::vim::Registers::init(cx);
-        crate::vim::Marks::init(cx);
+        crate::editor::vim::Registers::init(cx);
+        crate::editor::vim::Marks::init(cx);
     });
 
     let cell = std::cell::RefCell::new(None);
@@ -1046,7 +1046,7 @@ fn disabling_vim_clears_state_and_restores_typing(cx: &mut TestAppContext) {
         crate::settings::SettingsStore::update_user(cx, |content| {
             content.vim.enabled = false;
         });
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
         crate::keymap::reload(cx);
     });
 
@@ -1066,8 +1066,8 @@ fn enabling_vim_installs_state_on_existing_editors(cx: &mut TestAppContext) {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
         crate::sidebar_view::font_settings::FontState::init(cx);
-        crate::vim::Registers::init(cx);
-        crate::vim::Marks::init(cx);
+        crate::editor::vim::Registers::init(cx);
+        crate::editor::vim::Marks::init(cx);
         crate::keymap::reload(cx);
     });
 
@@ -1096,7 +1096,7 @@ fn enabling_vim_installs_state_on_existing_editors(cx: &mut TestAppContext) {
         crate::settings::SettingsStore::update_user(cx, |content| {
             content.vim.enabled = true;
         });
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
         crate::keymap::reload(cx);
     });
 
@@ -1121,7 +1121,7 @@ fn input_host_with(
             content.vim.enabled = true;
         });
         crate::keymap::reload(cx);
-        crate::vim::init(cx);
+        crate::editor::vim::init(cx);
         crate::components::input::state::init(cx);
     });
 
@@ -1203,7 +1203,7 @@ fn code_editors_skip_vim_when_the_setting_is_off(cx: &mut TestAppContext) {
         );
     });
     // 顺带确认「关」是真的生效，而不是设置压根没读到。
-    let setting_off = cx.update(|_window, cx| !crate::vim::enabled(cx));
+    let setting_off = cx.update(|_window, cx| !crate::editor::vim::enabled(cx));
     assert!(
         setting_off,
         "前置：vim 开关此刻必须是关的，否则这条测的是别的东西"
@@ -1220,7 +1220,7 @@ fn vim_is_not_installed_on_plain_inputs(cx: &mut TestAppContext) {
     let (state, cx) = plain_input_host(cx);
 
     cx.update(|_window, cx| {
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
     });
 
     state.read_with(cx, |state, _| {
@@ -1235,7 +1235,7 @@ fn plain_inputs_keep_typing_with_vim_enabled(cx: &mut TestAppContext) {
     let (state, cx) = plain_input_host(cx);
 
     cx.update(|_window, cx| {
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
     });
 
     // `hjkl` 是 vim 的移动键，在普通输入框里必须是字符。
@@ -1279,7 +1279,7 @@ fn vim_applies_to_code_editors_but_not_plain_inputs(cx: &mut TestAppContext) {
             content.vim.enabled = true;
         });
         crate::keymap::reload(cx);
-        crate::vim::init(cx);
+        crate::editor::vim::init(cx);
         crate::components::input::state::init(cx);
     });
 
@@ -1311,7 +1311,7 @@ fn vim_applies_to_code_editors_but_not_plain_inputs(cx: &mut TestAppContext) {
 
     // 走设置变更那条路径（`vim::disable_all` 是唯一入口）。
     cx.update(|_window, cx| {
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
     });
 
     code.read_with(cx, |state, _| {
@@ -1332,7 +1332,7 @@ fn vim_applies_to_code_editors_but_not_plain_inputs(cx: &mut TestAppContext) {
         crate::settings::SettingsStore::update_user(cx, |content| {
             content.vim.enabled = false;
         });
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
     });
     code.read_with(cx, |state, _| {
         assert!(state.vim.is_none(), "关闭 vim 后代码编辑器必须清掉状态");

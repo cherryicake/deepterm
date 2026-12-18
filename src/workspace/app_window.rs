@@ -1596,7 +1596,10 @@ impl AppWindow {
         };
         let (editor_is_empty, editor_epoch) = {
             let editor = self.editor.read(cx);
-            (editor.is_empty(), editor.open_anim_epoch())
+            (
+                editor.is_empty() || editor.is_collapsed(),
+                editor.open_anim_epoch(),
+            )
         };
 
         // 编辑器打开时，由 TitleBar 内部 left_padding 控制 3px 间距，
@@ -1834,7 +1837,10 @@ impl Render for AppWindow {
         self.default_workspace
             .update(cx, |ws, _cx| ws.remember_window_size(win_size));
 
-        let editor_is_empty = self.editor.read(cx).is_empty();
+        let editor_is_empty = {
+            let editor = self.editor.read(cx);
+            editor.is_empty() || editor.is_collapsed()
+        };
 
         // 编辑器「窗口跟随」的宽度上限：窗口宽 − 侧边栏占位 − 主区最小宽。
         // 每帧下发，保证窗口缩窄时编辑器让位，不会把主区挤出窗口。

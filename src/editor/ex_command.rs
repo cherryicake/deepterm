@@ -15,8 +15,8 @@ use std::rc::Rc;
 
 use super::{ExCancel, ExComplete, ExHistoryNext, ExHistoryPrev, ExSubmit};
 use crate::components::input::{EditorInput, InputState, RopeExt as _};
+use crate::editor::vim::engine::VimActions as _;
 use crate::theme::ActiveTheme;
-use crate::vim::engine::VimActions as _;
 
 /// 行地址。范围端点可以是当前行、末行、数字、标记或整个缓冲区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,7 +652,7 @@ fn dispatch_normal_keystrokes(
         let vim = input.read(cx).vim.as_ref();
         let mode = vim
             .map(|vim| vim.mode)
-            .unwrap_or(crate::vim::VimMode::Normal);
+            .unwrap_or(crate::editor::vim::VimMode::Normal);
 
         // `f`/`t`/`r`/`m` 等正在等待一个字符：把它直接交给 vim 的 pending 处理器，
         // 不能走键位解析（否则 `fo` 会变成 OpenLineBelow 之类的命令）。
@@ -677,7 +677,7 @@ fn dispatch_normal_keystrokes(
 
         if matches!(
             mode,
-            crate::vim::VimMode::Insert | crate::vim::VimMode::Replace
+            crate::editor::vim::VimMode::Insert | crate::editor::vim::VimMode::Replace
         ) {
             if keystroke.key == "escape" {
                 dispatch_action_by_name(input, "vim::NormalMode", window, cx);
@@ -727,7 +727,7 @@ fn dispatch_normal_keystrokes(
 
     // `normal i...` 结束后必须回到 Normal。
     let mode = input.read(cx).vim.as_ref().map(|vim| vim.mode);
-    if mode.is_some_and(|mode| mode != crate::vim::VimMode::Normal) {
+    if mode.is_some_and(|mode| mode != crate::editor::vim::VimMode::Normal) {
         dispatch_action_by_name(input, "vim::NormalMode", window, cx);
     }
 }
@@ -737,16 +737,18 @@ fn vim_key_context(input: &Entity<InputState>, cx: &App) -> Vec<gpui::KeyContext
     context.add("Input");
     if let Some(vim) = input.read(cx).vim.as_ref() {
         let mode = match vim.mode {
-            crate::vim::VimMode::Normal => "normal",
-            crate::vim::VimMode::Insert => "insert",
-            crate::vim::VimMode::Replace => "replace",
-            crate::vim::VimMode::Visual | crate::vim::VimMode::VisualLine => "visual",
+            crate::editor::vim::VimMode::Normal => "normal",
+            crate::editor::vim::VimMode::Insert => "insert",
+            crate::editor::vim::VimMode::Replace => "replace",
+            crate::editor::vim::VimMode::Visual | crate::editor::vim::VimMode::VisualLine => {
+                "visual"
+            }
         };
         if matches!(
             vim.mode,
-            crate::vim::VimMode::Normal
-                | crate::vim::VimMode::Visual
-                | crate::vim::VimMode::VisualLine
+            crate::editor::vim::VimMode::Normal
+                | crate::editor::vim::VimMode::Visual
+                | crate::editor::vim::VimMode::VisualLine
         ) {
             context.add("VimControl");
         }

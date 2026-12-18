@@ -100,7 +100,10 @@ pub fn row_base_style(row: &RowPlan, style: &MarkdownStyle) -> TextStyle {
                 base.refine(r);
             }
         }
-        RowKind::Code { .. } | RowKind::Fence { .. } => {
+        RowKind::Code { .. }
+        | RowKind::Fence { .. }
+        | RowKind::Math
+        | RowKind::MathDelim { .. } => {
             base.refine(&TextStyleRefinement {
                 font_size: Some(gpui::px(13.5).into()),
                 line_height: Some(gpui::rems(1.6).into()),

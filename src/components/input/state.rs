@@ -19,6 +19,7 @@ pub(crate) use edit_primitives::{
     is_code_bracket, is_word_char, scan_bracket_spans_text, scan_bracket_spans_tree,
 };
 
+use crate::editor::vim::engine::VimActions as _;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -31,7 +32,6 @@ use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Serialize};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
-use crate::vim::engine::VimActions as _;
 use sum_tree::Bias;
 use unicode_segmentation::*;
 
@@ -579,7 +579,7 @@ pub struct InputState {
     ///
     /// 状态挂在 `InputState` 上而不是 `Editor` 上：每个文件 tab 持有独立的
     /// `InputState`，模式因此天然随 tab 走，切换标签不会串味。
-    pub(crate) vim: Option<crate::vim::VimState>,
+    pub(crate) vim: Option<crate::editor::vim::VimState>,
     pub(crate) cursor_blink: bool,
     /// 光标四角弹簧动画状态（跨帧存活；元素每帧只 `step` 一次）。
     pub(crate) cursor_animator: crate::components::cursor_animation::CursorAnimator,
@@ -966,7 +966,7 @@ impl InputState {
     /// 构造一个**代码编辑器**输入框（编辑器 tab 与 diff 视图共用）。
     ///
     /// 「同一条路径」不只是 [`InputMode`]：vim 状态也在这里装上
-    /// （`crate::vim` 的 `InputState::sync_vim_state`）。两处各写一遍 builder
+    /// （`crate::editor::vim` 的 `InputState::sync_vim_state`）。两处各写一遍 builder
     /// 链时已经漂移过一次——diff 视图当初只在设置变化时被
     /// `vim::disable_all` 补上 vim，于是「新开的 diff 编辑器没有 vim，
     /// 改一次任意设置（字号、主题…）后 vim 突然出现」。构造函数让漂移在
@@ -4740,7 +4740,7 @@ impl InputState {
             && self
                 .vim
                 .as_ref()
-                .is_some_and(|vim| vim.mode == crate::vim::VimMode::Insert)
+                .is_some_and(|vim| vim.mode == crate::editor::vim::VimMode::Insert)
         {
             self.vim_insert_buffer.push_str(new_text);
         }

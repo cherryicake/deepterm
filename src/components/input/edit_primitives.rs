@@ -21,7 +21,7 @@ pub(crate) const OCCURRENCE_MAX_TEXT_LEN: usize = 2_000_000;
 pub(crate) const OCCURRENCE_MAX_MATCHES: usize = 2_000;
 
 /// 词字符/词范围与 vim 引擎共享同一实现（`crates/vim` 的 `text` 模块）。
-pub(crate) use crate::vim::{is_word_char, word_range_at};
+pub(crate) use crate::editor::vim::{is_word_char, word_range_at};
 
 /// ASCII 词字符（字节路径专用快速判定）。
 pub(crate) fn is_ascii_word_byte(b: u8) -> bool {

@@ -7,7 +7,7 @@
 //!    workspace 成员，这里用 `pub use <crate>;` 让全仓既有的 `crate::ssh::xxx`
 //!    这类路径继续成立。旧写法是 `src/ssh.rs` 里写一行 `pub use ssh::*;`，
 //!    那只是给编译器看的一层空壳文件，删掉后路径不变；`vim` 引擎同样是独立
-//!    crate（`crates/vim`），但 `src/vim` 还承载设置/输入框/键位接线胶水，故
+//!    crate（`crates/vim`），但 `src/editor/vim` 还承载设置/输入框/键位接线胶水，故
 //!    保持模块形式并在内部 `pub use vim_crate::*` 转发核心引擎；
 //! 3. **启动初始化**——[`init`] 按顺序装配各子系统的全局状态。
 //!
@@ -28,7 +28,6 @@ pub mod ssh_view;
 pub mod terminal;
 pub mod terminal_view;
 pub mod theme;
-pub mod vim;
 pub mod workspace;
 
 /// 独立 crate 的转发。
@@ -74,7 +73,7 @@ pub fn init(cx: &mut gpui::App) {
     keymap::init(cx);
     file_manager::watcher::init(cx);
     editor::lsp::init(cx);
-    vim::init(cx);
+    editor::vim::init(cx);
     components::init(cx);
     terminal_view::init(cx);
     workspace::init(cx);
@@ -112,11 +111,11 @@ mod init_tests {
         });
         cx.update(|cx| {
             assert!(
-                cx.has_global::<crate::vim::Registers>(),
+                cx.has_global::<crate::editor::vim::Registers>(),
                 "crate::init must register vim Registers"
             );
             assert!(
-                cx.has_global::<crate::vim::Marks>(),
+                cx.has_global::<crate::editor::vim::Marks>(),
                 "crate::init must register vim Marks"
             );
         });

@@ -15,7 +15,7 @@ use gpui::{App, Bounds, Hsla, Pixels, Point, ShapedLine, TextAlign, Window, poin
 use super::blink_cursor::CURSOR_WIDTH;
 use crate::components::cursor_animation::{CursorQuad, CursorShape as AnimCursorShape};
 
-pub use crate::vim::CursorShape;
+pub use crate::editor::vim::CursorShape;
 
 impl From<CursorShape> for AnimCursorShape {
     fn from(shape: CursorShape) -> Self {

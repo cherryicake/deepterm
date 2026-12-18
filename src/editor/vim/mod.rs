@@ -3,7 +3,7 @@
 //! 核心引擎在独立 workspace crate `crates/vim`（依赖别名 `vim_crate`）：
 //! 模式/待决状态、action 声明、motion/object/operator、寄存器/标记，以及
 //! 宿主无关的 [`engine::VimHost`] / [`engine::VimActions`] 抽象都在那里。
-//! 本模块通过 `pub use vim_crate::*;` 保持全仓既有 `crate::vim::...` 路径，
+//! 本模块通过 `pub use vim_crate::*;` 保持全仓既有 `crate::editor::vim::...` 路径，
 //! 并只保留应用胶水：
 //!
 //! - 全局注册（`init`）与设置读取（`enabled` / `initial_state`）；
@@ -35,7 +35,7 @@ macro_rules! vim_action_wrappers {
                     window: &mut gpui::Window,
                     cx: &mut $cx,
                 ) {
-                    <$host as crate::vim::engine::VimActions<$cx>>::$name(
+                    <$host as crate::editor::vim::engine::VimActions<$cx>>::$name(
                         self, action, window, cx,
                     )
                 }

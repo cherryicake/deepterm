@@ -60,7 +60,7 @@ use crate::editor::markdown_live::layout::{
     vis_for_src,
 };
 use crate::editor::markdown_live::links::{LinkTarget, Slugger, classify as classify_link};
-use crate::editor::markdown_live::math;
+use crate::editor::markdown_live::math_layout::{self, MathElement};
 use crate::editor::markdown_live::mermaid::{
     MAX_DISPLAY_W, MermaidBody, MermaidColors, MermaidState, ZOOM_MAX, ZOOM_STEP, zoom_label,
     zoomed_size,
@@ -80,10 +80,10 @@ use crate::editor::markdown_live::table_render::{
     column_widths, table_place,
 };
 use crate::editor::md_image::MAX_IMAGE_BYTES;
+use crate::editor::vim::engine::{VimActions as _, VimHost};
+use crate::editor::vim::vim_action_wrappers;
 use crate::settings::{MarkdownContent, SettingsStore};
 use crate::theme::ActiveTheme;
-use crate::vim::engine::{VimActions as _, VimHost};
-use crate::vim::vim_action_wrappers;
 use ropey::Rope;
 
 #[derive(Debug, Clone)]
@@ -356,9 +356,9 @@ pub struct LiveMarkdownView {
     /// 本帧是否已向 `Window` 注册 `EntityInputHandler`（`render` 每帧复位；
     /// 光标行每帧认领，其余行仅在未注册时兜底一次）。
     pub(crate) input_registered: bool,
-    /// Vim 状态：与代码编辑器共用 `crate::vim::engine` 的共享引擎，
+    /// Vim 状态：与代码编辑器共用 `crate::editor::vim::engine` 的共享引擎，
     /// 本视图只作为 [`VimHost`] 提供文本/选区/撤销等宿主原语。
-    vim: Option<crate::vim::VimState>,
+    vim: Option<crate::editor::vim::VimState>,
     /// Insert 会话中用户真实键入的文本，供 `.` 重放。
     vim_insert_buffer: String,
     /// Insert 会话开始时模型光标对应的字节偏移。
@@ -386,7 +386,7 @@ impl LiveMarkdownView {
         let buffer = LiveBuffer::new(text);
         let vim_text_version = buffer.text_version();
         let vim_text_cache = Rope::from(buffer.text());
-        let vim = crate::vim::initial_state(cx);
+        let vim = crate::editor::vim::initial_state(cx);
         let focus = cx.focus_handle();
         register_live_for_intercept(focus.clone(), cx.entity().downgrade());
         let vim_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
@@ -671,9 +671,9 @@ impl LiveMarkdownView {
     /// 按设置同步 vim 状态：开启时装上，关闭时清掉（与代码编辑器
     /// `InputState::sync_vim_state` 同一语义）。
     pub(crate) fn sync_vim_state(&mut self, cx: &App) -> bool {
-        if crate::vim::enabled(cx) {
+        if crate::editor::vim::enabled(cx) {
             if self.vim.is_none() {
-                self.vim = crate::vim::initial_state(cx);
+                self.vim = crate::editor::vim::initial_state(cx);
                 return true;
             }
         } else if self.vim.is_some() {
@@ -691,12 +691,12 @@ impl LiveMarkdownView {
         if cx.try_global::<SettingsStore>().is_none() {
             return;
         }
-        let enabled = crate::vim::enabled(cx);
+        let enabled = crate::editor::vim::enabled(cx);
         SettingsStore::update_user(cx, |content| {
             content.vim.enabled = !enabled;
         });
         crate::keymap::reload(cx);
-        crate::vim::disable_all(cx);
+        crate::editor::vim::disable_all(cx);
         self.sync_vim_state(cx);
         cx.notify();
     }
@@ -1480,7 +1480,7 @@ impl LiveMarkdownView {
             && self
                 .vim
                 .as_ref()
-                .is_some_and(|vim| vim.mode == crate::vim::VimMode::Insert)
+                .is_some_and(|vim| vim.mode == crate::editor::vim::VimMode::Insert)
         {
             self.vim_insert_buffer.push_str(text);
         }
@@ -5630,148 +5630,67 @@ impl LiveMarkdownView {
     }
 }
 
-/// 把 TeX 子集 AST 渲染成 GPUI flex 盒子（分数/根号/上下标/希腊符号）。
-fn render_math_node(node: &math::MathNode, colors: &LiveColors, scale: f32) -> gpui::AnyElement {
-    use math::MathNode;
-    let size = px(17.0 * scale);
-    let sub_size = 17.0 * scale * 0.62;
-    match node {
-        MathNode::Text(t) => div().text_size(size).child(t.clone()).into_any_element(),
-        MathNode::Row(items) => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(0.5))
-            .children(items.iter().map(|n| render_math_node(n, colors, scale)))
-            .into_any_element(),
-        MathNode::Frac(a, b) => div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .pb(px(1.0))
-                    .border_b_1()
-                    .border_color(colors.text.opacity(0.85))
-                    .child(render_math_node(a, colors, scale * 0.88)),
-            )
-            .child(
-                div()
-                    .pt(px(1.0))
-                    .child(render_math_node(b, colors, scale * 0.88)),
-            )
-            .into_any_element(),
-        MathNode::Sqrt(a) => div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .child(div().text_size(px(19.0 * scale)).child("√"))
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(colors.text.opacity(0.85))
-                    .pl(px(1.5))
-                    .pb(px(0.5))
-                    .child(render_math_node(a, colors, scale)),
-            )
-            .into_any_element(),
-        MathNode::Sup(base, sup) => div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .child(render_math_node(base, colors, scale))
-            .child(
-                div()
-                    .text_size(px(sub_size))
-                    .mt(px(1.0))
-                    .child(render_math_node(sup, colors, scale * 0.62)),
-            )
-            .into_any_element(),
-        MathNode::Sub(base, sub) => div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .child(render_math_node(base, colors, scale))
-            .child(
-                div()
-                    .text_size(px(sub_size))
-                    .pt(px(8.0 * scale))
-                    .child(render_math_node(sub, colors, scale * 0.62)),
-            )
-            .into_any_element(),
-        MathNode::SupSub(base, sub, sup) => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .child(render_math_node(base, colors, scale))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .text_size(px(sub_size))
-                    .child(render_math_node(sup, colors, scale * 0.62))
-                    .child(render_math_node(sub, colors, scale * 0.62)),
-            )
-            .into_any_element(),
-        MathNode::Accent { mark, base } => div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(10.0 * scale))
-                    .line_height(px(10.0 * scale))
-                    .child(*mark),
-            )
-            .child(render_math_node(base, colors, scale))
-            .into_any_element(),
-        MathNode::Matrix { rows, left, right } => {
-            let mut row_els: Vec<gpui::AnyElement> = Vec::new();
-            for row in rows {
-                let mut cells: Vec<gpui::AnyElement> = Vec::new();
-                for cell in row {
-                    cells.push(
-                        div()
-                            .px(px(4.0 * scale))
-                            .child(render_math_node(cell, colors, scale * 0.9))
-                            .into_any_element(),
-                    );
-                }
-                row_els.push(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .children(cells)
-                        .into_any_element(),
-                );
-            }
-            let grid = div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .children(row_els)
-                .into_any_element();
-            let delim = |s: &'static str| {
-                div()
-                    .text_size(px(24.0 * scale))
-                    .line_height(px(24.0 * scale))
-                    .child(s)
-                    .into_any_element()
-            };
-            let mut out = div().flex().flex_row().items_center();
-            if !left.is_empty() {
-                out = out.child(delim(left));
-            }
-            out = out.child(grid);
-            if !right.is_empty() {
-                out = out.child(delim(right));
-            }
-            out.into_any_element()
-        }
+/// Render a display formula into a GPUI element. Formulas wider than the
+/// available reading column are scaled down (to at most half size), matching
+/// Winc's `math_block` behavior.
+fn math_formula_el(
+    tex: &str,
+    base_font: f32,
+    avail_w: f32,
+    colors: &LiveColors,
+    error: Hsla,
+    window: &Window,
+) -> gpui::AnyElement {
+    let mut b = math_layout::layout_math(tex, base_font, true, colors.text, error, window);
+    if b.w > avail_w.max(1.0) && b.w > 0.0 {
+        let scaled = (base_font * (avail_w / b.w)).max(base_font * 0.5);
+        b = math_layout::layout_math(tex, scaled, true, colors.text, error, window);
     }
+    MathElement::new(b).into_any_element()
+}
+
+/// LaTeX source runs for the math source card: commands (`\sum`, `\frac`, …)
+/// use the accent color (blue in dark themes), `$` delimiters are dimmed.
+fn latex_source_runs(text: &str, base: &gpui::TextStyle, colors: &LiveColors) -> Vec<TextRun> {
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut seg_color: Option<Hsla> = None;
+    let mut flush = |end: usize, color: Option<Hsla>, runs: &mut Vec<TextRun>| {
+        if end > seg_start {
+            let mut style = base.clone();
+            if let Some(c) = color {
+                style.color = c;
+            }
+            runs.push(style.to_run(end - seg_start));
+        }
+        seg_start = end;
+    };
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (at, ch) = chars[i];
+        let mut color = None;
+        let mut next = i + 1;
+        if ch == '\\' {
+            color = Some(colors.accent);
+            while next < chars.len() && chars[next].1.is_ascii_alphabetic() {
+                next += 1;
+            }
+        } else if ch == '$' {
+            color = Some(colors.dim);
+        }
+        if color != seg_color {
+            flush(at, seg_color, &mut runs);
+            seg_color = color;
+        }
+        i = next;
+    }
+    let end = text.len();
+    flush(end, seg_color, &mut runs);
+    if runs.is_empty() && !text.is_empty() {
+        runs.push(base.to_run(text.len()));
+    }
+    runs
 }
 
 /// HTML 内联序列按 `<br>` 拆成视觉行，每行保留该行内的 Text/Image 引用。
@@ -6691,13 +6610,13 @@ impl SearchTarget for LiveMarkdownView {
 /// `LiveMarkdownView` 的 [`VimHost`] 适配器：共享引擎只通过这里访问
 /// live markdown 的模型（行列 `Pos`）、文本镜像（`Rope` 字节偏移）、
 /// `EditorModel` 快照撤销与视图滚动状态。按键逻辑全部在
-/// `crate::vim::engine::VimActions`，本文件不再写任何 vim 命令实现。
+/// `crate::editor::vim::engine::VimActions`，本文件不再写任何 vim 命令实现。
 impl<'a> VimHost<Context<'a, LiveMarkdownView>> for LiveMarkdownView {
-    fn vim_state(&self) -> Option<&crate::vim::VimState> {
+    fn vim_state(&self) -> Option<&crate::editor::vim::VimState> {
         self.vim.as_ref()
     }
 
-    fn vim_state_mut(&mut self) -> Option<&mut crate::vim::VimState> {
+    fn vim_state_mut(&mut self) -> Option<&mut crate::editor::vim::VimState> {
         self.vim.as_mut()
     }
 
@@ -7011,90 +6930,90 @@ vim_action_wrappers!(
     LiveMarkdownView,
     Context<'_, LiveMarkdownView>,
     {
-        vim_change_to_end_of_line: crate::vim::actions::ChangeToEndOfLine,
-        vim_count_1: crate::vim::actions::Count1,
-        vim_count_2: crate::vim::actions::Count2,
-        vim_count_3: crate::vim::actions::Count3,
-        vim_count_4: crate::vim::actions::Count4,
-        vim_count_5: crate::vim::actions::Count5,
-        vim_count_6: crate::vim::actions::Count6,
-        vim_count_7: crate::vim::actions::Count7,
-        vim_count_8: crate::vim::actions::Count8,
-        vim_count_9: crate::vim::actions::Count9,
-        vim_delete_char: crate::vim::actions::DeleteChar,
-        vim_delete_to_end_of_line: crate::vim::actions::DeleteToEndOfLine,
-        vim_down: crate::vim::actions::Down,
-        vim_end_of_document: crate::vim::actions::EndOfDocument,
-        vim_end_of_line: crate::vim::actions::EndOfLine,
-        vim_first_non_whitespace: crate::vim::actions::FirstNonWhitespace,
-        vim_first_non_whitespace_down: crate::vim::actions::FirstNonWhitespaceDown,
-        vim_half_page_down: crate::vim::actions::HalfPageDown,
-        vim_half_page_up: crate::vim::actions::HalfPageUp,
-        vim_indent: crate::vim::actions::IndentLine,
-        vim_insert_after: crate::vim::actions::InsertAfter,
-        vim_insert_before: crate::vim::actions::InsertBefore,
-        vim_insert_end_of_line: crate::vim::actions::InsertEndOfLine,
-        vim_insert_first_non_whitespace: crate::vim::actions::InsertFirstNonWhitespace,
-        vim_join_lines: crate::vim::actions::JoinLines,
-        vim_left: crate::vim::actions::Left,
-        vim_matching_bracket: crate::vim::actions::MatchingBracket,
-        vim_next_word_end: crate::vim::actions::NextWordEnd,
-        vim_next_word_start: crate::vim::actions::NextWordStart,
-        vim_normal_mode: crate::vim::actions::NormalMode,
-        vim_object_key_action: crate::vim::actions::ObjectKey,
-        vim_object_word: crate::vim::actions::ObjectWord,
-        vim_open_line_above: crate::vim::actions::OpenLineAbove,
-        vim_open_line_below: crate::vim::actions::OpenLineBelow,
-        vim_outdent: crate::vim::actions::OutdentLine,
-        vim_page_down: crate::vim::actions::PageDown,
-        vim_page_up: crate::vim::actions::PageUp,
-        vim_paste_after: crate::vim::actions::PasteAfter,
-        vim_paste_before: crate::vim::actions::PasteBefore,
-        vim_previous_word_start: crate::vim::actions::PreviousWordStart,
-        vim_push_change: crate::vim::actions::PushChange,
-        vim_push_delete: crate::vim::actions::PushDelete,
-        vim_push_find_after: crate::vim::actions::PushFindAfter,
-        vim_push_find_backward: crate::vim::actions::PushFindBackward,
-        vim_push_find_before: crate::vim::actions::PushFindBefore,
-        vim_push_find_forward: crate::vim::actions::PushFindForward,
-        vim_push_jump_mark: crate::vim::actions::PushJumpMark,
-        vim_push_jump_mark_line: crate::vim::actions::PushJumpMarkLine,
-        vim_push_object_around: crate::vim::actions::PushObjectAround,
-        vim_push_object_inner: crate::vim::actions::PushObjectInner,
-        vim_push_register: crate::vim::actions::PushRegister,
-        vim_push_replace: crate::vim::actions::PushReplace,
-        vim_push_set_mark: crate::vim::actions::PushSetMark,
-        vim_push_yank: crate::vim::actions::PushYank,
-        vim_redo: crate::vim::actions::Redo,
-        vim_repeat_change: crate::vim::actions::RepeatChange,
-        vim_repeat_find: crate::vim::actions::RepeatFind,
-        vim_repeat_find_reversed: crate::vim::actions::RepeatFindReversed,
-        vim_reselect_visual: crate::vim::actions::ReselectVisual,
-        vim_right: crate::vim::actions::Right,
-        vim_search_next: crate::vim::actions::SearchNext,
-        vim_search_prev: crate::vim::actions::SearchPrev,
-        vim_search_word_backward: crate::vim::actions::SearchWordBackward,
-        vim_search_word_forward: crate::vim::actions::SearchWordForward,
-        vim_start_of_document: crate::vim::actions::StartOfDocument,
-        vim_start_of_line: crate::vim::actions::StartOfLine,
-        vim_substitute_char: crate::vim::actions::SubstituteChar,
-        vim_substitute_line: crate::vim::actions::SubstituteLine,
-        vim_toggle_case: crate::vim::actions::ToggleCase,
-        vim_toggle_comment: crate::vim::actions::ToggleComment,
-        vim_undo: crate::vim::actions::Undo,
-        vim_up: crate::vim::actions::Up,
-        vim_visual_change: crate::vim::actions::VisualChange,
-        vim_visual_char: crate::vim::actions::VisualChar,
-        vim_visual_delete: crate::vim::actions::VisualDelete,
-        vim_visual_indent: crate::vim::actions::VisualIndent,
-        vim_visual_line: crate::vim::actions::VisualLine,
-        vim_visual_outdent: crate::vim::actions::VisualOutdent,
-        vim_visual_swap_ends: crate::vim::actions::VisualSwapEnds,
-        vim_visual_yank: crate::vim::actions::VisualYank,
-        vim_window_bottom: crate::vim::actions::WindowBottom,
-        vim_window_middle: crate::vim::actions::WindowMiddle,
-        vim_window_top: crate::vim::actions::WindowTop,
-        vim_yank_line: crate::vim::actions::YankLine,
+        vim_change_to_end_of_line: crate::editor::vim::actions::ChangeToEndOfLine,
+        vim_count_1: crate::editor::vim::actions::Count1,
+        vim_count_2: crate::editor::vim::actions::Count2,
+        vim_count_3: crate::editor::vim::actions::Count3,
+        vim_count_4: crate::editor::vim::actions::Count4,
+        vim_count_5: crate::editor::vim::actions::Count5,
+        vim_count_6: crate::editor::vim::actions::Count6,
+        vim_count_7: crate::editor::vim::actions::Count7,
+        vim_count_8: crate::editor::vim::actions::Count8,
+        vim_count_9: crate::editor::vim::actions::Count9,
+        vim_delete_char: crate::editor::vim::actions::DeleteChar,
+        vim_delete_to_end_of_line: crate::editor::vim::actions::DeleteToEndOfLine,
+        vim_down: crate::editor::vim::actions::Down,
+        vim_end_of_document: crate::editor::vim::actions::EndOfDocument,
+        vim_end_of_line: crate::editor::vim::actions::EndOfLine,
+        vim_first_non_whitespace: crate::editor::vim::actions::FirstNonWhitespace,
+        vim_first_non_whitespace_down: crate::editor::vim::actions::FirstNonWhitespaceDown,
+        vim_half_page_down: crate::editor::vim::actions::HalfPageDown,
+        vim_half_page_up: crate::editor::vim::actions::HalfPageUp,
+        vim_indent: crate::editor::vim::actions::IndentLine,
+        vim_insert_after: crate::editor::vim::actions::InsertAfter,
+        vim_insert_before: crate::editor::vim::actions::InsertBefore,
+        vim_insert_end_of_line: crate::editor::vim::actions::InsertEndOfLine,
+        vim_insert_first_non_whitespace: crate::editor::vim::actions::InsertFirstNonWhitespace,
+        vim_join_lines: crate::editor::vim::actions::JoinLines,
+        vim_left: crate::editor::vim::actions::Left,
+        vim_matching_bracket: crate::editor::vim::actions::MatchingBracket,
+        vim_next_word_end: crate::editor::vim::actions::NextWordEnd,
+        vim_next_word_start: crate::editor::vim::actions::NextWordStart,
+        vim_normal_mode: crate::editor::vim::actions::NormalMode,
+        vim_object_key_action: crate::editor::vim::actions::ObjectKey,
+        vim_object_word: crate::editor::vim::actions::ObjectWord,
+        vim_open_line_above: crate::editor::vim::actions::OpenLineAbove,
+        vim_open_line_below: crate::editor::vim::actions::OpenLineBelow,
+        vim_outdent: crate::editor::vim::actions::OutdentLine,
+        vim_page_down: crate::editor::vim::actions::PageDown,
+        vim_page_up: crate::editor::vim::actions::PageUp,
+        vim_paste_after: crate::editor::vim::actions::PasteAfter,
+        vim_paste_before: crate::editor::vim::actions::PasteBefore,
+        vim_previous_word_start: crate::editor::vim::actions::PreviousWordStart,
+        vim_push_change: crate::editor::vim::actions::PushChange,
+        vim_push_delete: crate::editor::vim::actions::PushDelete,
+        vim_push_find_after: crate::editor::vim::actions::PushFindAfter,
+        vim_push_find_backward: crate::editor::vim::actions::PushFindBackward,
+        vim_push_find_before: crate::editor::vim::actions::PushFindBefore,
+        vim_push_find_forward: crate::editor::vim::actions::PushFindForward,
+        vim_push_jump_mark: crate::editor::vim::actions::PushJumpMark,
+        vim_push_jump_mark_line: crate::editor::vim::actions::PushJumpMarkLine,
+        vim_push_object_around: crate::editor::vim::actions::PushObjectAround,
+        vim_push_object_inner: crate::editor::vim::actions::PushObjectInner,
+        vim_push_register: crate::editor::vim::actions::PushRegister,
+        vim_push_replace: crate::editor::vim::actions::PushReplace,
+        vim_push_set_mark: crate::editor::vim::actions::PushSetMark,
+        vim_push_yank: crate::editor::vim::actions::PushYank,
+        vim_redo: crate::editor::vim::actions::Redo,
+        vim_repeat_change: crate::editor::vim::actions::RepeatChange,
+        vim_repeat_find: crate::editor::vim::actions::RepeatFind,
+        vim_repeat_find_reversed: crate::editor::vim::actions::RepeatFindReversed,
+        vim_reselect_visual: crate::editor::vim::actions::ReselectVisual,
+        vim_right: crate::editor::vim::actions::Right,
+        vim_search_next: crate::editor::vim::actions::SearchNext,
+        vim_search_prev: crate::editor::vim::actions::SearchPrev,
+        vim_search_word_backward: crate::editor::vim::actions::SearchWordBackward,
+        vim_search_word_forward: crate::editor::vim::actions::SearchWordForward,
+        vim_start_of_document: crate::editor::vim::actions::StartOfDocument,
+        vim_start_of_line: crate::editor::vim::actions::StartOfLine,
+        vim_substitute_char: crate::editor::vim::actions::SubstituteChar,
+        vim_substitute_line: crate::editor::vim::actions::SubstituteLine,
+        vim_toggle_case: crate::editor::vim::actions::ToggleCase,
+        vim_toggle_comment: crate::editor::vim::actions::ToggleComment,
+        vim_undo: crate::editor::vim::actions::Undo,
+        vim_up: crate::editor::vim::actions::Up,
+        vim_visual_change: crate::editor::vim::actions::VisualChange,
+        vim_visual_char: crate::editor::vim::actions::VisualChar,
+        vim_visual_delete: crate::editor::vim::actions::VisualDelete,
+        vim_visual_indent: crate::editor::vim::actions::VisualIndent,
+        vim_visual_line: crate::editor::vim::actions::VisualLine,
+        vim_visual_outdent: crate::editor::vim::actions::VisualOutdent,
+        vim_visual_swap_ends: crate::editor::vim::actions::VisualSwapEnds,
+        vim_visual_yank: crate::editor::vim::actions::VisualYank,
+        vim_window_bottom: crate::editor::vim::actions::WindowBottom,
+        vim_window_middle: crate::editor::vim::actions::WindowMiddle,
+        vim_window_top: crate::editor::vim::actions::WindowTop,
+        vim_yank_line: crate::editor::vim::actions::YankLine,
     }
 );
 
@@ -7507,6 +7426,16 @@ pub(crate) enum Group {
     /// Contiguous YAML front-matter rows (`Block::FrontMatter`): rendered as
     /// an aligned key/value card when not revealed, source lines otherwise.
     FrontMatter(Vec<usize>),
+    /// Display-math group: a multi-line `$$` block (open delimiter +
+    /// formula rows + close delimiter) or a standalone `$$…$$` row. Rendered
+    /// as one centered formula; when the caret is inside, source is shown in
+    /// a LaTeX-highlighted code card with the rendered preview underneath
+    /// (Winc behavior).
+    Math {
+        open: Option<usize>,
+        content: Vec<usize>,
+        close: Option<usize>,
+    },
 }
 
 /// Document-shape geometry derived from the plan: everything the render loop
@@ -7643,6 +7572,38 @@ impl PlanGeometry {
                     }
                     groups.push(Group::FrontMatter(v));
                 }
+                Block::MathDelim { open: true } => {
+                    let open = Some(i);
+                    i += 1;
+                    let mut content = Vec::new();
+                    while i < rows.len() && matches!(rows[i].block, Block::Math { .. }) {
+                        content.push(i);
+                        i += 1;
+                    }
+                    let close = if i < rows.len()
+                        && matches!(rows[i].block, Block::MathDelim { open: false })
+                    {
+                        let c = Some(i);
+                        i += 1;
+                        c
+                    } else {
+                        None
+                    };
+                    groups.push(Group::Math {
+                        open,
+                        content,
+                        close,
+                    });
+                }
+                Block::Math { .. } => {
+                    // Standalone `$$…$$` line (or math line outside a delimited block).
+                    groups.push(Group::Math {
+                        open: None,
+                        content: vec![i],
+                        close: None,
+                    });
+                    i += 1;
+                }
                 _ => {
                     groups.push(Group::One(i));
                     i += 1;
@@ -7677,6 +7638,27 @@ impl PlanGeometry {
                         *slot = gi;
                     }
                     for pi in code {
+                        if let Some(slot) = group_of_row.get_mut(*pi) {
+                            *slot = gi;
+                        }
+                    }
+                    if let Some(c) = close
+                        && let Some(slot) = group_of_row.get_mut(*c)
+                    {
+                        *slot = gi;
+                    }
+                }
+                Group::Math {
+                    open,
+                    content,
+                    close,
+                } => {
+                    if let Some(o) = open
+                        && let Some(slot) = group_of_row.get_mut(*o)
+                    {
+                        *slot = gi;
+                    }
+                    for pi in content {
                         if let Some(slot) = group_of_row.get_mut(*pi) {
                             *slot = gi;
                         }
@@ -7824,6 +7806,22 @@ impl PlanGeometry {
             | Group::Table(v)
             | Group::Html(v)
             | Group::FrontMatter(v) => (*v.first().unwrap_or(&0), *v.last().unwrap_or(&0)),
+            Group::Math {
+                open,
+                content,
+                close,
+            } => {
+                let first = open
+                    .or_else(|| content.first().copied())
+                    .or(*close)
+                    .unwrap_or(0);
+                let last = close
+                    .or_else(|| content.last().copied())
+                    .or(*open)
+                    .unwrap_or(first)
+                    .max(first);
+                (first, last)
+            }
         })
     }
 
@@ -7865,6 +7863,11 @@ impl Group {
             | Group::Table(v)
             | Group::Html(v)
             | Group::FrontMatter(v) => v.len(),
+            Group::Math {
+                open,
+                content,
+                close,
+            } => usize::from(open.is_some()) + content.len() + usize::from(close.is_some()),
         }
     }
 
@@ -7887,6 +7890,7 @@ impl Group {
             Group::Fence { .. } => 4,
             Group::Html(_) => 4,
             Group::FrontMatter(_) => 8,
+            Group::Math { .. } => 7,
             Group::One(pi) => match rows.get(*pi).map(|r| &r.plan.kind) {
                 Some(RowKind::Heading(_)) => 0,
                 Some(RowKind::Paragraph | RowKind::FootnoteDef) => 1,
@@ -7932,6 +7936,24 @@ impl Group {
                     .and_then(|pi| rows.get(*pi))
                     .map(|r| r.line)
                     .unwrap_or(a);
+                (a, b)
+            }
+            Group::Math {
+                open,
+                content,
+                close,
+            } => {
+                let first_pi = open
+                    .or_else(|| content.first().copied())
+                    .or(*close)
+                    .unwrap_or(0);
+                let last_pi = close
+                    .or_else(|| content.last().copied())
+                    .or(*open)
+                    .unwrap_or(first_pi)
+                    .max(first_pi);
+                let a = rows.get(first_pi).map(|r| r.line).unwrap_or(0);
+                let b = rows.get(last_pi).map(|r| r.line).unwrap_or(a);
                 (a, b)
             }
         }
@@ -8730,6 +8752,19 @@ impl Render for LiveMarkdownView {
             } else {
                 runs_for_row(plan, &base, &colors, &style, &self.hl, &theme)
             };
+            if plan.revealed {
+                match plan.kind {
+                    RowKind::Math => {
+                        runs = latex_source_runs(&plan.visible, &base, &colors);
+                    }
+                    RowKind::MathDelim { .. } => {
+                        let mut dim = base.clone();
+                        dim.color = colors.dim;
+                        runs = vec![dim.to_run(plan.visible.len())];
+                    }
+                    _ => {}
+                }
+            }
             if matches!(row.plan.kind, RowKind::Task { checked: true, .. }) {
                 runs = apply_task_done(runs, ui.text_muted, ui.text_muted.opacity(0.6));
             }
@@ -9227,22 +9262,37 @@ impl Render for LiveMarkdownView {
                                         .unwrap_or(""),
                                     _ => "",
                                 };
-                                let ast = math::parse(tex);
-                                let body = render_math_node(&ast, &colors, 1.0);
+                                let base_font = f32::from(style.base_font_size_px);
+                                let vp_w = {
+                                    let w = f32::from(self.scroll.bounds().size.width);
+                                    if w > 1.0 {
+                                        w
+                                    } else {
+                                        f32::from(window.viewport_size().width)
+                                    }
+                                };
+                                let avail_w = if self.wide_doc {
+                                    (vp_w - 32.0).max(1.0)
+                                } else {
+                                    (vp_w.min(780.0) - 64.0).max(1.0)
+                                };
+                                let body = math_formula_el(
+                                    tex,
+                                    base_font,
+                                    avail_w,
+                                    &colors,
+                                    theme.ui.error,
+                                    window,
+                                );
                                 div()
                                     .w_full()
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_center()
                                     .items_center()
-                                    .my_2()
+                                    .my(px(base_font * 0.5))
                                     .text_color(colors.text)
-                                    .child(
-                                        div()
-                                            .text_size(px(17.0))
-                                            .line_height(rems(1.5))
-                                            .child(body),
-                                    )
+                                    .child(body)
                                     .into_any_element()
                             }
                         }
@@ -10233,6 +10283,174 @@ impl Render for LiveMarkdownView {
                         self.row_targets.push((first_line, last_block_line));
                         row_els.push(card.into_any_element());
                     }
+                }
+                Group::Math {
+                    open,
+                    content,
+                    close,
+                } => {
+                    let first_pi = open
+                        .or_else(|| content.first().copied())
+                        .or(*close)
+                        .unwrap_or(0);
+                    let last_pi = close
+                        .or_else(|| content.last().copied())
+                        .or(*open)
+                        .unwrap_or(first_pi)
+                        .max(first_pi);
+                    let first_line = rows[first_pi].line;
+                    let last_block_line = rows[last_pi].line;
+                    let is_first = first_line == 0;
+                    let is_last = last_block_line == last_line;
+                    let revealed = open
+                        .iter()
+                        .chain(content.iter())
+                        .chain(close.iter())
+                        .any(|pi| rows[*pi].plan.revealed);
+                    let tex: String = if open.is_none() && close.is_none() && content.len() == 1 {
+                        let pi = content[0];
+                        let raw = self.buffer.line(rows[pi].line).unwrap_or("");
+                        match &rows[pi].block {
+                            Block::Math { start, end } => {
+                                raw.get(*start..*end).unwrap_or("").to_string()
+                            }
+                            _ => rows[pi].plan.visible.to_string(),
+                        }
+                    } else {
+                        content
+                            .iter()
+                            .map(|pi| self.buffer.line(rows[*pi].line).unwrap_or(""))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let base_font = f32::from(style.base_font_size_px);
+                    let error_color = theme.ui.error;
+                    let vp_w = {
+                        let w = f32::from(self.scroll.bounds().size.width);
+                        if w > 1.0 {
+                            w
+                        } else {
+                            f32::from(window.viewport_size().width)
+                        }
+                    };
+                    let avail_w = if self.wide_doc {
+                        (vp_w - 32.0).max(1.0)
+                    } else {
+                        (vp_w.min(780.0) - 64.0).max(1.0)
+                    };
+                    let click_line = open
+                        .or_else(|| content.first().copied())
+                        .unwrap_or(first_pi);
+                    let click_line_no = rows[click_line].line;
+                    let mut group_el = div().w_full().flex_shrink_0().flex().flex_col();
+                    if revealed {
+                        let mut card = div()
+                            .id(("live-math-source", first_line))
+                            .debug_selector(|| "live-math-source".into())
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(8.0))
+                            .overflow_hidden();
+                        card.style().refine(&style.code_block);
+                        card.style().refine(&gpui::StyleRefinement {
+                            margin: gpui::EdgesRefinement {
+                                top: Some(gpui::Length::Definite(
+                                    px(if is_first { 2.0 } else { 8.0 }).into(),
+                                )),
+                                bottom: Some(gpui::Length::Definite(px(0.0).into())),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+                        let mut src = div()
+                            .id(("live-math-src-inner", first_line))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .whitespace_nowrap();
+                        if let Some(pi) = *open
+                            && rows[pi].line == cursor.line
+                        {
+                            caret_el_ix = Some(row_els.len());
+                            src = src.child(live_line(pi, &mut paints, &entity, &colors));
+                        }
+                        for &pi in content {
+                            if rows[pi].line == cursor.line {
+                                caret_el_ix = Some(row_els.len());
+                            }
+                            src = src.child(live_line(pi, &mut paints, &entity, &colors));
+                        }
+                        if let Some(pi) = *close
+                            && rows[pi].line == cursor.line
+                        {
+                            caret_el_ix = Some(row_els.len());
+                            src = src.child(live_line(pi, &mut paints, &entity, &colors));
+                        }
+                        card = card.child(src);
+                        group_el = group_el.child(card);
+                        let preview =
+                            math_formula_el(&tex, base_font, avail_w, &colors, error_color, window);
+                        let preview_wrap = div()
+                            .id(("live-math-preview", first_line))
+                            .debug_selector(|| "live-math-preview".into())
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .py(px(base_font * 0.5))
+                            .text_color(colors.text)
+                            .child(preview)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.edit_no_scroll(cx, |m| m.move_to(click_line_no, 0, false));
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            );
+                        group_el = group_el.child(preview_wrap);
+                    } else {
+                        let preview =
+                            math_formula_el(&tex, base_font, avail_w, &colors, error_color, window);
+                        let mut wrap = div()
+                            .id(("live-math", first_line))
+                            .debug_selector(|| "live-math".into())
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .my(px(base_font * 0.5))
+                            .text_color(colors.text);
+                        if is_first {
+                            wrap = wrap.mt(px(base_font * 0.25));
+                        }
+                        if is_last {
+                            wrap = wrap.mb(px(base_font * 0.25));
+                        }
+                        wrap = wrap.child(preview).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.edit_no_scroll(cx, |m| m.move_to(click_line_no, 0, false));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        );
+                        group_el = group_el.child(wrap);
+                    }
+                    if open
+                        .iter()
+                        .chain(content.iter())
+                        .chain(close.iter())
+                        .any(|pi| rows[*pi].line == cursor.line)
+                    {
+                        caret_el_ix = Some(row_els.len());
+                    }
+                    self.row_targets.push((first_line, last_block_line));
+                    row_els.push(group_el.into_any_element());
                 }
                 Group::Para(idxs) => {
                     // Consecutive paragraphs render as ONE block (preview
@@ -11617,7 +11835,7 @@ impl Render for LiveMarkdownView {
         if let Some(vim) = self.vim.as_ref() {
             vim.extend_key_context(&mut key_context);
         } else {
-            key_context.add(crate::vim::NO_VIM_CONTEXT);
+            key_context.add(crate::editor::vim::NO_VIM_CONTEXT);
         }
         let vim_action_entity = cx.entity();
         div()
@@ -19188,6 +19406,68 @@ mod live_reveal_stability_tests {
         settle(vc);
     }
 
+    /// Winc 行为：多行 `$$` 公式合并成一个居中公式；光标进入后显示带语法
+    /// 高亮的源码卡片 + 下方公式预览，再次点击公式回到源码编辑。
+    #[gpui::test]
+    fn math_block_joins_lines_and_reveals_source_with_preview(cx: &mut gpui::TestAppContext) {
+        const DOC: &str = "公式：\n\n$$\n\\sum_{i=1}^n i = \\frac{n(n+1)}{2}\n\\int_0^\\infty e^{-x} dx = 1\n\\sqrt{a^2 + b^2} = c\n$$\n\ntail\n";
+        let (view, mut vc) = setup(cx, DOC);
+        // 非编辑态：三行公式合成一个公式，不是三个堆叠的行。
+        let formula = vc.debug_bounds("live-math").expect("公式应渲染");
+        assert_eq!(
+            view.read_with(&vc, |v, _| v
+                .planned_geometry
+                .groups
+                .iter()
+                .filter(|g| matches!(g, Group::Math { .. }))
+                .count()),
+            1,
+            "整个 $$ 块是一个 math group"
+        );
+        assert!(vc.debug_bounds("live-math-source").is_none());
+        assert!(
+            formula.size.width > px(320.0),
+            "多行公式应拼成一条宽公式: {formula:?}"
+        );
+        assert!(
+            formula.size.height < px(120.0),
+            "多行公式应在一行内排版而不是三行堆叠: {formula:?}"
+        );
+
+        // 点击公式进入源码：源码卡片在上、公式预览在下。
+        vc.simulate_click(formula.center(), gpui::Modifiers::none());
+        settle(&mut vc);
+        let source = vc
+            .debug_bounds("live-math-source")
+            .expect("编辑公式时应显示源码卡片");
+        let preview = vc
+            .debug_bounds("live-math-preview")
+            .expect("源码卡片下方应显示公式预览");
+        assert!(
+            source.size.height > px(30.0),
+            "源码卡片应有内容: {source:?}"
+        );
+        assert!(
+            preview.origin.y >= source.origin.y + source.size.height - px(1.0),
+            "公式预览应在源码卡片下方: source={source:?} preview={preview:?}"
+        );
+        assert_eq!(
+            view.read_with(&vc, |v, _| v.cursor_pos().line),
+            2,
+            "点击公式后光标落在开合行（$$）"
+        );
+        let with_open = vc.debug_bounds("live-math-source").unwrap();
+
+        // 光标移到内容行：开合围栏隐藏，只显示三条公式源码。
+        move_cursor(&view, &mut vc, 3, 0);
+        let content_only = vc.debug_bounds("live-math-source").expect("源码卡片仍在");
+        assert!(
+            content_only.size.height < with_open.size.height,
+            "光标不在开合行时围栏应隐藏: with_open={with_open:?} content={content_only:?}"
+        );
+        assert!(vc.debug_bounds("live-math-preview").is_some());
+    }
+
     #[gpui::test]
     fn granular_cursor_reveal_keeps_line_rendered_and_replans_markers(
         cx: &mut gpui::TestAppContext,
@@ -19314,7 +19594,7 @@ mod live_reveal_stability_tests {
 #[cfg(test)]
 mod vim_markdown_tests {
     use super::*;
-    use crate::vim::VimMode;
+    use crate::editor::vim::VimMode;
     use gpui::{
         Entity, InputEvent as _, KeyDownEvent, Keystroke, Render, TestAppContext, VisualTestContext,
     };
@@ -19341,7 +19621,7 @@ mod vim_markdown_tests {
                 content.vim.enabled = true;
             });
             crate::keymap::reload(cx);
-            crate::vim::init(cx);
+            crate::editor::vim::init(cx);
             crate::components::input::state::init(cx);
         });
         let cell = std::cell::RefCell::new(None);

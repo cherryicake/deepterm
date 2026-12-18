@@ -608,7 +608,7 @@ mod tests {
             let find_input = || {
                 let mut context = crate::keymap::default_key_context();
                 context.add("Input");
-                context.add(crate::vim::NO_VIM_CONTEXT);
+                context.add(crate::editor::vim::NO_VIM_CONTEXT);
                 context
             };
 

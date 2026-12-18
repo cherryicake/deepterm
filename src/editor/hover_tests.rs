@@ -23,7 +23,7 @@ fn editor_contexts(vim_mode: Option<&str>) -> Vec<gpui::KeyContext> {
             input.set("vim_mode", mode);
             input.set("vim_operator", "none");
         }
-        None => input.add(crate::vim::NO_VIM_CONTEXT),
+        None => input.add(crate::editor::vim::NO_VIM_CONTEXT),
     }
     vec![panel, input]
 }
