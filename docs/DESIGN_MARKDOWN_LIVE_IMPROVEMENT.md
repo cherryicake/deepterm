@@ -196,12 +196,12 @@ flowchart LR
 - LiveMarkdownView 新建时读取该快照（无 store 回退默认）；选区工具栏受 `selection_toolbar` 控制；图片落盘使用 `image_name_template`（`${filename}`/`${date}`/`${time}`）。
 - 状态条新增「专注」「打字机」「编号」切换芯片（分别控制淡化非光标块、光标行居中滚动、标题/目录自动编号）。
 
-#### 2.6 Slash 菜单增强（0.5–1d）— ⏳ 部分完成（2026-12-17）
+#### 2.6 Slash 菜单增强（0.5–1d）— ✅ 已完成（2026-12-18）
 
 - `interactions.rs` `SLASH_COMMANDS` 加分类；补充：数学块（`$$\n\n$$`）、分隔线、引用、脚注、Mermaid 各图模板（flowchart/sequence/gantt/class/state/pie）。
 - 增加最近使用（内存 `RECENT = 3`，按命令 id 记，文档会话间不落盘可选）；菜单前部网格「快捷项」+ 下方列表，对齐 Winc `slash.rs:11-21,296-325`。
 - 键盘：Up/Down/Enter/Esc/Tab 补全，过滤匹配继续支持拼音别名。
-- 落地：已补数学块、脚注、Mermaid 流程图/时序图/甘特图/类图/状态图/饼图六个模板（可输入 `/mermaid` `/math` `/footnote` 过滤）；最近使用/网格布局仍待做。
+- 落地：已补数学块、脚注、Mermaid 六个模板；空查询时渲染为 3 列网格（`live-slash-bar`），最近使用最多 3 项排在网格前（`slash_recent`，选择后置顶）；↑↓/Enter/Tab/Esc/拼音过滤沿用原逻辑。
 
 **Phase 2 总验收**：所有行内格式可通过工具栏/快捷键双向切换；代码块有 Wrap/行号/语言切换；标题可折叠；设置分节可读可写；Slash 覆盖常用块。
 

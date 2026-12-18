@@ -278,6 +278,8 @@ pub struct LiveMarkdownView {
     /// Slash 菜单高亮项；`slash_suppress` 为 Esc 忽略中的查询（内容变化即恢复）。
     slash_index: usize,
     slash_suppress: Option<String>,
+    /// Slash 最近使用（最多 3 项，内存会话内有效；空查询时排在最前）。
+    slash_recent: Vec<usize>,
     /// 链接/图片/锚点路径补全：选中项、Esc 抑制键与查询依据（变化才重置选中）。
     suggest_index: usize,
     suggest_suppress: Option<String>,
@@ -441,6 +443,7 @@ impl LiveMarkdownView {
             selection_toolbar_seen: None,
             slash_index: 0,
             slash_suppress: None,
+            slash_recent: Vec::new(),
             suggest_index: 0,
             suggest_suppress: None,
             suggest_basis: None,
@@ -2030,7 +2033,7 @@ impl LiveMarkdownView {
     /// Open slash-command menu `(query, SLASH_COMMANDS indices)` when the
     /// cursor sits in a `<=3 spaces + /query` trigger with no selection
     /// and the query isn't Esc-suppressed. Typora/Notion `/` parity.
-    fn slash_menu(&self) -> Option<(String, Vec<usize>)> {
+    fn slash_menu(&mut self) -> Option<(String, Vec<usize>)> {
         if self.read_only || self.buffer.selection().is_some() {
             return None;
         }
@@ -2040,9 +2043,24 @@ impl LiveMarkdownView {
         if self.slash_suppress.as_deref() == Some(query.as_str()) {
             return None;
         }
-        let items = slash_items(&query);
+        let mut items = slash_items(&query);
         if items.is_empty() {
             return None;
+        }
+        if query.is_empty() {
+            // 最近使用排最前，其余保持原表顺序。
+            let mut ordered: Vec<usize> = Vec::with_capacity(items.len());
+            for r in &self.slash_recent {
+                if items.contains(r) && !ordered.contains(r) {
+                    ordered.push(*r);
+                }
+            }
+            for i in items {
+                if !ordered.contains(&i) {
+                    ordered.push(i);
+                }
+            }
+            items = ordered;
         }
         Some((query, items))
     }
@@ -2078,6 +2096,9 @@ impl LiveMarkdownView {
                 self.edit(cx, |m| m.move_left(false));
             }
         }
+        self.slash_recent.retain(|r| *r != cmd_ix);
+        self.slash_recent.insert(0, cmd_ix);
+        self.slash_recent.truncate(3);
         self.slash_index = 0;
         self.after_edit(cx);
     }
@@ -10965,9 +10986,12 @@ impl Render for LiveMarkdownView {
         // status strip listing the filtered block commands. It derives from
         // the buffer every frame, so no open/close state is stored.
         let slash_bar: Option<gpui::AnyElement> =
-            self.slash_menu().filter(|_| focused).map(|(_, items)| {
+            self.slash_menu().filter(|_| focused).map(|(query, items)| {
                 let sel = self.slash_index.min(items.len() - 1);
+                let grid = query.is_empty();
                 let mut bar = div()
+                    .id("live-slash-bar")
+                    .debug_selector(|| "live-slash-bar".into())
                     .flex_shrink_0()
                     .w_full()
                     .mt(px(6.))
@@ -10976,46 +11000,53 @@ impl Render for LiveMarkdownView {
                     .bg(ui.panel_background)
                     .border_1()
                     .border_color(ui.border.opacity(0.5));
+                if grid {
+                    bar = bar.flex().flex_row().flex_wrap().gap(px(3.));
+                }
                 for (i, cmd_ix) in items.iter().copied().enumerate() {
                     let cmd = &SLASH_COMMANDS[cmd_ix];
                     let (title, hint) = (cmd.title, cmd.hint);
                     let active = i == sel;
-                    bar = bar.child(
-                        div()
-                            .id(("live-slash", cmd_ix))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .when(active, |this| this.bg(ui.accent.opacity(0.12)))
-                            .hover(|this| this.bg(ui.tab_hover_background))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(if active { ui.accent } else { ui.text })
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(ui.text_muted.opacity(0.7))
-                                    .child(hint),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _e, window, cx| {
-                                    window.focus(&this.focus, cx);
-                                    this.slash_index = i;
-                                    this.apply_slash(cmd_ix, cx);
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    );
+                    let mut item = div()
+                        .id(("live-slash", cmd_ix))
+                        .debug_selector(|| "live-slash-item".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(active, |this| this.bg(ui.accent.opacity(0.12)))
+                        .hover(|this| this.bg(ui.tab_hover_background))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(if active { ui.accent } else { ui.text })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(ui.text_muted.opacity(0.7))
+                                .child(hint),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.slash_index = i;
+                                this.apply_slash(cmd_ix, cx);
+                                cx.stop_propagation();
+                            }),
+                        );
+                    if grid {
+                        item = item.w(px(248.0));
+                    } else {
+                        item = item.w_full();
+                    }
+                    bar = bar.child(item);
                 }
                 bar.into_any_element()
             });
