@@ -4235,6 +4235,11 @@ impl TextElement {
                 state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
             state.deferred_scroll_offset = None;
 
+            // 刚完成首次布局的标签可能挂着「居中到某个偏移」的跳转请求：
+            // 此刻 last_layout/last_bounds 才是当前文本版本，据此算出的
+            // deferred 偏移会在下一帧生效。
+            let pending_scroll_applied = state.apply_pending_scroll_to(cx);
+
             // 这里曾经无条件 `cx.notify()`：paint 阶段标脏会让实体在下一帧
             // 重新走一遍 prepaint + paint，空闲时也是满帧空转，而 paint 里还
             // 叠着若干 O(总行数) 的扫描。
@@ -4243,7 +4248,7 @@ impl TextElement {
             // 采用的值不同，可见区要按最终值重算。其余状态（滚动条几何、点击
             // 热区、布局缓存）都只影响后续事件处理，不需要重绘。
             // 光标闪烁走独立的 `blink_cursor` 实体定时器，不依赖这里的 notify。
-            if scroll_changed {
+            if scroll_changed && !pending_scroll_applied {
                 cx.notify();
             }
         });

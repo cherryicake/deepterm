@@ -1225,3 +1225,74 @@ fn inlay_hint_arrival_invalidates_line_cache(cx: &mut gpui::TestAppContext) {
         "hint 到达后必须让已缓存的整形行失效"
     );
 }
+
+/// 首次布局之前挂起的居中滚动（跨文件跳转刚加载完）必须在首帧布局
+/// 写回后兑现，不能因为 last_layout/last_bounds 尚不存在就直接放弃。
+#[gpui::test]
+fn pending_scroll_to_center_is_applied_after_first_layout(cx: &mut gpui::TestAppContext) {
+    use crate::components::input::element::TextElement;
+    use gpui::{point, size};
+
+    cx.update(|cx| {
+        crate::theme::init(cx);
+        crate::sidebar_view::font_settings::FontState::init(cx);
+    });
+
+    struct EmptyHost;
+    impl Render for EmptyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::div()
+        }
+    }
+
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .code_editor("rust")
+                .multi_line(true);
+            let mut text = String::new();
+            for i in 0..80 {
+                text.push_str(&format!("fn f{i}() {{}}\n"));
+            }
+            state.set_value(&text, window, cx);
+            let target = state.text.line_start_offset(60);
+            state.scroll_to_center(target, cx);
+            state
+        });
+        *cell.borrow_mut() = Some(input.clone());
+        EmptyHost
+    });
+    let input = cell.into_inner().unwrap();
+    let viewport = size(px(600.0), px(400.0));
+
+    // 首帧：没有历史布局，paint 写回 last_layout/last_bounds 后兑现挂起滚动。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    cx.draw(point(px(0.0), px(0.0)), viewport, |_, _| {
+        TextElement::new(input.clone())
+    });
+    // 第二帧：deferred offset 生效并落到 scroll_handle。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    cx.draw(point(px(0.0), px(0.0)), viewport, |_, _| {
+        TextElement::new(input.clone())
+    });
+
+    input.read_with(cx, |state, _| {
+        let offset = state.scroll_handle.offset();
+        assert!(
+            offset.y < px(-100.0),
+            "pending jump to line 60 must scroll the viewport, got {offset:?}"
+        );
+        let visible = &state
+            .last_layout
+            .as_ref()
+            .expect("layout after refresh")
+            .visible_buffer_lines;
+        assert!(
+            visible.contains(&60),
+            "target line 60 must be visible after pending scroll, got {visible:?}"
+        );
+    });
+}

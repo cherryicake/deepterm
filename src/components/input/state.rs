@@ -588,6 +588,12 @@ pub struct InputState {
     pub(crate) scroll_handle: ScrollHandle,
     /// The deferred scroll offset to apply on next layout.
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
+    /// 等待首次布局完成后应用的居中跳转目标（字节偏移）。
+    ///
+    /// `scroll_to_center` 在新打开/刚加载、尚未渲染过的标签上拿不到
+    /// `last_layout`/`last_bounds`；先记下目标，等首次 paint 写回布局后由
+    /// `TextElement` 回调兑现，避免跨文件跳转后视口停在文件顶部。
+    pending_scroll_to: Option<usize>,
     /// The size of the scrollable content.
     pub(crate) scroll_size: gpui::Size<Pixels>,
     pub(crate) text_align: TextAlign,
@@ -889,6 +895,7 @@ impl InputState {
             scroll_handle: ScrollHandle::new(),
             scroll_size: gpui::size(px(0.), px(0.)),
             deferred_scroll_offset: None,
+            pending_scroll_to: None,
             preferred_column: None,
             placeholder: SharedString::default(),
             placeholder_font_size: None,
@@ -1321,8 +1328,10 @@ impl InputState {
     ///   出的语法树应用到新文本上。
     fn bump_text_version(&mut self) {
         self.text_version = self.text_version.wrapping_add(1);
-        // 文本变化后旧的跳转目标字节范围立即失效。
+        // 文本变化后旧的跳转目标字节范围立即失效；尚未兑现的滚动目标
+        // 也不再安全（偏移可能已经指向别处）。
         self.goto_link_range = None;
+        self.pending_scroll_to = None;
         // 旧 hint 的字节偏移不再对应当前文本。
         //
         // **不直接清空**：清空会让每次击键都「所有 hint 消失 → 一次 LSP
@@ -3925,19 +3934,20 @@ impl InputState {
         cx.notify();
     }
 
-    /// 滚动使给定偏移所在行垂直居中（搜索匹配跳转用）。
+    /// 用当前布局计算把 `offset` 所在行垂直居中所需的滚动偏移。
     ///
-    /// 与 [`Self::scroll_to`] 的区别：不保留边缘可见性，而是把目标行
-    /// 对齐到视口中部；水平方向沿用同样的「保证可见」逻辑。
-    pub(crate) fn scroll_to_center(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let Some(last_layout) = self.last_layout.as_ref() else {
-            return;
-        };
-        let Some(bounds) = self.last_bounds.as_ref() else {
-            return;
-        };
+    /// 要求 `last_layout` 属于当前文本版本且 `last_bounds` 可用；跨文件跳转
+    /// 刚 `set_text` 时布局还是加载前的旧帧（或根本没有），此时返回 `None`，
+    /// 交给 [`Self::scroll_to_center`] 挂起，等首次布局完成再算。
+    fn centered_scroll_offset(&self, offset: usize) -> Option<Point<Pixels>> {
+        let last_layout = self.last_layout.as_ref()?;
+        if last_layout.text_version != self.text_version {
+            return None;
+        }
+        let bounds = self.last_bounds.as_ref()?;
 
         let line_height = last_layout.line_height;
+        let offset = offset.min(self.text.len());
         let point = self.text.offset_to_point(offset);
         let row = point.row;
 
@@ -3979,8 +3989,47 @@ impl InputState {
 
         scroll_offset.x = scroll_offset.x.min(px(0.));
         scroll_offset.y = scroll_offset.y.min(px(0.));
+        Some(scroll_offset)
+    }
+
+    /// 滚动使给定偏移所在行垂直居中（搜索匹配跳转用）。
+    ///
+    /// 与 [`Self::scroll_to`] 的区别：不保留边缘可见性，而是把目标行
+    /// 对齐到视口中部；水平方向沿用同样的「保证可见」逻辑。
+    ///
+    /// 标签尚未完成首次布局（如跨文件跳转刚加载完）时先挂起目标偏移，
+    /// 由 `TextElement::paint` 在写回首帧布局后通过
+    /// [`Self::apply_pending_scroll_to`] 兑现——否则这里早退会让视口停在
+    /// 文件顶部，用户表现为「文件打开了但没有定位到函数」。
+    pub(crate) fn scroll_to_center(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = offset.min(self.text.len());
+        match self.centered_scroll_offset(offset) {
+            Some(scroll_offset) => {
+                self.pending_scroll_to = None;
+                self.deferred_scroll_offset = Some(scroll_offset);
+            }
+            None => {
+                self.pending_scroll_to = Some(offset);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 首次布局写回 `last_layout`/`last_bounds` 后兑现挂起的居中跳转。
+    ///
+    /// 返回 `true` 表示已写入下一帧的 `deferred_scroll_offset`（并会 notify）。
+    /// 只在 `TextElement::paint` 末尾状态更新里调用。
+    pub(crate) fn apply_pending_scroll_to(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(offset) = self.pending_scroll_to else {
+            return false;
+        };
+        let Some(scroll_offset) = self.centered_scroll_offset(offset) else {
+            return false;
+        };
+        self.pending_scroll_to = None;
         self.deferred_scroll_offset = Some(scroll_offset);
         cx.notify();
+        true
     }
 
     pub(crate) fn show_character_palette(
