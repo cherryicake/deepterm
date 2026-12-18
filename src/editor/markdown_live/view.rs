@@ -5811,6 +5811,63 @@ fn render_math_node(node: &math::MathNode, colors: &LiveColors, scale: f32) -> g
                     .child(render_math_node(sub, colors, scale * 0.62)),
             )
             .into_any_element(),
+        MathNode::Accent { mark, base } => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(10.0 * scale))
+                    .line_height(px(10.0 * scale))
+                    .child(*mark),
+            )
+            .child(render_math_node(base, colors, scale))
+            .into_any_element(),
+        MathNode::Matrix { rows, left, right } => {
+            let mut row_els: Vec<gpui::AnyElement> = Vec::new();
+            for row in rows {
+                let mut cells: Vec<gpui::AnyElement> = Vec::new();
+                for cell in row {
+                    cells.push(
+                        div()
+                            .px(px(4.0 * scale))
+                            .child(render_math_node(cell, colors, scale * 0.9))
+                            .into_any_element(),
+                    );
+                }
+                row_els.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .children(cells)
+                        .into_any_element(),
+                );
+            }
+            let grid = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .children(row_els)
+                .into_any_element();
+            let delim = |s: &'static str| {
+                div()
+                    .text_size(px(24.0 * scale))
+                    .line_height(px(24.0 * scale))
+                    .child(s)
+                    .into_any_element()
+            };
+            let mut out = div().flex().flex_row().items_center();
+            if !left.is_empty() {
+                out = out.child(delim(left));
+            }
+            out = out.child(grid);
+            if !right.is_empty() {
+                out = out.child(delim(right));
+            }
+            out.into_any_element()
+        }
     }
 }
 

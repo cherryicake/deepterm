@@ -14,6 +14,12 @@ pub enum MathNode {
     Sup(Box<MathNode>, Box<MathNode>),
     Sub(Box<MathNode>, Box<MathNode>),
     SupSub(Box<MathNode>, Box<MathNode>, Box<MathNode>),
+    Accent { mark: &'static str, base: Box<MathNode> },
+    Matrix {
+        rows: Vec<Vec<MathNode>>,
+        left: &'static str,
+        right: &'static str,
+    },
 }
 
 impl MathNode {
@@ -28,6 +34,19 @@ impl MathNode {
             MathNode::SupSub(b, s, e) => {
                 format!("{}_{}^{}", b.plain_text(), s.plain_text(), e.plain_text())
             }
+            MathNode::Accent { mark, base } => {
+                format!("{}({})", mark, base.plain_text())
+            }
+            MathNode::Matrix { rows, .. } => rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(MathNode::plain_text)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
         }
     }
 }
@@ -132,6 +151,21 @@ impl<'a> Parser<'a> {
                         let a = self.atom().unwrap_or(MathNode::Row(Vec::new()));
                         Some(MathNode::Sqrt(Box::new(a)))
                     }
+                    "hat" | "bar" | "vec" | "tilde" | "dot" | "overline" => {
+                        let mark = match name.as_str() {
+                            "hat" => "^",
+                            "vec" => "→",
+                            "tilde" => "~",
+                            "dot" => "·",
+                            _ => "¯",
+                        };
+                        let base = self.atom().unwrap_or(MathNode::Row(Vec::new()));
+                        Some(MathNode::Accent {
+                            mark,
+                            base: Box::new(base),
+                        })
+                    }
+                    "begin" => self.matrix(),
                     "text" | "mathrm" | "mathbf" | "mathit" | "operatorname" => {
                         self.skip_ws();
                         if self.peek() == Some('{') {
@@ -164,6 +198,66 @@ impl<'a> Parser<'a> {
                 Some(MathNode::Text(c.to_string()))
             }
         }
+    }
+
+    fn matrix(&mut self) -> Option<MathNode> {
+        self.skip_ws();
+        if self.peek() != Some('{') {
+            return None;
+        }
+        self.pos += 1;
+        let mut env = String::new();
+        while let Some(c) = self.peek() {
+            self.pos += 1;
+            if c == '}' {
+                break;
+            }
+            env.push(c);
+        }
+        let end_pat = format!("\\end{{{env}}}");
+        let rest: String = self.chars[self.pos..].iter().collect();
+        let Some(rel) = rest.find(&end_pat) else {
+            return None;
+        };
+        let inner_char_end = self.pos + rest[..rel].chars().count();
+        let inner: Vec<char> = self.chars[self.pos..inner_char_end].to_vec();
+        self.pos = inner_char_end + end_pat.chars().count();
+        let mut rows: Vec<Vec<MathNode>> = vec![vec![]];
+        let mut cell: Vec<char> = Vec::new();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < inner.len() {
+            let c = inner[i];
+            if c == '\\' && inner.get(i + 1) == Some(&'\\') && depth == 0 {
+                rows.last_mut().unwrap().push(parse(&cell.iter().collect::<String>()));
+                cell.clear();
+                rows.push(Vec::new());
+                i += 2;
+                continue;
+            }
+            if c == '&' && depth == 0 {
+                rows.last_mut().unwrap().push(parse(&cell.iter().collect::<String>()));
+                cell.clear();
+                i += 1;
+                continue;
+            }
+            match c {
+                '{' => depth += 1,
+                '}' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+            cell.push(c);
+            i += 1;
+        }
+        rows.last_mut().unwrap().push(parse(&cell.iter().collect::<String>()));
+        rows.retain(|r| !(r.len() == 1 && r[0].plain_text().is_empty()));
+        let (left, right) = match env.as_str() {
+            "pmatrix" => ("(", ")"),
+            "bmatrix" => ("[", "]"),
+            "vmatrix" => ("|", "|"),
+            _ => ("", ""),
+        };
+        Some(MathNode::Matrix { rows, left, right })
     }
 
     fn command_name(&mut self) -> String {
@@ -275,6 +369,16 @@ mod tests {
         let MathNode::Row(items) = node else { panic!() };
         assert!(matches!(items[0], MathNode::Frac(_, _)));
         assert!(matches!(items[2], MathNode::Sqrt(_)));
+    }
+
+    #[test]
+    fn parses_accents_and_matrices() {
+        let node = parse(r"\hat{x} + \vec{v}");
+        assert_eq!(node.plain_text(), "^(x)+→(v)");
+        let m = parse(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}");
+        assert_eq!(m.plain_text(), "a,b;c,d");
+        let MathNode::Row(items) = &m else { panic!() };
+        assert!(matches!(items[0], MathNode::Matrix { left: "(", right: ")", .. }));
     }
 
     #[test]
