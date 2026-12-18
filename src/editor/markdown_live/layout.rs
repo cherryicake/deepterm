@@ -150,6 +150,22 @@ pub fn plan_cell(
     b.finish(RowKind::Table)
 }
 
+/// Plan the active table cell the way Winc's editable preview does: the cell
+/// keeps its rendered styled text, and the markers of every inline element
+/// the caret touches (inside its range or right at its ends) are shown dimmed.
+/// `caret` is the absolute byte offset in `line`.
+pub fn plan_cell_edit(
+    line: &str,
+    content: Range<usize>,
+    caret: Option<usize>,
+    refs: &HashMap<String, String>,
+) -> RowPlan {
+    let mut b = Builder::new(line, false, refs);
+    b.touch_caret = caret;
+    b.inline_range(content, false);
+    b.finish(RowKind::Table)
+}
+
 /// How a row is sized. Both markdown renderers — the editor and the read-only
 /// [`Markdown`](super::Markdown) view — read this, because a document that
 /// changes size when you start editing it is a bug. They had two copies of
@@ -447,12 +463,7 @@ impl<'a> Builder<'a> {
     /// Hide a merged marker span, but turn `<br>` into a visible space and
     /// inline `<img>` into its alt text (source range mapped onto the
     /// replacement). Multiple adjacent tags may be coalesced into one span.
-    fn emit_hidden_marker(
-        &mut self,
-        src: Range<usize>,
-        dim: bool,
-        style: InlineStyle,
-    ) {
+    fn emit_hidden_marker(&mut self, src: Range<usize>, dim: bool, style: InlineStyle) {
         let line = self.line;
         let content = &line[src.clone()];
         let mut pos = 0usize;
@@ -695,8 +706,7 @@ impl<'a> Builder<'a> {
                 .expand
                 .as_ref()
                 .is_some_and(|ex| ex.start <= src.start && src.end <= ex.end);
-            let touched = caret_rel
-                .is_some_and(|c| inline.marker_visible_for_caret(si, c));
+            let touched = caret_rel.is_some_and(|c| inline.marker_visible_for_caret(si, c));
             if span.marker && !self.reveal && !expanded && !touched {
                 self.emit_hidden_marker(src, dim, span.style);
             } else if span.marker {
@@ -744,8 +754,7 @@ impl<'a> Builder<'a> {
                 end = next.range.end;
             }
             let label = self.line[at + span.range.start..at + span.range.end].to_string();
-            self.footnotes
-                .push((at + start..at + end, label));
+            self.footnotes.push((at + start..at + end, label));
         }
     }
 
@@ -1195,7 +1204,8 @@ mod tests {
         covers(&p, line);
 
         // span 颜色解析成 InlineStyle 的 fg/bg；<u>/<mark>/<sup>/<sub>/<kbd> 不吞字。
-        let line = "<span style=\"color:#ff0000;background:#00ff0066\"><u>red</u></span> <kbd>K</kbd>";
+        let line =
+            "<span style=\"color:#ff0000;background:#00ff0066\"><u>red</u></span> <kbd>K</kbd>";
         let p = plan_line(line, false);
         assert_eq!(p.visible, "red K");
         let red = p
@@ -1253,22 +1263,12 @@ mod plan_edit_tests {
         let plan = plan_edit(line, &block_of(line), None, &refs, Some(bold_at));
         assert!(plan.revealed, "编辑光标行仍标记为 revealed");
         assert_eq!(plan.visible, "see **bold** and link ok");
-        let marker_bytes: usize = plan
-            .runs
-            .iter()
-            .filter(|r| r.marker)
-            .map(|r| r.len)
-            .sum();
+        let marker_bytes: usize = plan.runs.iter().filter(|r| r.marker).map(|r| r.len).sum();
         assert_eq!(marker_bytes, 4, "只显示粗体两侧的 ** 标记");
         let link_at = line.find("link").unwrap() + 1;
         let plan = plan_edit(line, &block_of(line), None, &refs, Some(link_at));
         assert_eq!(plan.visible, "see bold and [link](https://x.dev) ok");
-        let marker_bytes: usize = plan
-            .runs
-            .iter()
-            .filter(|r| r.marker)
-            .map(|r| r.len)
-            .sum();
+        let marker_bytes: usize = plan.runs.iter().filter(|r| r.marker).map(|r| r.len).sum();
         assert_eq!(
             marker_bytes,
             "[link](https://x.dev)".len() - "link".len(),
@@ -1282,7 +1282,10 @@ mod plan_edit_tests {
         let line = "see **bold** and [link](https://x.dev) ok";
         let plan = plan_edit(line, &block_of(line), None, &refs, Some(2));
         assert_eq!(plan.visible, "see bold and link ok");
-        assert!(plan.runs.iter().all(|r| !r.marker), "纯文字处不应显示任何标记");
+        assert!(
+            plan.runs.iter().all(|r| !r.marker),
+            "纯文字处不应显示任何标记"
+        );
         let plan = plan_edit(line, &block_of(line), None, &refs, None);
         assert_eq!(plan.visible, "see bold and link ok");
     }

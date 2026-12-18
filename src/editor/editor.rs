@@ -721,6 +721,8 @@ pub struct Editor {
     pending_live_sync: HashMap<SharedString, u64>,
     /// tab_id -> pending `Cmd+Click` line/col jump (applied after async load).
     pending_jumps: HashMap<String, (u32, Option<u32>)>,
+    /// tab_id -> pending markdown heading anchor jump (applied after async load).
+    pending_anchors: HashMap<String, String>,
     /// tab_id -> pending LSP jump (applied after async load).
     ///
     /// LSP 的 `Position.character` 是 UTF-16 code unit，而 `jump_to_line_col`
@@ -976,6 +978,7 @@ impl Editor {
             loading_gens: HashMap::new(),
             pending_live_sync: HashMap::new(),
             pending_jumps: HashMap::new(),
+            pending_anchors: HashMap::new(),
             pending_lsp_jumps: HashMap::new(),
             goto_line_panel: None,
             ex_command_panel: None,
@@ -1439,7 +1442,7 @@ impl Editor {
         file_info: &EditorOpenFileInfo,
         editor_state: Entity<InputState>,
         lsp_session: Option<crate::editor::lsp::session::LspSession>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // 复用的 InputState 与切走前是同一个实体，会话里的编辑器句柄仍然有效。
@@ -1525,17 +1528,19 @@ impl Editor {
             let live_tab_id = restored_tab_id.clone();
             self.editor_state_subscriptions.insert(
                 restored_tab_id.clone(),
-                cx.subscribe(
+                cx.subscribe_in(
                     &live,
+                    window,
                     move |this,
                           _live_entity,
                           event: &crate::editor::markdown_live::LiveViewEvent,
+                          window,
                           cx| match event {
                         crate::editor::markdown_live::LiveViewEvent::Change { version } => {
                             this.on_live_change(&live_tab_id.clone(), *version, cx);
                         }
                         crate::editor::markdown_live::LiveViewEvent::LinkClick(target) => {
-                            this.on_live_link_click(&live_tab_id.clone(), target, cx);
+                            this.on_live_link_click(&live_tab_id.clone(), target, window, cx);
                         }
                     },
                 ),
@@ -5550,6 +5555,16 @@ impl Editor {
             self.switch_to_file(tab_id, cx);
             return;
         }
+        // Markdown live tabs keep the real text in LiveMarkdownView, not the
+        // shadow InputState: jump the live model and give it keyboard focus.
+        if let Some(live) = file.live().cloned() {
+            live.update(cx, |view, cx| {
+                view.jump_to_line_col(line, col, cx);
+            });
+            self.switch_to_file(tab_id, cx);
+            window.focus(&live.read(cx).focus_handle(), cx);
+            return;
+        }
         let editor_state = file.editor_state.clone();
         editor_state.update(cx, |state, cx| {
             let total = state.text().lines_len().max(1);
@@ -5651,7 +5666,11 @@ impl Editor {
         };
         // 这几种标签渲染的不是 InputState（diff / 图片 / 实时 md 各有自己的
         // 视图），聚焦一个屏幕上不存在的输入框等于把键盘焦点从界面上拿走。
-        if file.diff().is_some() || file.image().is_some() || file.live().is_some() {
+        if file.diff().is_some() || file.image().is_some() {
+            return;
+        }
+        if let Some(live) = file.live().cloned() {
+            window.focus(&live.read(cx).focus_handle(), cx);
             return;
         }
         let focus_handle = file.editor_state.read(cx).focus_handle.clone();
@@ -5660,6 +5679,59 @@ impl Editor {
 
     fn take_pending_jump(&mut self, tab_id: &str) -> Option<(u32, Option<u32>)> {
         self.pending_jumps.remove(tab_id)
+    }
+
+    /// Apply a pending markdown heading-anchor jump after an async load.
+    fn apply_pending_live_anchor(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slug) = self.pending_anchors.remove(tab_id) else {
+            return;
+        };
+        let live = self
+            .open_files
+            .iter()
+            .find(|f| f.id.as_ref() == tab_id)
+            .and_then(|f| f.live().cloned());
+        let Some(live) = live else {
+            return;
+        };
+        live.update(cx, |view, cx| {
+            let _ = view.jump_to_anchor(&slug, cx);
+        });
+        self.switch_to_file(tab_id, cx);
+        window.focus(&live.read(cx).focus_handle(), cx);
+    }
+
+    /// Jump to a heading anchor in an open live-markdown tab (deferring until
+    /// an async load finishes).
+    fn jump_live_tab_to_anchor(
+        &mut self,
+        tab_id: &str,
+        slug: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.open_files.iter().find(|f| f.id.as_ref() == tab_id) else {
+            return;
+        };
+        if file.is_loading {
+            self.pending_anchors
+                .insert(tab_id.to_string(), slug.to_string());
+            self.switch_to_file(tab_id, cx);
+            return;
+        }
+        let Some(live) = file.live().cloned() else {
+            return;
+        };
+        live.update(cx, |view, cx| {
+            let _ = view.jump_to_anchor(slug, cx);
+        });
+        self.switch_to_file(tab_id, cx);
+        window.focus(&live.read(cx).focus_handle(), cx);
     }
 
     /// diff 标签 id：仓库标识 + 相对路径。
@@ -6133,6 +6205,8 @@ impl Editor {
                                 // Terminal Cmd+Click deferred jump: content just
                                 // arrived, apply line:col now (clamped to total).
                                 this.jump_to_line_col(&tab_id, line, col, window, cx);
+                            } else if this.pending_anchors.contains_key(&tab_id) {
+                                this.apply_pending_live_anchor(&tab_id, window, cx);
                             }
                             // 加载完成才有内容：此时才接语言服务器（didOpen
                             // 需要把全文发给服务器）。远端同样要接——服务器
@@ -6611,6 +6685,7 @@ impl Editor {
                             this.loading_gens.remove(&tab_id);
                             // 图片没有行列概念：丢弃可能残留的跳转。
                             this.pending_jumps.remove(&tab_id);
+                            this.pending_anchors.remove(&tab_id);
                             this.pending_lsp_jumps.remove(&tab_id);
                             if let Some(file) = this.open_files.iter_mut().find(|f| f.id == tab_id)
                             {
@@ -6759,17 +6834,24 @@ impl Editor {
             let live_tab_id = sync_tab_id.clone();
             self.editor_state_subscriptions.insert(
                 sync_tab_id.clone().into(),
-                cx.subscribe(
+                cx.subscribe_in(
                     &live,
+                    window,
                     move |this,
                           _live_entity,
                           event: &crate::editor::markdown_live::LiveViewEvent,
+                          window,
                           cx| match event {
                         crate::editor::markdown_live::LiveViewEvent::Change { version } => {
                             this.on_live_change(&live_tab_id.clone().into(), *version, cx);
                         }
                         crate::editor::markdown_live::LiveViewEvent::LinkClick(target) => {
-                            this.on_live_link_click(&live_tab_id.clone().into(), target, cx);
+                            this.on_live_link_click(
+                                &live_tab_id.clone().into(),
+                                target,
+                                window,
+                                cx,
+                            );
                         }
                     },
                 ),
@@ -7462,29 +7544,34 @@ impl Editor {
         });
     }
 
-    /// live tab 的 `Change` 事件处理（两个订阅点共用）。
-    ///
-    /// 每击键只做 O(1) 的事：更新标签页的未保存标记（`is_dirty_fast`，不
-    /// join 全文），并把「影子 `InputState` 需要同步」登记进
-    /// [`Self::pending_live_sync`] + 起一个防抖任务。真正的全文同步在
-    /// [`Self::flush_live_shadow`] 里做 —— 影子 `InputState` 只服务于
-    /// 保存/切标签页组/关闭确认，live tab 渲染时完全不读它，因此不必跟手。
     /// Live 标签的链接点击（`LiveMarkdownView::LinkClick`）：
     /// - 外链走 `safe_open` 白名单（仅 http/https）；
-    /// - 文档内相对路径 / `[[wikilink]]` 相对当前文档目录解析后，复用
-    ///   正常打开文件通道；wikilink 找不到时再按工作区根解析。
+    /// - 文档内相对路径 / `[[wikilink]]` 按当前文档目录解析（本地与远程都支持）；
+    /// - 代码位置（`file.rs:12:3` / `#L12C3`）与标题锚点（`#section`）在打开目标后跳转；
     /// - 拒绝目录穿越、`..`、未知协议并提示。
     ///
-    /// 文档内 `#anchor` 跳转由视图自行处理，不会到这里。
+    /// `window` 由 `subscribe_in` 传入：不能在事件回调里重入 update 去借窗口。
     fn on_live_link_click(
         &mut self,
         live_tab_id: &SharedString,
         target: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::editor::markdown_live::links::{self, LinkTarget};
+        use crate::editor::markdown_live::links::{self, LinkTarget, ResolvedLinkPath};
+        let Some((doc_path, ssh_config)) = self
+            .open_files
+            .iter()
+            .find(|f| f.id == *live_tab_id)
+            .map(|f| (f.path.clone(), f.ssh_config.clone()))
+        else {
+            return;
+        };
         match links::classify(target) {
-            LinkTarget::Anchor(_) => {}
+            LinkTarget::Anchor(slug) => {
+                // 同一文档内锚点：本地与远程 live 标签都直接跳转。
+                self.jump_live_tab_to_anchor(live_tab_id, &slug, window, cx);
+            }
             LinkTarget::External(url) => {
                 crate::utils::safe_open::open_url_safely(&url);
             }
@@ -7495,72 +7582,114 @@ impl Editor {
                     cx,
                 );
             }
-            LinkTarget::Relative(rel) => {
-                let Some(dir) = self.live_doc_dir(live_tab_id) else {
-                    self.show_notification(
-                        "无法解析相对链接：当前标签没有本地路径（或为远程文件）",
-                        NotificationKind::Warning,
-                        cx,
-                    );
-                    return;
-                };
-                let Some(path) = links::resolve_relative_path(&dir, &rel) else {
-                    self.show_notification(
-                        format!("已拒绝不安全的链接路径：{rel}"),
-                        NotificationKind::Warning,
-                        cx,
-                    );
-                    return;
-                };
-                self.open_live_link_path(path, cx);
-            }
-            LinkTarget::Wikilink(raw) => {
-                let Some(dir) = self.live_doc_dir(live_tab_id) else {
-                    self.show_notification(
-                        "无法解析 wikilink：当前标签没有本地路径（或为远程文件）",
-                        NotificationKind::Warning,
-                        cx,
-                    );
-                    return;
-                };
-                // 先查文档目录，再以工作区根兜底（跨目录笔记引用）。
-                let fallback_root = self.sidebar_workspace_root(cx);
-                let resolved = links::resolve_wikilink_path(&dir, &raw)
-                    .filter(|p| p.is_file())
-                    .or_else(|| {
-                        fallback_root
-                            .as_deref()
-                            .and_then(|root| links::resolve_wikilink_path(root, &raw))
-                            .filter(|p| p.is_file())
+            LinkTarget::Relative(rel) => match ssh_config {
+                Some(config) => {
+                    let dir = crate::ssh::sftp_fs::remote_parent(&doc_path).unwrap_or_else(|| {
+                        if doc_path.starts_with('/') {
+                            "/".to_string()
+                        } else {
+                            String::new()
+                        }
                     });
-                let Some(path) = resolved else {
-                    let reason = if links::resolve_wikilink_path(&dir, &raw).is_none() {
-                        format!("已拒绝不安全的 wikilink：{raw}")
-                    } else {
-                        format!("找不到笔记：{raw}")
+                    let Some(target) = links::resolve_remote_target(&dir, &rel) else {
+                        self.show_notification(
+                            format!("已拒绝不安全的链接路径：{rel}"),
+                            NotificationKind::Warning,
+                            cx,
+                        );
+                        return;
                     };
-                    self.show_notification(reason, NotificationKind::Warning, cx);
-                    return;
-                };
-                self.open_live_link_path(path, cx);
-            }
+                    self.open_live_remote_target(target, config, window, cx);
+                }
+                None => {
+                    let Some(dir) = Path::new(&doc_path).parent().map(Path::to_path_buf) else {
+                        self.show_notification(
+                            "无法解析相对链接：当前标签没有文档目录",
+                            NotificationKind::Warning,
+                            cx,
+                        );
+                        return;
+                    };
+                    let Some(target) = links::resolve_relative_target(&dir, &rel) else {
+                        self.show_notification(
+                            format!("已拒绝不安全的链接路径：{rel}"),
+                            NotificationKind::Warning,
+                            cx,
+                        );
+                        return;
+                    };
+                    self.open_live_local_target(PathBuf::from(&target.path), target, window, cx);
+                }
+            },
+            LinkTarget::Wikilink(raw) => match ssh_config {
+                Some(config) => {
+                    let dir = crate::ssh::sftp_fs::remote_parent(&doc_path).unwrap_or_else(|| {
+                        if doc_path.starts_with('/') {
+                            "/".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
+                    let Some(target) = links::resolve_remote_wikilink_target(&dir, &raw) else {
+                        self.show_notification(
+                            format!("已拒绝不安全的 wikilink：{raw}"),
+                            NotificationKind::Warning,
+                            cx,
+                        );
+                        return;
+                    };
+                    self.open_live_remote_target(target, config, window, cx);
+                }
+                None => {
+                    let Some(dir) = Path::new(&doc_path).parent().map(Path::to_path_buf) else {
+                        self.show_notification(
+                            "无法解析 wikilink：当前标签没有文档目录",
+                            NotificationKind::Warning,
+                            cx,
+                        );
+                        return;
+                    };
+                    // 先查文档目录，再以工作区根兜底（跨目录笔记引用）。
+                    let fallback_root = self.sidebar_workspace_root(cx);
+                    let resolved = links::resolve_wikilink_path(&dir, &raw)
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            fallback_root
+                                .as_deref()
+                                .and_then(|root| links::resolve_wikilink_path(root, &raw))
+                                .filter(|p| p.is_file())
+                        });
+                    let Some(path) = resolved else {
+                        let reason = if links::resolve_wikilink_path(&dir, &raw).is_none() {
+                            format!("已拒绝不安全的 wikilink：{raw}")
+                        } else {
+                            format!("找不到笔记：{raw}")
+                        };
+                        self.show_notification(reason, NotificationKind::Warning, cx);
+                        return;
+                    };
+                    let parsed = links::parse_relative_target(&raw);
+                    let target = ResolvedLinkPath {
+                        path: path.to_string_lossy().into_owned(),
+                        line: parsed.as_ref().and_then(|p| p.line),
+                        col: parsed.as_ref().and_then(|p| p.col),
+                        anchor: parsed.as_ref().and_then(|p| p.anchor.clone()),
+                    };
+                    self.open_live_local_target(path, target, window, cx);
+                }
+            },
         }
     }
 
-    /// 当前 live 标签的文档目录（仅本地文件；远程标签返回 None）。
-    fn live_doc_dir(&self, live_tab_id: &SharedString) -> Option<PathBuf> {
-        let file = self
-            .open_files
-            .iter()
-            .find(|f| f.id == *live_tab_id)?;
-        if file.ssh_config.is_some() {
-            return None;
-        }
-        Path::new(&file.path).parent().map(Path::to_path_buf)
-    }
-
-    /// 打开链接解析得到的本地文件（复用 `open_file`）。
-    fn open_live_link_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Open a resolved local target (already checked for traversal) and jump
+    /// to its line/col or heading anchor.
+    fn open_live_local_target(
+        &mut self,
+        path: PathBuf,
+        target: crate::editor::markdown_live::links::ResolvedLinkPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !path.is_file() {
             self.show_notification(
                 format!("找不到文件：{}", path.display()),
@@ -7569,17 +7698,51 @@ impl Editor {
             );
             return;
         }
-        let weak = cx.entity().downgrade();
-        if weak
-            .update_in(cx, |this, window, cx| {
-                this.open_file(path, window, cx);
-            })
-            .is_err()
-        {
-            log::warn!("live link open skipped: editor has no current window");
+        if let Some(line) = target.line {
+            self.open_file_at_line_col(path, Some(line), target.col, window, cx);
+            return;
+        }
+        let tab_id = Self::local_tab_id(&path);
+        self.open_file_at_line_col(path, None, None, window, cx);
+        if let Some(anchor) = target.anchor {
+            self.jump_live_tab_to_anchor(&tab_id, &anchor, window, cx);
         }
     }
 
+    /// Open a resolved remote target and jump to its line/col or heading
+    /// anchor (deferring jumps until async load/cache sync completes).
+    fn open_live_remote_target(
+        &mut self,
+        target: crate::editor::markdown_live::links::ResolvedLinkPath,
+        config: SshConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = target.path;
+        let live_mode = Self::default_live_mode(Path::new(&path));
+        let suffix = if live_mode {
+            Self::MARKDOWN_LIVE_SUFFIX
+        } else {
+            ""
+        };
+        let tab_id = Self::remote_tab_id(&path, &config, suffix);
+        if let Some(line) = target.line {
+            self.open_remote_file_at_line_col(path, config, Some(line), target.col, window, cx);
+            return;
+        }
+        self.open_remote_file_at_line_col(path, config, None, None, window, cx);
+        if let Some(anchor) = target.anchor {
+            self.jump_live_tab_to_anchor(&tab_id, &anchor, window, cx);
+        }
+    }
+
+    /// live tab 的 `Change` 事件处理（两个订阅点共用）。
+    ///
+    /// 每击键只做 O(1) 的事：更新标签页的未保存标记（`is_dirty_fast`，不
+    /// join 全文），并把「影子 `InputState` 需要同步」登记进
+    /// [`Self::pending_live_sync`] + 起一个防抖任务。真正的全文同步在
+    /// [`Self::flush_live_shadow`] 里做 —— 影子 `InputState` 只服务于
+    /// 保存/切标签页组/关闭确认，live tab 渲染时完全不读它，因此不必跟手。
     fn on_live_change(&mut self, live_tab_id: &SharedString, version: u64, cx: &mut Context<Self>) {
         let Some(idx) = self.open_files.iter().position(|f| f.id == *live_tab_id) else {
             return;
@@ -7878,6 +8041,7 @@ impl Editor {
         }
         self.loading_gens.remove(id);
         self.pending_jumps.remove(id);
+        self.pending_anchors.remove(id);
         self.pending_lsp_jumps.remove(id);
         self.editor_state_subscriptions.remove(id);
         let pos = self.open_files.iter().position(|f| f.id.as_ref() == id);
@@ -11742,6 +11906,112 @@ mod tests {
             );
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live Markdown 链接点击：相对路径代码位置 `file.rs:3:2` 打开代码文件并
+    /// 跳到行列；`other.md#sec` 打开 live 标签并在异步加载完成后应用标题锚点。
+    ///
+    /// 同时回归订阅回调：必须走 `subscribe_in` 把窗口传进 `on_live_link_click`，
+    /// 不能在回调里重入 `weak.update_in`（曾因缺 Window / 重入 Editor 崩溃）。
+    #[gpui::test]
+    fn live_link_click_opens_local_code_line_and_markdown_anchor(cx: &mut gpui::TestAppContext) {
+        let (editor, _input, cx) = completion_key_fixture(cx, false);
+        cx.update(|_, cx| crate::editor::lsp::LspManager::init(cx));
+
+        let root = std::env::temp_dir().join(format!(
+            "deepterm-live-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let doc = root.join("main.md");
+        let code = root.join("code.rs");
+        let other = root.join("other.md");
+        std::fs::write(
+            &doc,
+            "# Main\n\n[code](code.rs:3:2) [other](other.md#sec)\n",
+        )
+        .unwrap();
+        std::fs::write(&code, "l1\nl2\nl3\n").unwrap();
+        std::fs::write(&other, "# Sec\n\nhello\n").unwrap();
+
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| e.open_file(doc.clone(), window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let main_live = editor.read_with(cx, |editor, _cx| {
+            editor
+                .open_files
+                .iter()
+                .find(|f| f.path == doc.to_string_lossy())
+                .and_then(|f| f.live())
+                .cloned()
+                .expect("main.md must open as live tab")
+        });
+
+        // 1) 代码位置链接：打开 code.rs 并跳到第 3 行第 2 列。
+        cx.update(|_, cx| {
+            main_live.update(cx, |_, cx| {
+                cx.emit(crate::editor::markdown_live::LiveViewEvent::LinkClick(
+                    "code.rs:3:2".to_string(),
+                ));
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| {
+            let file = editor
+                .open_files
+                .iter()
+                .find(|f| f.path == code.to_string_lossy())
+                .expect("code.rs must be opened by the link");
+            let state = file.editor_state.read(cx);
+            assert!(
+                !file.is_loading,
+                "code.rs load must complete before asserting jump"
+            );
+            assert_eq!(
+                state.selected_range.start, 7,
+                "第 3 行第 2 列 = 字节偏移 7（l1\\nl2\\n + 1）"
+            );
+            assert!(state.selected_range.is_empty(), "跳转后应是折叠光标");
+        });
+
+        // 2) Markdown 标题锚点：异步打开 other.md 后跳到 `# Sec`（第 0 行）。
+        cx.update(|_, cx| {
+            main_live.update(cx, |_, cx| {
+                cx.emit(crate::editor::markdown_live::LiveViewEvent::LinkClick(
+                    "other.md#sec".to_string(),
+                ));
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| {
+            let file = editor
+                .open_files
+                .iter()
+                .find(|f| f.path == other.to_string_lossy())
+                .expect("other.md must be opened by the link");
+            assert!(
+                !file.is_loading,
+                "other.md load must complete before asserting anchor"
+            );
+            let live = file.live().expect("markdown target must be a live tab");
+            assert_eq!(
+                live.read(cx).cursor_pos().line,
+                0,
+                "标题锚点应跳到 # Sec 所在行"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `:e!` 异步从磁盘重载。

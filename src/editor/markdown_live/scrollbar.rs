@@ -594,18 +594,6 @@ impl ScrollBarMap {
     }
 }
 
-/// 表格内容自然宽度下界：列数 × 每列可读最小宽 + 边框余量。
-///
-/// 视口比这个下界宽时列平分、不滚动；比下界窄时才横向滚动 —— 避免「窗口
-/// 一窄就把每个字都竖起来」（`flex_1` 列原本没有下界，可以缩到不可读）。
-pub(crate) fn table_natural_width(cols: usize) -> Pixels {
-    /// 每列可读最小宽（含 `px_3` 左右内边距 24px 与一段可辨识的文字）。
-    const MIN_COL: f32 = 96.0;
-    /// 行把手（8px）+ 边框余量。
-    const CHROME: f32 = 16.0;
-    px(cols.max(1) as f32 * MIN_COL + CHROME)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

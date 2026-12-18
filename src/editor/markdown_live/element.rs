@@ -45,6 +45,10 @@ pub struct LiveColors {
     pub elevated_bg: Hsla,
     pub panel_bg: Hsla,
     pub table_border: Hsla,
+    /// Winc table palette: header fill, outer rounded frame, row separator lines.
+    pub table_head: Hsla,
+    pub table_frame: Hsla,
+    pub table_line: Hsla,
 }
 
 impl LiveColors {
@@ -76,6 +80,9 @@ impl LiveColors {
             elevated_bg: ui.elevated_background,
             panel_bg: ui.panel_background,
             table_border: ui.border.opacity(if is_dark { 0.28 } else { 0.22 }),
+            table_head: ui.text.opacity(if is_dark { 0.06 } else { 0.04 }),
+            table_frame: ui.text.opacity(if is_dark { 0.14 } else { 0.11 }),
+            table_line: ui.text.opacity(if is_dark { 0.09 } else { 0.07 }),
         }
     }
 }
@@ -104,10 +111,11 @@ pub fn row_base_style(row: &RowPlan, style: &MarkdownStyle) -> TextStyle {
             // Whole-line code must not get the inline capsule background.
             base.background_color = None;
         }
-        RowKind::Table | RowKind::FrontMatter | RowKind::Html => {
+        RowKind::FrontMatter | RowKind::Html => {
             base.refine(&style.inline_code);
             base.background_color = None;
         }
+        RowKind::Table => {}
         RowKind::Quote { .. } => {
             base.refine(&style.block_quote);
         }
@@ -137,11 +145,7 @@ pub fn runs_for_row(
     }
     let mono_block = matches!(
         row.kind,
-        RowKind::Code { .. }
-            | RowKind::Fence { .. }
-            | RowKind::Table
-            | RowKind::FrontMatter
-            | RowKind::Html
+        RowKind::Code { .. } | RowKind::Fence { .. } | RowKind::FrontMatter | RowKind::Html
     );
     let mut runs = Vec::with_capacity(row.runs.len().max(1));
     let mut at = 0usize;

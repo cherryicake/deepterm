@@ -954,13 +954,16 @@ impl MarkdownElementBuilder {
             }
             MarkdownEvent::Rule => {
                 self.flush_text();
-                // Notion 分割线：1px 柔和实线，上下 24px 留白，居中，无硬边框感。
+                // Winc §Rule: `0.25 × body` thick, border color, outer margins 1.5×.
+                let base = f32::from(self.style.base_font_size_px);
+                let h = MarkdownStyle::rule_thickness(base);
+                let margin = MarkdownStyle::rule_spacing(base);
                 let rule = div()
-                    .h(px(1.))
+                    .h(px(h))
                     .w_full()
-                    .my_6()
+                    .mt(px(margin))
+                    .mb(px(margin))
                     .bg(self.style.rule_color)
-                    .rounded_full()
                     .into_any_element();
                 self.append_child(rule);
             }
@@ -1267,26 +1270,56 @@ impl MarkdownElementBuilder {
     ///
     /// 图片由 [`crate::editor::md_image::ImageCache`] 后台加载并缓存：渲染路径
     /// 只查缓存（本地多做一次 `metadata`），绝不在这里同步读盘/发请求。
+    /// 图片显示尺寸（Winc 口径）：宽度贴自然宽并夹到可用列宽 `max_width`，
+    /// 高度严格按自然宽高比推导。返回精确 `(width, height)`，渲染时用
+    /// `ObjectFit::Fill` 填满该盒，因此不会出现上下黑边。
+    pub(crate) fn fit_image_size(natural: (u32, u32), max_width: f32) -> (f32, f32) {
+        let nw = natural.0.max(1) as f32;
+        let nh = natural.1.max(1) as f32;
+        let width = nw.min(max_width.max(1.0)).max(1.0);
+        let height = (width * nh / nw).max(1.0);
+        (width, height)
+    }
+
     pub(crate) fn image_card_slot(
         url: &str,
         alt_text: &str,
         alt_runs: Option<Vec<TextRun>>,
         state: crate::editor::md_image::SlotState,
+        max_width: f32,
         cx: &mut gpui::App,
     ) -> AnyElement {
         use crate::editor::md_image::SlotState;
         match state {
-            SlotState::Ready(image, size) => {
-                Self::image_card_inner(url, alt_text, None, Some((image, size)), None, cx)
-            }
-            SlotState::Loading => {
-                Self::image_card_inner(url, alt_text, alt_runs, None, Some("加载中…"), cx)
-            }
-            SlotState::Failed => {
-                Self::image_card_inner(url, alt_text, alt_runs, None, Some("图片无法加载"), cx)
-            }
+            SlotState::Ready(image, size) => Self::image_card_inner(
+                url,
+                alt_text,
+                None,
+                Some((image, size)),
+                None,
+                max_width,
+                cx,
+            ),
+            SlotState::Loading => Self::image_card_inner(
+                url,
+                alt_text,
+                alt_runs,
+                None,
+                Some("加载中…"),
+                max_width,
+                cx,
+            ),
+            SlotState::Failed => Self::image_card_inner(
+                url,
+                alt_text,
+                alt_runs,
+                None,
+                Some("图片无法加载"),
+                max_width,
+                cx,
+            ),
             SlotState::Unsupported => {
-                Self::image_card_inner(url, alt_text, alt_runs, None, None, cx)
+                Self::image_card_inner(url, alt_text, alt_runs, None, None, max_width, cx)
             }
         }
     }
@@ -1303,7 +1336,7 @@ impl MarkdownElementBuilder {
         let state = self
             .image_cache
             .update(cx, |cache, cx| cache.slot(url, ctx, cx));
-        Self::image_card_slot(url, alt_text, alt_runs, state, cx)
+        Self::image_card_slot(url, alt_text, alt_runs, state, 640.0, cx)
     }
 
     fn image_card_inner(
@@ -1312,6 +1345,7 @@ impl MarkdownElementBuilder {
         alt_runs: Option<Vec<TextRun>>,
         maybe_image: Option<(std::sync::Arc<gpui::Image>, (u32, u32))>,
         hint: Option<&'static str>,
+        max_width: f32,
         cx: &mut gpui::App,
     ) -> AnyElement {
         let alt = if alt_text.is_empty() {
@@ -1323,15 +1357,25 @@ impl MarkdownElementBuilder {
         let border = cx.theme().ui.border.opacity(0.18);
         let url_for_click = url.to_string();
         let url_for_id = SharedString::from(url.to_string());
+        // Natural logical size, fitted to the available column width by width
+        // only (Winc image layout). Height is derived from the true aspect
+        // ratio and the image is painted to fill that exact box, so it can
+        // never show letterbox bars top/bottom.
+        let ready_size = maybe_image
+            .as_ref()
+            .map(|(_, (w, h))| Self::fit_image_size((*w, *h), max_width));
+        // 外壳统一样式，内部按是否加载成功分支
         let image_card: AnyElement = {
-            // 外壳统一样式，内部按是否加载成功分支
+            let card_width = ready_size.map(|(w, _)| w).unwrap_or(max_width.max(1.0));
             let shell = div()
                 .id(url_for_id.clone())
                 .flex()
                 .flex_col()
                 .items_center()
                 .my_4()
-                .w_full()
+                .w(px(card_width))
+                .max_w(px(max_width.max(1.0)))
+                .flex_shrink_0()
                 .rounded(px(8.))
                 .border(px(1.))
                 .border_color(border)
@@ -1345,32 +1389,22 @@ impl MarkdownElementBuilder {
                         crate::utils::safe_open::open_url_safely(&url);
                     }
                 });
-            if let Some((img_arc, (w, h))) = maybe_image {
-                let max_w = 640.0;
-                let scale = (max_w / w as f32).min(1.0);
+            if let Some((img_arc, _)) = maybe_image {
+                let (_display_w, display_h) = ready_size.unwrap_or((1.0, 1.0));
                 shell
                     .child(
                         div()
                             .w_full()
+                            .h(px(display_h))
                             .flex()
                             .justify_center()
                             .bg(cx.theme().ui.elevated_background)
                             .child(
                                 gpui::img(img_arc.clone())
-                                    .w(px(w as f32 * scale))
-                                    .h(px(h as f32 * scale))
-                                    .object_fit(gpui::ObjectFit::Contain),
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(gpui::ObjectFit::Fill),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().ui.text_muted)
-                            .text_center()
-                            .child(alt.clone()),
                     )
                     .into_any_element()
             } else {
@@ -1432,11 +1466,14 @@ impl MarkdownElementBuilder {
         let card: AnyElement = image_card;
         // caption 放在卡片下方外部，保持 Notion 图注风格
         if let Some(cap) = caption {
-            // 将卡片与 caption 包一层
+            let width = ready_size.map(|(w, _)| w).unwrap_or(max_width.max(1.0));
+            // 将卡片与 caption 包一层（宽度贴合图片，不撑出多余黑边）
             div()
                 .flex()
                 .flex_col()
-                .w_full()
+                .w(px(width))
+                .max_w(px(max_width.max(1.0)))
+                .flex_shrink_0()
                 .child(card)
                 .child(cap)
                 .into_any_element()
@@ -1493,4 +1530,28 @@ fn replace_shortcodes(text: &str) -> String {
     }
     out.push_str(&text[at..]);
     out
+}
+
+#[cfg(test)]
+mod fit_image_size_tests {
+    use super::MarkdownElementBuilder;
+
+    #[test]
+    fn image_fits_width_and_preserves_aspect_ratio() {
+        // 大图：宽度夹到可用列宽，高度按原始宽高比等比缩小，避免上下黑边。
+        let (w, h) = MarkdownElementBuilder::fit_image_size((1600, 800), 640.0);
+        assert_eq!(w, 640.0);
+        assert_eq!(h, 320.0);
+        // 小图不放大，宽度保持自然像素。
+        let (w, h) = MarkdownElementBuilder::fit_image_size((120, 80), 640.0);
+        assert_eq!((w, h), (120.0, 80.0));
+        // 竖图在窄列内也按比例缩高。
+        let (w, h) = MarkdownElementBuilder::fit_image_size((400, 1000), 400.0);
+        assert_eq!((w, h), (400.0, 1000.0));
+        let (w, h) = MarkdownElementBuilder::fit_image_size((400, 1000), 200.0);
+        assert_eq!((w, h), (200.0, 500.0));
+        // 退化输入不产生 0 尺寸。
+        let (w, h) = MarkdownElementBuilder::fit_image_size((0, 0), 0.0);
+        assert!(w >= 1.0 && h >= 1.0);
+    }
 }

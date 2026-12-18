@@ -61,6 +61,16 @@ pub struct MarkdownStyle {
 }
 
 impl MarkdownStyle {
+    /// Winc §Rule：分割线粗细 `0.25 × 正文字号`（取整，至少 1px）。
+    pub(crate) fn rule_thickness(base_font_size: f32) -> f32 {
+        (base_font_size * 0.25).round().max(1.0)
+    }
+
+    /// Winc §Rule：分割线上下的外边距 `1.5 × 正文字号`。
+    pub(crate) fn rule_spacing(base_font_size: f32) -> f32 {
+        base_font_size * 1.5
+    }
+
     /// 段落行高（`div().line_height()` 的入参）。
     ///
     /// 直接用 `DefiniteLength`：`Fraction(1.35)` = 1.35 倍**字号**（随字号
@@ -189,7 +199,9 @@ impl MarkdownStyle {
                 ..Default::default()
             },
             link,
-            rule_color: ui.border.opacity(if is_dark { 0.5 } else { 0.45 }),
+            // Winc `Colors::border`: rule / divider color is the text color at
+            // 20% (dark) or 16% (light), rendered `0.25 × body` thick.
+            rule_color: ui.text.opacity(if is_dark { 0.2 } else { 0.16 }),
             block_quote_border_color,
             heading: StyleRefinement {
                 ..Default::default()
@@ -302,7 +314,7 @@ impl MarkdownStyle {
                 ..Default::default()
             },
             link,
-            rule_color: ui.border.opacity(if is_dark { 0.5 } else { 0.45 }),
+            rule_color: ui.text.opacity(if is_dark { 0.2 } else { 0.16 }),
             block_quote_border_color: ui.border.opacity(if is_dark { 0.9 } else { 0.65 }),
             heading: StyleRefinement::default(),
             heading_level_styles: [
@@ -953,5 +965,19 @@ mod list_marker_tests {
             task_box,
             task
         );
+    }
+}
+
+#[cfg(test)]
+mod rule_metrics_tests {
+    use super::MarkdownStyle;
+
+    #[test]
+    fn rule_matches_winc_thickness_and_spacing() {
+        // 15px 正文字号：0.25× 取整 = 4px，上下间距 1.5× = 22.5px。
+        assert_eq!(MarkdownStyle::rule_thickness(15.0), 4.0);
+        assert_eq!(MarkdownStyle::rule_spacing(15.0), 22.5);
+        // 极小学号也至少 1px，不会消失。
+        assert_eq!(MarkdownStyle::rule_thickness(1.0), 1.0);
     }
 }

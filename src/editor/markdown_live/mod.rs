@@ -31,6 +31,7 @@ pub mod reveal;
 pub mod scrollbar;
 pub mod suggest;
 pub mod table_ops;
+pub mod table_render;
 pub mod view;
 
 pub use block::{Block, DocState, classify, indent_cols};

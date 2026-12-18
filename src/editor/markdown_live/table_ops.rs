@@ -906,6 +906,182 @@ pub fn paste_into_table(model: &mut EditorModel, text: &str) -> bool {
     true
 }
 
+/// Winc `cells::cells`: split a table row into `(segment, content)` byte
+/// ranges; `content` trims surrounding whitespace (an empty cell is the point
+/// just inside its left margin).
+fn table_cells(line: &str) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    table_cell_spans(line)
+        .into_iter()
+        .map(|(start, end)| {
+            let inner = &line[start..end];
+            let left = inner.len() - inner.trim_start().len();
+            let content = if inner.trim().is_empty() {
+                let at = (start + 1).min(end);
+                at..at
+            } else {
+                start + left..start + inner.trim_end().len()
+            };
+            (start..end, content)
+        })
+        .collect()
+}
+
+fn add_table_column(line: &mut String, col: usize, fill: &str) {
+    let row = table_cells(line);
+    let Some((last, _)) = row.last() else {
+        return;
+    };
+    match row.get(col) {
+        Some((cell, _)) if col == 0 && !line.trim_start().starts_with('|') => {
+            line.insert_str(cell.start, &format!("|{fill}|"));
+        }
+        Some((cell, _)) => line.insert_str(cell.start, &format!("{fill}|")),
+        None if line[last.end..].starts_with('|') => {
+            line.insert_str(last.end + 1, &format!("{fill}|"));
+        }
+        None => line.insert_str(last.end, &format!("|{fill}")),
+    }
+}
+
+/// Apply Winc's table edit (`row-above`, `row`, `column-left`, `column`,
+/// `delete-row`, `delete-column`, `left`, `center`, `right`, `none`) to the
+/// table containing the cursor. Pure text algorithm ported from
+/// `winc_preview::markdown::cells::change`; replaces the table block in one
+/// undo step and restores the caret to the corresponding cell.
+pub fn apply_table_tool(model: &mut EditorModel, op: &str) -> bool {
+    let lines = model.lines().to_vec();
+    let cur = model.cursor();
+    let Some(block) = table_block_range(&lines, cur.line) else {
+        return false;
+    };
+    let text = lines[block.0..=block.1]
+        .iter()
+        .map(|l| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut base = 0usize;
+    for line in &lines[block.0..cur.line] {
+        base += line.len() + 1;
+    }
+    let cur_line = lines.get(cur.line).map(|l| l.as_str()).unwrap_or("");
+    let caret = base + byte_for_col(cur_line, cur.col).min(cur_line.len());
+    let Some((new_text, new_caret)) = change_table_text(&text, caret, op) else {
+        return false;
+    };
+    let end_col = lines[block.1].chars().count();
+    model.replace_range(Pos::new(block.0, 0), Pos::new(block.1, end_col), &new_text);
+    let mut off = new_caret;
+    for (i, line) in new_text.split('\n').enumerate() {
+        if off <= line.len() {
+            model.move_to(block.0 + i, char_col(line, off), false);
+            break;
+        }
+        off -= line.len() + 1;
+    }
+    true
+}
+
+/// Pure Winc `cells::change` over a table block's text.
+fn change_table_text(text: &str, caret: usize, op: &str) -> Option<(String, usize)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let starts: Vec<usize> = lines
+        .iter()
+        .scan(0, |at, line| {
+            let start = *at;
+            *at += line.len() + 1;
+            Some(start)
+        })
+        .collect();
+    let end = lines
+        .iter()
+        .position(|l| l.trim().is_empty())
+        .unwrap_or(lines.len());
+    let delim = lines[..end].iter().position(|l| is_delimiter_row(l))?;
+    let here = (0..end).find(|&i| (starts[i]..=starts[i] + lines[i].len()).contains(&caret))?;
+    if here == delim {
+        return None;
+    }
+    let row = table_cells(lines[here]);
+    let at = caret - starts[here];
+    let col = row
+        .iter()
+        .position(|(seg, _)| at <= seg.end)
+        .unwrap_or(row.len().checked_sub(1)?);
+    let content = &row.get(col)?.1;
+    let offset = at.saturating_sub(content.start).min(content.len());
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+    let (line, col, offset) = match op {
+        "row-above" | "row" => {
+            let below = op == "row";
+            let at_line = match (below, here) {
+                (false, 0) => return None,
+                (true, 0) => delim + 1,
+                (true, _) => here + 1,
+                (false, _) => here,
+            };
+            let cols = table_cells(lines[delim]).len().max(row.len());
+            out.insert(at_line, format!("|{}", "  |".repeat(cols)));
+            (at_line, col, 0)
+        }
+        "delete-row" => {
+            if here == 0 {
+                return None;
+            }
+            out.remove(here);
+            let line = if here + 1 < end { here } else { here - 1 };
+            (if line == delim { 0 } else { line }, col, 0)
+        }
+        "column-left" | "column" => {
+            let new = col + usize::from(op == "column");
+            for (i, line) in out[..end].iter_mut().enumerate() {
+                let fill = if i == delim { "---" } else { "  " };
+                add_table_column(line, new, fill);
+            }
+            (here, new, 0)
+        }
+        "delete-column" => {
+            if row.len() <= 1 {
+                return None;
+            }
+            for line in &mut out[..end] {
+                let Some((seg, _)) = table_cells(line).into_iter().nth(col) else {
+                    continue;
+                };
+                let range = if line[seg.end..].starts_with('|') {
+                    seg.start..seg.end + 1
+                } else {
+                    seg.start.saturating_sub(1)..seg.end
+                };
+                line.replace_range(range, "");
+            }
+            (here, col.min(row.len() - 2), 0)
+        }
+        "left" | "center" | "right" | "none" => {
+            let line = &mut out[delim];
+            let seg = table_cells(line).into_iter().nth(col)?.0;
+            let inner = &line[seg.clone()];
+            let dashes = inner.bytes().filter(|&b| b == b'-').count().max(3);
+            let lead = &inner[..inner.len() - inner.trim_start().len()];
+            let trail = &inner[inner.trim_end().len()..];
+            let dash = "-".repeat(dashes);
+            let mark = match op {
+                "left" => format!(":{dash}"),
+                "center" => format!(":{dash}:"),
+                "right" => format!("{dash}:"),
+                _ => dash,
+            };
+            let cell = format!("{lead}{mark}{trail}");
+            line.replace_range(seg, &cell);
+            (here, col, offset)
+        }
+        _ => return None,
+    };
+    let start: usize = out[..line].iter().map(|l| l.len() + 1).sum();
+    let cell = table_cells(&out[line]).into_iter().nth(col)?;
+    let caret = start + cell.1.start + offset.min(cell.1.len());
+    Some((out.join("\n"), caret))
+}
+
 /// 把第 `from` 行移动到第 `to` 行位置（拖拽重排用；表头不可动）。
 pub fn drag_move_row(model: &mut EditorModel, from: usize, to: usize) -> bool {
     let lines = model.lines().to_vec();

@@ -41,36 +41,43 @@ use crate::editor::markdown_live::element::{
     LiveColors, LiveLine, apply_find_marks, apply_selection, apply_task_done, row_base_style,
     runs_for_row,
 };
-use crate::editor::markdown_live::highlight::HighlightCache;
 use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
+use crate::editor::markdown_live::highlight::HighlightCache;
 use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
 use crate::editor::markdown_live::image_resize::{self, Width as ImageWidth};
-use crate::editor::markdown_live::math;
 use crate::editor::markdown_live::images::{assets_dir, format_extension, unique_file_name};
 use crate::editor::markdown_live::inline;
+#[cfg(test)]
+use crate::editor::markdown_live::interactions::cell_content_cols;
 use crate::editor::markdown_live::interactions::{
-    OrderedCounter, SLASH_COMMANDS, backspace_marker, cell_content_cols, classify_alone,
-    line_selection, list_cols, on_enter_block, on_tab, pos_of_offset, slash_items, slash_query_for,
-    table_cell_at, table_cell_bounds, table_goto_cell, table_insert_row_below, table_last_row_line,
-    table_nav, table_row_line, toggle_task,
+    OrderedCounter, SLASH_COMMANDS, backspace_marker, classify_alone, line_selection, list_cols,
+    on_enter_block, on_tab, pos_of_offset, slash_items, slash_query_for, table_cell_at,
+    table_cell_bounds, table_goto_cell, table_insert_row_below, table_last_row_line, table_nav,
+    table_row_line, toggle_task,
 };
-use crate::editor::markdown_live::paste;
-use crate::editor::markdown_live::suggest;
 use crate::editor::markdown_live::layout::{
-    RowKind, byte_for_col, col_for_byte, plan_cell, src_for_vis, vis_for_src,
+    RowKind, RowPlan, byte_for_col, col_for_byte, plan_cell, plan_cell_edit, src_for_vis,
+    vis_for_src,
 };
 use crate::editor::markdown_live::links::{LinkTarget, Slugger, classify as classify_link};
+use crate::editor::markdown_live::math;
 use crate::editor::markdown_live::mermaid::{
     MAX_DISPLAY_W, MermaidBody, MermaidColors, MermaidState, ZOOM_MAX, ZOOM_STEP, zoom_label,
     zoomed_size,
 };
 use crate::editor::markdown_live::model::{Line, Pos};
+use crate::editor::markdown_live::paste;
 use crate::editor::markdown_live::reveal::{
     CalloutKind, Classified, PlannedRow, Reveal, plan_range, refdefs_for_lines, reveal_set,
     strip_callout_prefix,
 };
 use crate::editor::markdown_live::scrollbar::{
-    BAR_THICKNESS, ScrollBarMap, ScrollBarState, h_bar_strip, scroll_bar, table_natural_width,
+    BAR_THICKNESS, ScrollBarMap, ScrollBarState, h_bar_strip, scroll_bar,
+};
+use crate::editor::markdown_live::suggest;
+use crate::editor::markdown_live::table_render::{
+    CELL_SLACK, SCROLL_BAR_ROOM, TABLE_FADE, TABLE_RADIUS, TableMetrics, column_min_width,
+    column_widths, table_place,
 };
 use crate::editor::md_image::MAX_IMAGE_BYTES;
 use crate::settings::{MarkdownContent, SettingsStore};
@@ -235,18 +242,6 @@ pub struct LiveMarkdownView {
     /// Bounds `schedule_caret_scroll_correction` to
     /// [`CARET_SCROLL_CORRECTION_PASSES`] frames.
     caret_scroll_passes: u8,
-    /// The table whose toolbar was revealed by the gesture currently in
-    /// progress, as `(start_line, was_visible_at_press)`.
-    ///
-    /// A pointer gesture is hit-tested against the layout that existed when it
-    /// started. The table toolbar is laid out at the table's **top**, so
-    /// revealing it mid-gesture (which happens the instant the cursor enters
-    /// the table) makes the table taller and slides every row down — the rows
-    /// then move out from under the pointer, and a drag that began on one row
-    /// continues against the row above it. Freezing the decision for the
-    /// duration of the gesture keeps the geometry the pointer is being mapped
-    /// against stable; it re-evaluates on the next gesture.
-    toolbar_frozen: Option<(usize, bool)>,
     /// Source-line range per rendered row element (dead-zone hit fallback:
     /// clicks between/around rows map to the nearest element, then to a
     /// line within it via the recorded layouts).
@@ -291,19 +286,7 @@ pub struct LiveMarkdownView {
     heading_numbers: bool,
     selection_toolbar_enabled: bool,
     image_name_template: String,
-    /// 撤销/重做进行中：跳过一次表格自动重排（spec #13，历史保持原样）。
-    skip_reformat: bool,
-    /// 表格工具栏「尺寸」弹层是否展开（Typora 的 resize popover，spec #14）。
-    table_resize_open: bool,
-    /// 工具栏 More▾ 手动打开的表格菜单（与右键菜单共用条目，spec #14）。
-    table_menu: Option<Entity<PopupMenu>>,
-    /// 上述菜单的弹出位置。
-    table_menu_position: Option<gpui::Point<Pixels>>,
-    /// 上述菜单的关闭订阅（必须持有，否则立刻失效）。
-    table_menu_subscription: Option<Subscription>,
-    /// 菜单已关、待把焦点还给编辑器（下一帧 render 落实，见 `close_table_menu`）。
-    table_menu_restore_focus: bool,
-    /// 代码块语言徽章下拉菜单（PopupMenu，与表格菜单同款浮层）。
+    /// 代码块语言徽章下拉菜单（PopupMenu）。
     code_lang_menu: Option<Entity<PopupMenu>>,
     code_lang_menu_position: Option<gpui::Point<Pixels>>,
     code_lang_menu_subscription: Option<Subscription>,
@@ -470,7 +453,6 @@ impl LiveMarkdownView {
             scroll_to_cursor: false,
             caret_row_rect: None,
             caret_scroll_passes: 0,
-            toolbar_frozen: None,
             row_targets: Vec::new(),
             row_layouts: std::collections::HashMap::new(),
             cell_hits: std::collections::HashMap::new(),
@@ -490,12 +472,6 @@ impl LiveMarkdownView {
             heading_numbers: md_settings.heading_numbers,
             selection_toolbar_enabled: md_settings.selection_toolbar,
             image_name_template: md_settings.image_name_template,
-            skip_reformat: false,
-            table_resize_open: false,
-            table_menu: None,
-            table_menu_position: None,
-            table_menu_subscription: None,
-            table_menu_restore_focus: false,
             code_lang_menu: None,
             code_lang_menu_position: None,
             code_lang_menu_subscription: None,
@@ -660,6 +636,11 @@ impl LiveMarkdownView {
         self.buffer.text_version()
     }
 
+    /// 当前光标位置（诊断/测试用）。
+    pub fn cursor_pos(&self) -> Pos {
+        self.buffer.cursor()
+    }
+
     /// 测试探针：上帧 `(groups_total, groups_rendered, virtualized)`。
     #[cfg(test)]
     pub fn last_virtualization_stats(&self) -> (usize, usize, bool) {
@@ -730,9 +711,7 @@ impl LiveMarkdownView {
     }
 
     fn vim_blocks_text_input(&self) -> bool {
-        self.vim
-            .as_ref()
-            .is_some_and(|vim| vim.blocks_text_input())
+        self.vim.as_ref().is_some_and(|vim| vim.blocks_text_input())
     }
 
     /// 实际绘制光标形状：vim 启用时按模式（Normal/Visual 用配置形状），
@@ -1127,12 +1106,26 @@ impl LiveMarkdownView {
         ) {
             return (CURSOR_WIDTH, None);
         }
-        let fallback = (line_height * 0.6).max(CURSOR_WIDTH);
+        let font = base.font();
+        // 一个等宽字符格的宽度（`'0'` 的前进宽度）：用于空行 / 行尾 / 空白，
+        // 以及缺字形时按 unicode 宽度回退。英文占 1 格、中文等宽字符占 2 格。
+        let cell_width = {
+            let font_id = window.text_system().resolve_font(&font);
+            window
+                .text_system()
+                .ch_advance(font_id, font_size)
+                .ok()
+                .filter(|w| *w > px(0.))
+                .unwrap_or_else(|| (line_height * 0.6).max(CURSOR_WIDTH))
+        };
         let Some(ch) = ch else {
-            return (fallback, None);
+            return (cell_width, None);
         };
         if ch == '\n' || ch == '\r' {
-            return (fallback, None);
+            return (cell_width, None);
+        }
+        if ch.is_whitespace() {
+            return (cell_width, None);
         }
         let editor_bg = cx.theme().editor_background();
         let text_color = if editor_bg.a < 0.75 {
@@ -1150,7 +1143,7 @@ impl LiveMarkdownView {
             font_size,
             &[TextRun {
                 len: s.len(),
-                font: base.font(),
+                font: font.clone(),
                 color: text_color,
                 background_color: None,
                 underline: None,
@@ -1158,12 +1151,21 @@ impl LiveMarkdownView {
             }],
             None,
         );
-        let width = if ch.is_ascii_whitespace() {
-            fallback
+        // Normal 模式块光标宽度：覆盖当前字符的实际字形宽度。
+        // 英文按实际字形宽（`i` 窄、`W` 宽），中文全角字符本身约两格宽；
+        // 仅当字体缺字形导致 shaping 只返回一格时，按 unicode 宽度回退到
+        // 1 格（英文）/ 2 格（中文），避免中文光标被画成半格。
+        let cells = unicode_width::UnicodeWidthChar::width(ch)
+            .unwrap_or(1)
+            .max(1) as f32;
+        let width = if shaped.width <= px(0.) {
+            cell_width * cells
+        } else if cells > 1.0 && shaped.width < cell_width * 1.25 {
+            cell_width * cells
         } else {
-            fallback.max(shaped.width)
+            shaped.width
         };
-        (width, Some(shaped))
+        (width.max(CURSOR_WIDTH), Some(shaped))
     }
 
     /// Current vertical scroll offset (0 at top, negative when scrolled
@@ -1331,9 +1333,23 @@ impl LiveMarkdownView {
         }
     }
 
+    /// 跳转到 1 基行号/列号（终端/链接语法的 `line[:col]`）。Markdown live
+    /// 视图由实时模型持有正文，必须同步这里而不是只改影子 InputState。
+    pub fn jump_to_line_col(&mut self, line: u32, col: Option<u32>, cx: &mut Context<Self>) {
+        let rows = self.buffer.model().line_count().max(1);
+        let row = (line.max(1) as usize - 1).min(rows - 1);
+        let col = col.map(|c| c.max(1) as usize - 1).unwrap_or(0);
+        self.edit(cx, |m| m.move_to(row, col, false));
+    }
+
     /// Jump to the heading whose GitHub-style slug equals `slug` (without `#`).
     /// Returns false when no heading matches.
     pub fn jump_to_anchor(&mut self, slug: &str, cx: &mut Context<Self>) -> bool {
+        // A freshly opened/restored tab has not rendered yet, so its planned
+        // rows may be empty; build them once before searching headings.
+        if self.planned_version != self.buffer.text_version() || self.planned.is_empty() {
+            let _ = self.planned_rows(false);
+        }
         let target = slug.trim().trim_start_matches('#').to_lowercase();
         if target.is_empty() {
             return false;
@@ -2104,13 +2120,6 @@ impl LiveMarkdownView {
         self.slash_index = 0;
         let version = self.buffer.text_version();
         if version != self.emitted_version {
-            // spec #13：表格内编辑后自动按 Typora 规则重排本表（列宽/对齐/
-            // 分隔行形态），光标重映射到同 (行, 格, 格内偏移)。撤销/重做
-            // 不触发（历史保持原样），「源码」模式不触发（保护裸编辑）。
-            if !self.skip_reformat {
-                self.auto_prettify_table(cx);
-            }
-            // 重排可能再次改文本：按**最终**版本记账/广播。
             self.refresh_vim_text();
             self.emitted_version = self.buffer.text_version();
             // 查找面板的匹配跟随文档（`InputState::update_search` parity）。
@@ -2146,73 +2155,7 @@ impl LiveMarkdownView {
         cx.stop_propagation();
     }
 
-    /// spec #13：表格内编辑后的自动重排——调 [`table_ops::prettify_edits`]
-    /// 算出目标形态，经 `replace_rows_and_move` 一次写回（撤销与本次打字
-    /// 合并为一步），光标重映射到同 (行, 格, 格内偏移)。已是目标格式时
-    /// 不动文本、不入撤销栈。
-    fn auto_prettify_table(&mut self, cx: &mut Context<Self>) {
-        use crate::editor::markdown_live::table_ops as t;
-        // IME 组字期间不重排：组字区间按字节记账，重排会挪动区间前的字节。
-        if self.read_only
-            || self.show_source
-            || self.ime_marked_range.is_some()
-            || self.buffer.selection().is_some()
-        {
-            return;
-        }
-        // 前置门控：先问缓存几何「光标行是不是表格行」。绝大多数文档没有表格，
-        // 这一步就把每次击键的全文档克隆 + 全量分类全部省掉。
-        // 几何按 text_version 缓存，编辑后版本已变 → 下面用检查点分类重扫
-        // 光标附近的表格，而不是整个文档。
-        if !self.cursor_line_is_table() {
-            return;
-        }
-
-        let cur = self.buffer.cursor();
-        let dirty_from = self
-            .buffer
-            .dirty_range()
-            .map(|range| range.start)
-            .unwrap_or(0);
-        let lines = self.buffer.lines();
-        let Some(block) =
-            t::table_block_range_local(lines, cur.line, Some(&self.planned_classified), dirty_from)
-        else {
-            return;
-        };
-        let is_table = |l: usize| l >= block.0 && l <= block.1;
-        let Some((_, ci, (cs, _))) = table_cell_at(lines, &is_table, cur.line, cur.col) else {
-            return;
-        };
-        let offset = cur.col.saturating_sub(cs);
-        let Some(edits) = t::prettify_edits(lines, block) else {
-            return;
-        };
-        if edits
-            .iter()
-            .all(|(i, text)| lines.get(*i).map(|l| l.as_str()) == Some(text.as_str()))
-        {
-            return; // 已是目标格式：不动文本、不入撤销栈。
-        }
-        // 新列位置：用改写后的该行文本算同 (行, 格) 的内容起点 + 偏移。
-        let Some(new_col) = edits
-            .iter()
-            .find(|(i, _)| *i == cur.line)
-            .map(|(_, text)| text.as_str())
-            .and_then(|text| cell_content_cols(text, ci))
-            .map(|(cs2, ce2)| (cs2 + offset).min(ce2))
-        else {
-            return;
-        };
-        self.edit(cx, |m| {
-            m.replace_rows_and_move(&edits, Some(Pos::new(cur.line, new_col)));
-        });
-    }
-
     fn after_move(&mut self, cx: &mut Context<Self>) {
-        // 光标一动就收起表格尺寸弹层（Typora：点别处/移动即关）。
-        // 步进器走 `run_table_op` → `after_edit`，不经这里，弹层保持展开。
-        self.table_resize_open = false;
         // 图模式 mermaid 块是移动禁区（源码行未渲染）：Up/Down 越过、
         // 搜索跳转/点击落进来时夹到块外——光标永远不驻留在隐藏源码里。
         self.clamp_cursor_out_of_image_blocks(cx);
@@ -2328,9 +2271,7 @@ impl LiveMarkdownView {
 
     /// Active link/image/anchor destination suggestions + selected index
     /// source. `None` when not inside an unclosed `](`.
-    fn suggest_menu(
-        &mut self,
-    ) -> Option<(suggest::SuggestContext, Vec<suggest::Suggestion>)> {
+    fn suggest_menu(&mut self) -> Option<(suggest::SuggestContext, Vec<suggest::Suggestion>)> {
         if self.read_only || self.buffer.selection().is_some() {
             return None;
         }
@@ -2715,37 +2656,6 @@ impl LiveMarkdownView {
         Some((cs, ce.max(cs)))
     }
 
-    /// Typora `.md-expand` 的展开范围：光标所在**行内元素**的字节范围
-    /// （整格保持渲染，只有这个元素的标记显示）。
-    ///
-    /// 返回 `None` 表示不展开任何标记（光标不在这格、或落在没有标记的纯
-    /// 文本里）。范围换算到**行内绝对偏移**，与 `plan_cell` 的 segs 一致。
-    fn table_cell_expand_range(
-        &self,
-        src_line: &str,
-        content: std::ops::Range<usize>,
-        cursor_col: usize,
-        caret_in_cell: bool,
-    ) -> Option<std::ops::Range<usize>> {
-        if !caret_in_cell {
-            return None;
-        }
-        let byte = byte_for_col(src_line, cursor_col);
-        if byte < content.start || byte > content.end {
-            return None;
-        }
-        // 在**格内容切片**上解析：与 `plan_cell` 的 `inline_range` 同一套
-        // 输入，span 边界才与它一致（整行解析会被管道/空格影响）。
-        let inline = crate::editor::markdown_live::inline::parse_with_refs(
-            &src_line[content.clone()],
-            &self.planned_refs,
-        );
-        let rel = byte - content.start;
-        let r = inline.expand_at(rel)?;
-        // 换回行内绝对偏移。
-        Some(content.start + r.start..content.start + r.end)
-    }
-
     /// 单元格内的点击：把光标放到格内对应位置（不再整块跳回源码首行）。
     pub(crate) fn on_table_cell_mouse_down(
         &mut self,
@@ -2758,11 +2668,6 @@ impl LiveMarkdownView {
     ) {
         window.focus(&self.focus, cx);
         self.goal_x = None;
-        // Pin the toolbar's visibility *before* the caret enters the table.
-        // This press is hit-tested against the current layout, and revealing
-        // the toolbar now would grow the table and slide the rows down under
-        // the pointer, so the following drag moves would map to the row above.
-        self.freeze_table_toolbar_for_line(line);
         // 双击选词 / 三击选格：都夹在本格内容范围内（Typora 表格语义：
         // 双击选格内的词，三击选整个单元格内容，而不是整行含管道）。
         let cell_range = self.table_cell_content_at(line, col);
@@ -2969,48 +2874,6 @@ impl LiveMarkdownView {
         true
     }
 
-    // ---- 表格结构操作（右键菜单 / 工具栏的入口） -------------------------
-
-    /// Typora 的表格粘贴：文本含 `|` 时按行列分发到从光标格开始的区域
-    /// （不够则自动补行/补列）；不含 `|` 返回 `false`，走普通插入。
-    /// 打开工具栏 More▾ 的表格菜单（与右键菜单共用 `table_menu_body` 条目）。
-    /// 位置 = 点击点，向下展开；点别处/Esc 关闭由菜单自己的 DismissEvent 驱动。
-    /// 焦点不在这儿贴：派发期同步 focus 会被丢弃，改由浮层渲染**逐帧贴**
-    /// （与 `ContextMenu` 的 paint 内 focus 同款），见 `table_menu_overlay`。
-    fn open_table_menu(
-        &mut self,
-        position: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_table_menu(cx);
-        let ent = cx.entity();
-        let menu = PopupMenu::build(window, cx, move |menu, _window, _cx| {
-            table_menu_body(menu, ent.clone())
-        });
-        let subscription = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
-            this.close_table_menu(cx);
-        });
-        self.table_menu = Some(menu);
-        self.table_menu_position = Some(position);
-        self.table_menu_subscription = Some(subscription);
-        cx.notify();
-    }
-
-    /// 关闭 More▾ 菜单（点菜单项 / 点别处 / 再次打开前）。
-    fn close_table_menu(&mut self, cx: &mut Context<Self>) {
-        let had = self.table_menu.take();
-        self.table_menu_position = None;
-        self.table_menu_subscription.take();
-        if had.is_some() {
-            // 菜单期间焦点被浮层渲染逐帧贴在菜单上；关闭后要还回编辑器
-            //（下一帧 render 落实），否则焦点悬空在已卸载的菜单句柄上，
-            // 键盘输入失联。
-            self.table_menu_restore_focus = true;
-            cx.notify();
-        }
-    }
-
     // ---- 代码块卡片工具（换行 / 行号 / 语言切换） -----------------------
 
     /// 切换代码块「自动换行」（按围栏首行行号记账；视图偏好）。
@@ -3136,72 +2999,15 @@ impl LiveMarkdownView {
         self.after_edit(cx);
     }
 
-    /// 执行一个表格菜单动作。
-    fn run_table_menu_op(&mut self, op: TableMenuOp, cx: &mut Context<Self>) {
+    /// Execute a Winc table toolbar / context-menu action (`op` is the
+    /// operation name shared by both surfaces).
+    fn run_table_tool(&mut self, op: &str, cx: &mut Context<Self>) {
         use crate::editor::markdown_live::table_ops as t;
-        match op {
-            TableMenuOp::RowAbove => {
-                self.run_table_op(cx, |m| t::insert_row(m, true));
-            }
-            TableMenuOp::RowBelow => {
-                self.run_table_op(cx, |m| t::insert_row(m, false));
-            }
-            TableMenuOp::ColBefore => {
-                self.run_table_op(cx, |m| t::insert_column(m, true));
-            }
-            TableMenuOp::ColAfter => {
-                self.run_table_op(cx, |m| t::insert_column(m, false));
-            }
-            TableMenuOp::RowUp => {
-                self.run_table_op(cx, |m| t::move_row(m, true));
-            }
-            TableMenuOp::RowDown => {
-                self.run_table_op(cx, |m| t::move_row(m, false));
-            }
-            TableMenuOp::ColLeft => {
-                self.run_table_op(cx, |m| t::move_column(m, true));
-            }
-            TableMenuOp::ColRight => {
-                self.run_table_op(cx, |m| t::move_column(m, false));
-            }
-            TableMenuOp::DeleteRow => {
-                self.run_table_op(cx, t::delete_row);
-            }
-            TableMenuOp::DeleteColumn => {
-                self.run_table_op(cx, t::delete_column);
-            }
-            TableMenuOp::CopyTable => {
-                // spec #14 菜单「Copy Table」：整表源码进剪贴板（不动文本）。
-                let lines = self.buffer.lines().to_vec();
-                let cur = self.buffer.cursor();
-                if let Some(block) = t::table_block_range(&lines, cur.line) {
-                    let text = lines[block.0..=block.1]
-                        .iter()
-                        .map(|l| l.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }
-            TableMenuOp::AlignLeft => {
-                self.run_table_op(cx, |m| t::set_column_align(m, Some(t::Align::Left)));
-            }
-            TableMenuOp::AlignCenter => {
-                self.run_table_op(cx, |m| t::set_column_align(m, Some(t::Align::Center)));
-            }
-            TableMenuOp::AlignRight => {
-                self.run_table_op(cx, |m| t::set_column_align(m, Some(t::Align::Right)));
-            }
-            TableMenuOp::AlignNone => {
-                self.run_table_op(cx, |m| t::set_column_align(m, None));
-            }
-            TableMenuOp::Prettify => {
-                self.run_table_op(cx, t::prettify_table);
-            }
-            TableMenuOp::DeleteTable => {
-                self.run_table_op(cx, t::delete_table);
-            }
+        if op == "delete" {
+            self.run_table_op(cx, t::delete_table);
+            return;
         }
+        self.run_table_op(cx, |m| t::apply_table_tool(m, op));
     }
 
     /// 跑一个表格结构操作（纯函数）+ 事务收尾。返回是否真的改了东西。
@@ -3336,58 +3142,6 @@ impl LiveMarkdownView {
             }
         }
         v
-    }
-
-    /// 光标行是否**可能**落在表格块里 —— [`Self::auto_prettify_table`] 的廉价
-    /// 前置门控。返回 `false` 时可以安全跳过重排。
-    ///
-    /// 判据分两级：
-    /// 1. 缓存几何新鲜（`text_version` 一致）且**没有任何表格 group** → 直接
-    ///    否定。分类是纯文本函数，缓存新鲜即权威。
-    /// 2. 否则看光标所在的**段落 run**（前后到空行为止的连续行）里有没有 `|`。
-    ///    表格不可能跨空行（空行会把 `DocState::in_table` 清掉），而且任何表格
-    ///    行都必然与含 `|` 的表头/分隔行同处一个 run —— 所以 run 内无 `|` 就
-    ///    一定不是表格。这是**保守否定**：run 内有 `|` 时照常走完整路径。
-    ///
-    /// 这样非表格文档的每次击键不再克隆全文、也不再全量分类（此前
-    /// `table_block_range` 内部无条件 `classify_document`）。
-    fn cursor_line_is_table(&self) -> bool {
-        if self.planned_geometry_version == self.buffer.text_version() {
-            // `has_table` is precomputed in the geometry: scanning every group
-            // here was O(groups) on every keystroke, which is exactly the kind
-            // of per-edit document-scale work this optimization removes.
-            if !self.planned_geometry.has_table {
-                return false;
-            }
-        }
-        let lines = self.buffer.lines();
-        let cur = self.buffer.cursor().line.min(lines.len().saturating_sub(1));
-        let has_pipe = |i: usize| lines.get(i).is_some_and(|l| l.contains('|'));
-        // Backwards to the previous blank line.
-        let mut i = cur;
-        loop {
-            if has_pipe(i) {
-                return true;
-            }
-            let blank = lines.get(i).is_none_or(|l| l.trim().is_empty());
-            if i == 0 || blank {
-                break;
-            }
-            i -= 1;
-        }
-        // Forwards to the next blank line.
-        let mut i = cur + 1;
-        while i < lines.len() {
-            let blank = lines.get(i).is_none_or(|l| l.trim().is_empty());
-            if blank {
-                break;
-            }
-            if has_pipe(i) {
-                return true;
-            }
-            i += 1;
-        }
-        false
     }
 
     /// 光标是否落在表格块里。
@@ -4005,74 +3759,10 @@ impl LiveMarkdownView {
     }
 
     pub fn on_line_mouse_up(&mut self, cx: &mut Context<Self>) {
-        // The gesture is over: let the table toolbar re-evaluate from the
-        // caret's new position on the next frame.
-        self.toolbar_frozen = None;
         if self.selecting {
             self.selecting = false;
             cx.notify();
         }
-    }
-
-    /// Whether to lay out `table_start`'s toolbar on this frame.
-    ///
-    /// Normally this follows "is the caret inside the table". While a pointer
-    /// gesture is in progress the answer is pinned to what it was when the
-    /// gesture started, because the toolbar sits at the table's top: revealing
-    /// it mid-drag grows the table, slides the rows down, and leaves the
-    /// pointer over the wrong row (see [`Self::toolbar_frozen`]).
-    fn table_toolbar_visible(&self, table_start: usize, cursor_in_table: bool) -> bool {
-        match self.toolbar_frozen {
-            Some((frozen_start, was_visible)) if frozen_start == table_start => was_visible,
-            _ => cursor_in_table,
-        }
-    }
-
-    /// Pin the toolbar state of the table containing `line` for the gesture
-    /// that just started.
-    ///
-    /// Must be called **before** the caret moves into the table, so the frozen
-    /// value describes the layout the press was hit-tested against. A no-op for
-    /// lines that are not in a table.
-    fn freeze_table_toolbar_for_line(&mut self, line: usize) {
-        if !self.line_is_table(line) {
-            return;
-        }
-        let flags = self.table_line_flags();
-        let Some((start, _)) = crate::editor::markdown_live::table_ops::table_block_range_flagged(
-            self.buffer.lines(),
-            &flags,
-            line,
-        ) else {
-            return;
-        };
-        let was_visible = self.toolbar_visible_now(start);
-        self.toolbar_frozen = Some((start, was_visible));
-    }
-
-    /// The toolbar state currently on screen for `table_start`, honouring an
-    /// existing freeze.
-    fn toolbar_visible_now(&self, table_start: usize) -> bool {
-        if let Some((frozen_start, was_visible)) = self.toolbar_frozen
-            && frozen_start == table_start
-        {
-            return was_visible;
-        }
-        // No freeze: the toolbar is shown exactly when the caret is in this
-        // table — the same predicate `render` uses (`cursor_in_table`). The
-        // membership test reads the version-cached geometry, so this stays off
-        // the classification path.
-        let cur = self.buffer.cursor().line;
-        if !self.line_is_table(cur) {
-            return false;
-        }
-        let flags = self.table_line_flags();
-        crate::editor::markdown_live::table_ops::table_block_range_flagged(
-            self.buffer.lines(),
-            &flags,
-            cur,
-        )
-        .is_some_and(|(s, _)| s == table_start)
     }
 
     pub fn toggle_task_at(&mut self, line: usize, cx: &mut Context<Self>) {
@@ -4735,14 +4425,18 @@ impl LiveMarkdownView {
                     if let Some(text) = item.text() {
                         let text = text.replace('\r', "");
                         if !text.is_empty() {
-                            // spec #6：跨格选区的粘贴 = 合并删除后从首格分发
-                            //（typed 先并入首格合并点，随后 paste 再按行列展开），
-                            // 合并与写入并成一个撤销步；无选区/同格照旧。
+                            // spec #6：跨格选区的粘贴 = 合并删除后从首格分发；
+                            // 含表格语法的粘贴先清掉跨格选区再分发，普通文本
+                            // 直接并入合并点。
                             let handled = self.run_table_op(cx, |m| {
-                                if t::merge_cross_cell_selection(m, &text) {
-                                    return true;
+                                if text.contains('|') && m.selection().is_some() {
+                                    t::merge_cross_cell_selection(m, "");
+                                    t::paste_into_table(m, &text)
+                                } else if t::merge_cross_cell_selection(m, &text) {
+                                    true
+                                } else {
+                                    t::paste_into_table(m, &text)
                                 }
-                                t::paste_into_table(m, &text)
                             });
                             if handled {
                                 self.after_edit(cx);
@@ -4771,15 +4465,13 @@ impl LiveMarkdownView {
                     cx.stop_propagation();
                     return;
                 }
-                // spec #13：撤销/重做恢复历史原样，跳过一次自动重排。
-                self.skip_reformat = true;
+                // 撤销/重做恢复历史原样（表格不再自动重排）。
                 let changed = self.edit(cx, |m| if shift { m.redo() } else { m.undo() });
                 if changed {
                     self.after_edit(cx);
                 } else {
                     cx.stop_propagation();
                 }
-                self.skip_reformat = false;
             }
             "f" if platform => {
                 // 代码编辑器同款查找面板（只读也允许查找，替换行自动隐藏）。
@@ -4882,7 +4574,8 @@ impl LiveMarkdownView {
         let mut ctx = crate::editor::md_image::ImageContext::from_doc_dir(doc_dir);
         ctx.roots = self.image_roots.clone();
         let state = cache.update(cx, |cache, cx| cache.slot(url, &ctx, cx));
-        MarkdownElementBuilder::image_card_slot(url, alt, None, state, cx)
+        let max_width = self.image_resize_max_width();
+        MarkdownElementBuilder::image_card_slot(url, alt, None, state, max_width, cx)
     }
 
     /// 查询图片缓存里已解码的自然尺寸（未就绪返回 None）。
@@ -4974,8 +4667,7 @@ impl LiveMarkdownView {
             return;
         }
         let line_no = match target {
-            ImageResizeTarget::Markdown { line, .. }
-            | ImageResizeTarget::Html { line, .. } => line,
+            ImageResizeTarget::Markdown { line, .. } | ImageResizeTarget::Html { line, .. } => line,
         };
         let Some(old_line) = self.buffer.line(line_no).map(str::to_string) else {
             return;
@@ -5081,15 +4773,10 @@ impl LiveMarkdownView {
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
-                    this.begin_image_resize(
-                        target,
-                        f32::from(e.position.x),
-                        start_width,
-                        ratio,
-                    );
+                    this.begin_image_resize(target, f32::from(e.position.x), start_width, ratio);
                 }),
             )
-            .on_drag(ImageResizeDrag, move |_, _, window, cx| {
+            .on_drag(ImageResizeDrag, move |_, _, _window, cx| {
                 cx.stop_propagation();
                 cx.new(|_| ImageResizeGhost)
             })
@@ -5122,9 +4809,8 @@ impl LiveMarkdownView {
             .gap_2();
         for (idx, (alt, url)) in images.iter().enumerate() {
             let card = self.image_card_cached(url, alt, cx);
-            let mut wrap = gpui::div()
+            let wrap = gpui::div()
                 .flex_shrink_0()
-                .max_w(px(320.0))
                 .relative()
                 .group("live-md-image")
                 .child(card);
@@ -5133,7 +4819,7 @@ impl LiveMarkdownView {
                 && let Some((w, h)) = self.image_natural_size(url, cx)
             {
                 let ratio = w as f32 / h.max(1) as f32;
-                let start_width = (w as f32).min(320.0);
+                let start_width = (w as f32).min(self.image_resize_max_width());
                 let target = ImageResizeTarget::Markdown { line, index: idx };
                 let handle = self.image_resize_handle(target, start_width, ratio, cx);
                 let ent_clone = ent.clone();
@@ -5517,7 +5203,11 @@ impl LiveMarkdownView {
         let base_body = style.base_text_style.clone();
         for block in blocks {
             match block {
-                HBlock::Paragraph { align, line, inlines } => {
+                HBlock::Paragraph {
+                    align,
+                    line,
+                    inlines,
+                } => {
                     let click_line = (block_line + *line).min(block_last);
                     let lines = html_split_lines(inlines);
                     let mut para = div().w_full().flex().flex_col().my_1();
@@ -5593,11 +5283,14 @@ impl LiveMarkdownView {
                     out = out.child(wrapper);
                 }
                 HBlock::Rule => {
+                    let base_font = f32::from(style.base_font_size_px);
+                    let rule_h = MarkdownStyle::rule_thickness(base_font);
+                    let rule_margin = MarkdownStyle::rule_spacing(base_font);
                     let inner = div()
                         .w_full()
-                        .my_3()
-                        .h(px(1.))
-                        .rounded_full()
+                        .mt(px(rule_margin))
+                        .mb(px(rule_margin))
+                        .h(px(rule_h))
                         .bg(colors.rule);
                     let id = *next_id;
                     *next_id += 1;
@@ -5659,10 +5352,7 @@ impl LiveMarkdownView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, window, cx| {
-                                let cur = *this
-                                    .html_details
-                                    .entry(key)
-                                    .or_insert(initial_open);
+                                let cur = *this.html_details.entry(key).or_insert(initial_open);
                                 this.html_details.insert(key, !cur);
                                 window.focus(&this.focus, cx);
                                 cx.notify();
@@ -5695,14 +5385,17 @@ impl LiveMarkdownView {
                         );
                         let bid = *next_id;
                         *next_id += 1;
-                        let body = self.html_clickable_block(
-                            SharedString::from(format!("live-html-details-body-{block_line}-{bid}")),
-                            click_line,
-                            body,
-                            cx,
-                        )
-                        .px_3()
-                        .pb_2();
+                        let body = self
+                            .html_clickable_block(
+                                SharedString::from(format!(
+                                    "live-html-details-body-{block_line}-{bid}"
+                                )),
+                                click_line,
+                                body,
+                                cx,
+                            )
+                            .px_3()
+                            .pb_2();
                         card = card.child(body);
                     }
                     out = out.child(card);
@@ -5822,13 +5515,9 @@ impl LiveMarkdownView {
                 let column_w = self.image_resize_max_width();
                 let initial_width = match (img.width, img.height) {
                     (Some(HLength::Px(pw)), _) => pw as f32,
-                    (Some(HLength::Percent(bp)), _) => {
-                        column_w * (bp as f32 / 10_000.0)
-                    }
+                    (Some(HLength::Percent(bp)), _) => column_w * (bp as f32 / 10_000.0),
                     (None, Some(HLength::Px(ph))) => nw * (ph as f32 / nh),
-                    (None, Some(HLength::Percent(bp))) => {
-                        column_w * (bp as f32 / 10_000.0)
-                    }
+                    (None, Some(HLength::Percent(bp))) => column_w * (bp as f32 / 10_000.0),
                     (None, None) => nw.min(640.0),
                 };
                 natural = Some((initial_width, ratio));
@@ -5837,18 +5526,14 @@ impl LiveMarkdownView {
                         el = el.w(px(pw as f32)).h(px(ph as f32));
                     }
                     (Some(HLength::Px(pw)), Some(HLength::Percent(bp))) => {
-                        el = el
-                            .w(px(pw as f32))
-                            .h(gpui::relative(bp as f32 / 10_000.0));
+                        el = el.w(px(pw as f32)).h(gpui::relative(bp as f32 / 10_000.0));
                     }
                     (Some(HLength::Px(pw)), None) => {
                         let pw_f = pw as f32;
                         el = el.w(px(pw_f)).h(px((pw_f / ratio).max(1.0)));
                     }
                     (Some(HLength::Percent(bp)), Some(HLength::Px(ph))) => {
-                        el = el
-                            .w(gpui::relative(bp as f32 / 10_000.0))
-                            .h(px(ph as f32));
+                        el = el.w(gpui::relative(bp as f32 / 10_000.0)).h(px(ph as f32));
                     }
                     (Some(HLength::Percent(bp)), _) => {
                         el = el
@@ -5970,7 +5655,11 @@ fn render_math_node(node: &math::MathNode, colors: &LiveColors, scale: f32) -> g
                     .border_color(colors.text.opacity(0.85))
                     .child(render_math_node(a, colors, scale * 0.88)),
             )
-            .child(div().pt(px(1.0)).child(render_math_node(b, colors, scale * 0.88)))
+            .child(
+                div()
+                    .pt(px(1.0))
+                    .child(render_math_node(b, colors, scale * 0.88)),
+            )
             .into_any_element(),
         MathNode::Sqrt(a) => div()
             .flex()
@@ -6116,11 +5805,7 @@ fn html_text_runs(
     base: &gpui::TextStyle,
     style: &MarkdownStyle,
     colors: &LiveColors,
-) -> (
-    String,
-    Vec<TextRun>,
-    Vec<(std::ops::Range<usize>, String)>,
-) {
+) -> (String, Vec<TextRun>, Vec<(std::ops::Range<usize>, String)>) {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
@@ -6406,104 +6091,6 @@ pub(crate) enum MermaidZoom {
     Reset,
 }
 
-/// 表格拖拽负载：拖动行/列把手时携带（Typora 的 tracker 拖拽重排）。
-#[derive(Clone)]
-struct TableDrag {
-    /// 表格块首行（用于重新定位块）。
-    table_start: usize,
-    /// 行拖拽 = 源行的**行号**；列拖拽 = 源列索引（`drag_move_row` 收行号、
-    /// `drag_move_column` 收列索引）。
-    index: usize,
-    /// 行还是列。
-    is_row: bool,
-}
-
-impl gpui::Render for TableDrag {
-    /// 拖拽跟随光标的预览：一个小的「行/列」标签。
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ui = cx.theme().ui;
-        // 行的 `index` 是源行行号（对用户没有显示意义），只标「移动行」；
-        // 列的 `index` 是列索引，显示 1 基列号。
-        let label = if self.is_row {
-            "移动行".to_string()
-        } else {
-            format!("移动列 {}", self.index + 1)
-        };
-        div()
-            .px(px(8.0))
-            .py(px(3.0))
-            .rounded(px(4.0))
-            .bg(ui.panel_background)
-            .border_1()
-            .border_color(ui.border)
-            .text_size(px(11.0))
-            .text_color(ui.text)
-            .child(label)
-    }
-}
-
-/// 给行/列把手挂上拖拽三件套：`on_drag` 预览、`drag_over` 高亮出**插入
-/// 标记**（把手本身就是细条，高亮即标记）、`on_drop` 执行行/列重排。
-fn attach_table_drag(
-    mut g: gpui::Stateful<gpui::Div>,
-    payload: TableDrag,
-    ent: Entity<LiveMarkdownView>,
-    accent: Hsla,
-    drop_border: Hsla,
-) -> gpui::Stateful<gpui::Div> {
-    let p = payload.clone();
-    g = g.on_drag(payload.clone(), move |_, _, _, cx| cx.new(|_| p.clone()));
-    let drop_payload = payload.clone();
-    g = g.drag_over::<TableDrag>(move |style, dragged, _window, _cx| {
-        if dragged.table_start == drop_payload.table_start
-            && dragged.is_row == drop_payload.is_row
-            && dragged.index != drop_payload.index
-        {
-            style.bg(accent).border_color(drop_border)
-        } else {
-            style
-        }
-    });
-    let drop_payload2 = payload;
-    g = g.on_drop(move |dragged: &TableDrag, _window, cx| {
-        let (from, to) = (dragged.index, drop_payload2.index);
-        let is_row = drop_payload2.is_row;
-        ent.update(cx, |v, cx| {
-            use crate::editor::markdown_live::table_ops as t;
-            v.run_table_op(cx, |m| {
-                if is_row {
-                    t::drag_move_row(m, from, to)
-                } else {
-                    t::drag_move_column(m, from, to)
-                }
-            });
-        });
-    });
-    g
-}
-
-/// 表格右键菜单的动作（Typora 的表格菜单项）。
-#[derive(Debug, Clone, Copy)]
-enum TableMenuOp {
-    RowAbove,
-    RowBelow,
-    ColBefore,
-    ColAfter,
-    RowUp,
-    RowDown,
-    ColLeft,
-    ColRight,
-    DeleteRow,
-    DeleteColumn,
-    CopyTable,
-    AlignLeft,
-    AlignCenter,
-    AlignRight,
-    AlignNone,
-    Prettify,
-    DeleteTable,
-}
-
 /// 图片右键菜单「图片大小」：比例预设 + 原始尺寸（移除 written width）。
 fn image_resize_menu(
     menu: PopupMenu,
@@ -6526,37 +6113,27 @@ fn image_resize_menu(
     menu
 }
 
-/// 表格菜单条目（右键菜单与工具栏 More▾ **共用一套**，保证两处都与
-/// Typora 的 `#table-menu` 一致：行列增删/移动/复制/对齐/重排/删除表）。
+/// Winc table context-menu entries, using the same operation names as the
+/// floating table toolbar.
 fn table_menu_body(menu: PopupMenu, ent: Entity<LiveMarkdownView>) -> PopupMenu {
-    let mk = move |label: &'static str, op: TableMenuOp| {
+    let mk = move |label: &'static str, op: &'static str| {
         let ent = ent.clone();
         PopupMenuItem::new(label).on_click(move |_, _, cx| {
-            ent.update(cx, |v, cx| v.run_table_menu_op(op, cx));
+            ent.update(cx, |v, cx| v.run_table_tool(op, cx));
         })
     };
-    menu.item(mk("上方插入行", TableMenuOp::RowAbove))
-        .item(mk("下方插入行", TableMenuOp::RowBelow))
-        .item(mk("左侧插入列", TableMenuOp::ColBefore))
-        .item(mk("右侧插入列", TableMenuOp::ColAfter))
+    menu.item(mk("在上方插入行", "row-above"))
+        .item(mk("在下方插入行", "row"))
+        .item(mk("在左侧插入列", "column-left"))
+        .item(mk("在右侧插入列", "column"))
         .separator()
-        .item(mk("上移本行", TableMenuOp::RowUp))
-        .item(mk("下移本行", TableMenuOp::RowDown))
-        .item(mk("左移本列", TableMenuOp::ColLeft))
-        .item(mk("右移本列", TableMenuOp::ColRight))
+        .item(mk("左对齐", "left"))
+        .item(mk("居中", "center"))
+        .item(mk("右对齐", "right"))
         .separator()
-        .item(mk("删除本行", TableMenuOp::DeleteRow))
-        .item(mk("删除本列", TableMenuOp::DeleteColumn))
-        .item(mk("复制表格", TableMenuOp::CopyTable))
-        .separator()
-        .item(mk("左对齐", TableMenuOp::AlignLeft))
-        .item(mk("居中", TableMenuOp::AlignCenter))
-        .item(mk("右对齐", TableMenuOp::AlignRight))
-        .separator()
-        .item(mk("清除对齐", TableMenuOp::AlignNone))
-        .item(mk("重排表格格式", TableMenuOp::Prettify))
-        .separator()
-        .item(mk("删除表格", TableMenuOp::DeleteTable))
+        .item(mk("删除行", "delete-row"))
+        .item(mk("删除列", "delete-column"))
+        .item(mk("删除表格", "delete"))
 }
 
 /// 语言徽章下拉菜单条目：常用代码围栏语言（「纯文本」清空语言）。
@@ -6770,6 +6347,233 @@ fn align_of(cell: &str) -> CellAlign {
     }
 }
 
+/// One table cell's fully prepared render data (built before column widths
+/// are known, then consumed into `LiveLine` cells).
+struct TableCellBuild {
+    col: usize,
+    plan: RowPlan,
+    runs: Vec<TextRun>,
+    content: std::ops::Range<usize>,
+    align: CellAlign,
+    active: bool,
+    caret_vis: Option<usize>,
+    caret_block_width: Pixels,
+    caret_block_text: Option<ShapedLine>,
+}
+
+/// Measure a table cell's single-line natural width and widest single glyph
+/// advance (excluding whitespace), using the same styled runs the editor will
+/// paint. Mirrors Winc `Cx::measure_raw`: `(longest_line, widest_atom)`.
+fn measure_table_cell(
+    text: &str,
+    runs: &[TextRun],
+    font_size: Pixels,
+    window: &gpui::Window,
+) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, 0.0);
+    }
+    let shaped = window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        font_size,
+        runs,
+        None,
+    );
+    let line_width = f32::from(shaped.width());
+    let mut positions: Vec<(f32, usize)> = Vec::new();
+    for run in shaped.runs.iter() {
+        for glyph in run.glyphs.iter() {
+            positions.push((f32::from(glyph.position.x), glyph.index));
+        }
+    }
+    if positions.is_empty() {
+        return (line_width, 0.0);
+    }
+    positions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut widest: f32 = 0.0;
+    for i in 0..positions.len() {
+        let (x, index) = positions[i];
+        let next_x = positions
+            .get(i + 1)
+            .map(|(x, _)| *x)
+            .unwrap_or(line_width)
+            .max(x);
+        let advance = next_x - x;
+        if advance <= widest {
+            continue;
+        }
+        let is_space = text
+            .get(index..)
+            .and_then(|s| s.chars().next())
+            .is_none_or(|c| c.is_whitespace());
+        if !is_space {
+            widest = advance;
+        }
+    }
+    (line_width, widest)
+}
+
+/// Winc-style edge fade for a horizontally scrollable table: a quadratic
+/// opacity ramp from `bg` at the clipped edge to transparent over 24px.
+fn table_fade_overlay(left: bool, strength: f32, bg: Hsla) -> gpui::AnyElement {
+    gpui::canvas(
+        move |_bounds: gpui::Bounds<Pixels>, _window: &mut Window, _cx: &mut gpui::App| {},
+        move |bounds: gpui::Bounds<Pixels>, _state, window: &mut Window, _cx: &mut gpui::App| {
+            const STEPS: usize = 12;
+            let step = bounds.size.width / STEPS as f32;
+            for i in 0..STEPS {
+                let t = (i as f32 + 0.5) / STEPS as f32;
+                let dist = if left { t } else { 1.0 - t };
+                let factor = (1.0 - dist).powi(2) * strength;
+                if factor <= 0.001 {
+                    continue;
+                }
+                let x = if left {
+                    bounds.origin.x + step * i as f32
+                } else {
+                    bounds.origin.x + bounds.size.width - step * (i + 1) as f32
+                };
+                let strip = gpui::Bounds::new(
+                    gpui::point(x, bounds.origin.y),
+                    gpui::size(step + px(0.5), bounds.size.height),
+                );
+                window.paint_quad(gpui::fill(strip, bg.opacity(factor)));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .w(px(TABLE_FADE))
+    .when(left, |this| this.left_0())
+    .when(!left, |this| this.right_0())
+    .into_any_element()
+}
+
+/// Winc's compact table toolbar, drawn above the active table (or pinned over
+/// its top edge when there is no room above): column alignment (toggled by
+/// clicking the active one), insert row, insert column, delete row, delete
+/// column, delete table.
+fn table_toolbar(
+    ent: Entity<LiveMarkdownView>,
+    start_line: usize,
+    align: CellAlign,
+    inside: bool,
+    left: Pixels,
+    colors: &LiveColors,
+    ui: crate::theme::UiTheme,
+) -> gpui::AnyElement {
+    let _ = colors;
+    let align_btn =
+        |name: &'static str, op: &'static str, want: CellAlign, ent: Entity<LiveMarkdownView>| {
+            let on = align == want;
+            let click_op = if on { "none" } else { op };
+            let color = if on { ui.accent } else { ui.text_muted };
+            let mut icon = div()
+                .w(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .when(want == CellAlign::Center, |this| this.items_center())
+                .when(want == CellAlign::Right, |this| this.items_end())
+                .when(
+                    want != CellAlign::Center && want != CellAlign::Right,
+                    |this| this.items_start(),
+                );
+            for (k, len) in [12.0f32, 8.0, 12.0, 8.0].into_iter().enumerate() {
+                let _ = k;
+                icon = icon.child(div().w(px(len)).h(px(1.5)).bg(color));
+            }
+            div()
+                .id(SharedString::from(format!(
+                    "live-table-tb-align-{start_line}-{name}"
+                )))
+                .debug_selector(move || format!("live-table-toolbar-align-{name}"))
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .when(on, |this| this.bg(ui.accent.opacity(0.18)))
+                .hover(|s| s.bg(ui.text.opacity(0.08)))
+                .child(icon)
+                .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                    ent.update(cx, |v, cx| v.run_table_tool(click_op, cx));
+                })
+        };
+    let text_btn = |probe: &'static str,
+                    label: &'static str,
+                    op: &'static str,
+                    ent: Entity<LiveMarkdownView>| {
+        div()
+            .id(SharedString::from(format!(
+                "live-table-tb-{probe}-{start_line}"
+            )))
+            .debug_selector(move || format!("live-table-toolbar-{probe}"))
+            .h(px(20.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(ui.text_muted)
+            .hover(|s| s.bg(ui.text.opacity(0.08)).text_color(ui.text))
+            .child(label)
+            .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                ent.update(cx, |v, cx| v.run_table_tool(op, cx));
+            })
+    };
+    let sep = || div().w(px(1.0)).h(px(12.0)).mx(px(4.0)).bg(ui.border);
+    div()
+        .id(("live-table-toolbar", start_line))
+        .debug_selector(|| "live-table-toolbar".into())
+        .absolute()
+        .top(if inside { px(2.0) } else { px(-32.0) })
+        .left(left)
+        .h(px(26.0))
+        .px(px(3.0))
+        .flex()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(ui.menu_background)
+        .shadow(vec![gpui::BoxShadow {
+            color: ui.shadow,
+            offset: gpui::point(px(0.0), px(6.0)),
+            blur_radius: px(8.0),
+            spread_radius: px(2.0),
+            inset: false,
+        }])
+        .on_mouse_down(MouseButton::Left, |_, _, cx: &mut gpui::App| {
+            cx.stop_propagation()
+        })
+        .child(align_btn("left", "left", CellAlign::Left, ent.clone()))
+        .child(align_btn(
+            "center",
+            "center",
+            CellAlign::Center,
+            ent.clone(),
+        ))
+        .child(align_btn("right", "right", CellAlign::Right, ent.clone()))
+        .child(sep())
+        .child(text_btn("row", "插入行", "row", ent.clone()))
+        .child(text_btn("column", "插入列", "column", ent.clone()))
+        .child(sep())
+        .child(text_btn("delete-row", "删除行", "delete-row", ent.clone()))
+        .child(text_btn(
+            "delete-column",
+            "删除列",
+            "delete-column",
+            ent.clone(),
+        ))
+        .child(sep())
+        .child(text_btn("delete", "删除表格", "delete", ent))
+        .into_any_element()
+}
+
 impl SearchTarget for LiveMarkdownView {
     fn search_text(&self) -> Rope {
         Rope::from(self.buffer.text())
@@ -6883,7 +6687,6 @@ impl SearchTarget for LiveMarkdownView {
         self.focus.clone()
     }
 }
-
 
 /// `LiveMarkdownView` 的 [`VimHost`] 适配器：共享引擎只通过这里访问
 /// live markdown 的模型（行列 `Pos`）、文本镜像（`Rope` 字节偏移）、
@@ -7072,25 +6875,21 @@ impl<'a> VimHost<Context<'a, LiveMarkdownView>> for LiveMarkdownView {
     }
 
     fn vim_undo_action(&mut self, _window: &mut Window, cx: &mut Context<LiveMarkdownView>) {
-        self.skip_reformat = true;
         let changed = self.edit(cx, |m| m.undo());
         if changed {
             self.after_edit(cx);
         } else {
             cx.notify();
         }
-        self.skip_reformat = false;
     }
 
     fn vim_redo_action(&mut self, _window: &mut Window, cx: &mut Context<LiveMarkdownView>) {
-        self.skip_reformat = true;
         let changed = self.edit(cx, |m| m.redo());
         if changed {
             self.after_edit(cx);
         } else {
             cx.notify();
         }
-        self.skip_reformat = false;
     }
 
     fn vim_indent_unit(&self) -> String {
@@ -7118,8 +6917,7 @@ impl<'a> VimHost<Context<'a, LiveMarkdownView>> for LiveMarkdownView {
         cx: &mut Context<LiveMarkdownView>,
     ) {
         let cursor = self.vim_cursor_byte();
-        let Some(range) =
-            crate::components::input::word_range_at(&self.vim_text_cache, cursor)
+        let Some(range) = crate::components::input::word_range_at(&self.vim_text_cache, cursor)
         else {
             return;
         };
@@ -7580,8 +7378,15 @@ pub(crate) struct RowLayoutInfo {
 /// `<img>` 标签（按字节范围改写属性）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImageResizeTarget {
-    Markdown { line: usize, index: usize },
-    Html { line: usize, start: usize, end: usize },
+    Markdown {
+        line: usize,
+        index: usize,
+    },
+    Html {
+        line: usize,
+        start: usize,
+        end: usize,
+    },
 }
 
 /// 正在拖动图片右侧把手时的状态（当前宽度/尺寸预览）。
@@ -7724,8 +7529,8 @@ pub(crate) struct PlanGeometry {
     pub(crate) ginfo: Vec<(usize, u8, (usize, usize))>,
     /// Ordered-list display numbers per row (`None` outside ordered lists).
     display_numbers: Vec<Option<u64>>,
-    /// Whether any group is a table. Precomputed so the render path doesn't
-    /// scan every group to answer this.
+    /// Whether any group is a table. 用于测试对照几何缓存的诊断字段。
+    #[allow(dead_code)]
     pub(crate) has_table: bool,
     /// Mermaid blocks in document order.
     pub(crate) mermaid_blocks: Vec<MermaidBlockRef>,
@@ -7882,7 +7687,11 @@ impl PlanGeometry {
                         *slot = gi;
                     }
                 }
-                Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => {
+                Group::Para(v)
+                | Group::Quote(v)
+                | Group::Table(v)
+                | Group::Html(v)
+                | Group::FrontMatter(v) => {
                     for pi in v {
                         if let Some(slot) = group_of_row.get_mut(*pi) {
                             *slot = gi;
@@ -8010,9 +7819,11 @@ impl PlanGeometry {
                     .unwrap_or(*open)
                     .max(*open),
             ),
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => {
-                (*v.first().unwrap_or(&0), *v.last().unwrap_or(&0))
-            }
+            Group::Para(v)
+            | Group::Quote(v)
+            | Group::Table(v)
+            | Group::Html(v)
+            | Group::FrontMatter(v) => (*v.first().unwrap_or(&0), *v.last().unwrap_or(&0)),
         })
     }
 
@@ -8049,7 +7860,11 @@ impl Group {
         match self {
             Group::One(_) => 1,
             Group::Fence { code, .. } => code.len() + 2,
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => v.len(),
+            Group::Para(v)
+            | Group::Quote(v)
+            | Group::Table(v)
+            | Group::Html(v)
+            | Group::FrontMatter(v) => v.len(),
         }
     }
 
@@ -8102,7 +7917,11 @@ impl Group {
                 let b = rows.get(last_pi).map(|r| r.line).unwrap_or(a);
                 (a, b)
             }
-            Group::Para(v) | Group::Quote(v) | Group::Table(v) | Group::Html(v) | Group::FrontMatter(v) => {
+            Group::Para(v)
+            | Group::Quote(v)
+            | Group::Table(v)
+            | Group::Html(v)
+            | Group::FrontMatter(v) => {
                 let a = v
                     .first()
                     .and_then(|pi| rows.get(*pi))
@@ -8662,10 +8481,7 @@ impl Render for LiveMarkdownView {
             let above_y = f32::from(p0.y) - 6.0;
             let line_h = f32::from(info.layout.line_height()).max(1.0);
             if above_y >= vp_top + 34.0 {
-                Some((
-                    gpui::point(px(x), px(above_y)),
-                    gpui::Anchor::BottomCenter,
-                ))
+                Some((gpui::point(px(x), px(above_y)), gpui::Anchor::BottomCenter))
             } else {
                 Some((
                     gpui::point(px(x), px(f32::from(p0.y) + line_h + 6.0)),
@@ -8722,6 +8538,7 @@ impl Render for LiveMarkdownView {
         }
         let show_caret = self.should_paint_caret(window, cx);
         let caret_opacity = self.caret_opacity(window, cx);
+        let cursor_shape = self.effective_cursor_shape();
         // 闪烁淡入淡出窗口内需要连续帧（与光标动画同一套「按需续帧」约定：
         // 相位中间 `needs_repaint()` 为 false，静止即停、不空转）。
         if self.blink.read(cx).needs_repaint() {
@@ -8952,7 +8769,7 @@ impl Render for LiveMarkdownView {
             let (caret_block_width, caret_block_text) = if caret_vis.is_some() {
                 let src_line = self.buffer.line(row.line).unwrap_or("");
                 let ch = src_line.chars().nth(cursor.col);
-                Self::caret_block_for(self.effective_cursor_shape(), ch, &base, font_size, caret_h, window, cx)
+                Self::caret_block_for(cursor_shape, ch, &base, font_size, caret_h, window, cx)
             } else {
                 (CURSOR_WIDTH, None)
             };
@@ -8983,12 +8800,14 @@ impl Render for LiveMarkdownView {
         // 下标是 `row_els` 内的下标，与「滚动列的子元素」一一对应（顶部占位
         // 已经先 push 进 `row_els`，所以下标无需再加偏移）。
         let mut wide_rows: HashSet<usize> = HashSet::new();
+        // Table rows get their own full-width wrapper (px_8, or px_4 in
+        // full-width document mode) so tables can bleed into the side margins.
+        let mut table_rows: HashSet<usize> = HashSet::new();
         // The first row element's LiveLine also carries the dead-zone drag
         // fallback (exactly one handler per frame); the closure consumes
         // the flag so call sites stay unchanged.
         let mut first_row_el = true;
         // `render_line` needs lots of context: build rows inline via closure.
-        let cursor_shape = self.effective_cursor_shape();
         let mut live_line = |pi: usize,
                              paints: &mut HashMap<usize, RowPaint>,
                              entity: &Entity<Self>,
@@ -9030,12 +8849,6 @@ impl Render for LiveMarkdownView {
             );
         }
 
-        // Reference definitions for table cells (`[t][r]` inside the grid
-        // resolves document-wide like the preview). 跳过规则与 `refdefs_for_lines`
-        // 完全一致（表格 / 源码块 / frontmatter / 数学块里的定义不生效），所以
-        // 直接复用 `planned_rows` 已经算好的引用表，不再按 text_version 重扫
-        // 整篇文档（旧实现每次击键都多一次 O(n) 扫描）。
-        let table_refs = self.planned_refs.clone();
         // ---- mermaid pass1：只对**视口内**的 mermaid 块 ensure 渲染缓存
         // （后台 + 200ms 防抖），随后推进缓存帧。
         //
@@ -9131,25 +8944,34 @@ impl Render for LiveMarkdownView {
                             }
                         }
                         RowKind::Rule => {
+                            let base_font = f32::from(style.base_font_size_px);
+                            let rule_h = MarkdownStyle::rule_thickness(base_font);
+                            let rule_margin = MarkdownStyle::rule_spacing(base_font);
                             if row.plan.revealed {
-                                div()
+                                let mut d = div()
+                                    .h(px(rule_h))
                                     .flex_shrink_0()
-                                    .py(px(2.))
-                                    .child(live_line(pi, &mut paints, &entity, &colors))
-                                    .into_any_element()
+                                    .flex()
+                                    .items_center()
+                                    .child(live_line(pi, &mut paints, &entity, &colors));
+                                if !is_first {
+                                    d = d.mt(px(rule_margin));
+                                }
+                                if !is_last {
+                                    d = d.mb(px(rule_margin));
+                                }
+                                d.into_any_element()
                             } else {
-                                // Preview parity: 1px soft rule, my_6.
-                                // The rule itself has no text: clicks land the
-                                // cursor on this source line (revealing it).
+                                // Winc §Rule: `0.25 × body` thick bar, outer
+                                // margins `1.5 × body`, border color (square
+                                // ends, full body width).
                                 let line = row.line;
                                 let mut d = div()
                                     .id(("live-rule", line))
                                     .flex_shrink_0()
-                                    .h(px(1.))
+                                    .h(px(rule_h))
                                     .w_full()
-                                    .my_6()
                                     .bg(colors.rule)
-                                    .rounded_full()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _e, window, cx| {
@@ -9161,11 +8983,11 @@ impl Render for LiveMarkdownView {
                                             cx.stop_propagation();
                                         }),
                                     );
-                                if is_first {
-                                    d = d.mt_0();
+                                if !is_first {
+                                    d = d.mt(px(rule_margin));
                                 }
-                                if is_last {
-                                    d = d.mb_0();
+                                if !is_last {
+                                    d = d.mb(px(rule_margin));
                                 }
                                 d.into_any_element()
                             }
@@ -9481,9 +9303,7 @@ impl Render for LiveMarkdownView {
                                     .unwrap_or_default(),
                                 _ => String::new(),
                             };
-                            let number = footnote_numbers
-                                .get(&inline::norm_label(&label))
-                                .copied();
+                            let number = footnote_numbers.get(&inline::norm_label(&label)).copied();
                             let revealed = row.plan.revealed;
                             let body = live_line(pi, &mut paints, &entity, &colors);
                             let mut row_el = div()
@@ -9664,8 +9484,7 @@ impl Render for LiveMarkdownView {
                         });
                     }
                     let wrap = !is_mermaid && self.code_wrap_blocks.contains(&block_id);
-                    let line_numbers =
-                        !is_mermaid && self.code_line_numbers.contains(&block_id);
+                    let line_numbers = !is_mermaid && self.code_line_numbers.contains(&block_id);
                     let mut inner = if show_image {
                         // 图体：图片保持自然尺寸，视口装不下时左右滚动查看。
                         // gpui 的滚轮在「只开 x 轴」时会把纵向增量喂给 x 轴，
@@ -9769,16 +9588,9 @@ impl Render for LiveMarkdownView {
                             let code_el = live_line(*pi, &mut paints, &entity, &colors);
                             if line_numbers {
                                 let line_box = if wrap {
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .whitespace_normal()
-                                        .child(code_el)
+                                    div().flex_1().min_w_0().whitespace_normal().child(code_el)
                                 } else {
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .child(code_el)
+                                    div().flex_shrink_0().whitespace_nowrap().child(code_el)
                                 };
                                 let mut row = div().flex().flex_row().items_start();
                                 if wrap {
@@ -9802,9 +9614,8 @@ impl Render for LiveMarkdownView {
                                     .child(line_box),
                                 );
                             } else {
-                                inner = inner.child(
-                                    div().w_full().whitespace_normal().child(code_el),
-                                );
+                                inner =
+                                    inner.child(div().w_full().whitespace_normal().child(code_el));
                             }
                         }
                     } else {
@@ -9843,20 +9654,18 @@ impl Render for LiveMarkdownView {
                                     card_pill(ui.text.opacity(0.05), ui.text_muted)
                                         .child(format!("{} ▾", lang.to_uppercase())),
                                 )
-                                .on_click(
-                                    move |event: &ClickEvent, window, cx: &mut gpui::App| {
-                                        let position = match event {
-                                            ClickEvent::Mouse(e) => e.down.position,
-                                            _ => return,
-                                        };
-                                        let current = current.clone();
-                                        lang_ent.update(cx, |v, cx| {
-                                            v.open_code_lang_menu(
-                                                position, block_id, current, window, cx,
-                                            )
-                                        });
-                                    },
-                                )
+                                .on_click(move |event: &ClickEvent, window, cx: &mut gpui::App| {
+                                    let position = match event {
+                                        ClickEvent::Mouse(e) => e.down.position,
+                                        _ => return,
+                                    };
+                                    let current = current.clone();
+                                    lang_ent.update(cx, |v, cx| {
+                                        v.open_code_lang_menu(
+                                            position, block_id, current, window, cx,
+                                        )
+                                    });
+                                })
                                 .into_any_element(),
                         );
                     }
@@ -10094,15 +9903,18 @@ impl Render for LiveMarkdownView {
                                     },
                                     if wrap { ui.accent } else { ui.text_muted },
                                 )
-                                .child(if wrap { "换行 ✓" } else { "换行" }),
+                                .child(if wrap {
+                                    "换行 ✓"
+                                } else {
+                                    "换行"
+                                }),
                             )
                             .hover(|s| s.opacity(0.85))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 move |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
                                     cx.stop_propagation();
-                                    wrap_ent
-                                        .update(cx, |v, cx| v.toggle_code_wrap(block_id, cx));
+                                    wrap_ent.update(cx, |v, cx| v.toggle_code_wrap(block_id, cx));
                                 },
                             );
                         let lines_ent = entity.clone();
@@ -10129,7 +9941,11 @@ impl Render for LiveMarkdownView {
                                         ui.text_muted
                                     },
                                 )
-                                .child(if line_numbers { "行号 ✓" } else { "行号" }),
+                                .child(if line_numbers {
+                                    "行号 ✓"
+                                } else {
+                                    "行号"
+                                }),
                             )
                             .hover(|s| s.opacity(0.85))
                             .on_mouse_down(
@@ -10143,11 +9959,7 @@ impl Render for LiveMarkdownView {
                             );
                         top_right = top_right.child(wrap_btn).child(lines_btn);
                     }
-                    card = card.child(
-                        top_right
-                            .child(copy_btn)
-                            .into_any_element(),
-                    );
+                    card = card.child(top_right.child(copy_btn).into_any_element());
                     // 图模式回退源码时的 footer：失败给出原因 / 渲染中给出
                     // 呼吸提示。源码 tab（编辑态）不打扰，保持纯净。
                     if is_mermaid && !showing_code && !show_image {
@@ -10263,9 +10075,7 @@ impl Render for LiveMarkdownView {
                                         return;
                                     }
                                     window.focus(&this.focus, cx);
-                                    this.edit_no_scroll(cx, |m| {
-                                        m.move_to(first_line, 0, false)
-                                    });
+                                    this.edit_no_scroll(cx, |m| m.move_to(first_line, 0, false));
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -10358,9 +10168,7 @@ impl Render for LiveMarkdownView {
                                         return;
                                     }
                                     window.focus(&this.focus, cx);
-                                    this.edit_no_scroll(cx, |m| {
-                                        m.move_to(first_line, 0, false)
-                                    });
+                                    this.edit_no_scroll(cx, |m| m.move_to(first_line, 0, false));
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -10391,9 +10199,7 @@ impl Render for LiveMarkdownView {
                                             return;
                                         }
                                         window.focus(&this.focus, cx);
-                                        this.edit_no_scroll(cx, |m| {
-                                            m.move_to(line_no, 0, false)
-                                        });
+                                        this.edit_no_scroll(cx, |m| m.move_to(line_no, 0, false));
                                         cx.notify();
                                         cx.stop_propagation();
                                     }),
@@ -10454,9 +10260,14 @@ impl Render for LiveMarkdownView {
                         // `[TOC]` 单独成段：非 reveal 态渲染目录卡片；光标进入
                         // 该行（plan.revealed）自动切回原文 `[TOC]` 可编辑。
                         if !rows[*pi].plan.revealed && is_toc_line(src) {
-                            let outline = toc_outline
-                                .get_or_insert_with(|| outline_entries(rows.as_slice()));
-                            d = d.child(self.toc_card(outline, &heading_numbers, rows[*pi].line, cx));
+                            let outline =
+                                toc_outline.get_or_insert_with(|| outline_entries(rows.as_slice()));
+                            d = d.child(self.toc_card(
+                                outline,
+                                &heading_numbers,
+                                rows[*pi].line,
+                                cx,
+                            ));
                             continue;
                         }
                         // 纯图片行（一张或多张）渲染成图片；含文字的行走文本。
@@ -10465,7 +10276,9 @@ impl Render for LiveMarkdownView {
                             .flatten()
                         {
                             // 徽章式一行多图横排；单图也走这条路。
-                            Some(images) => d = d.child(self.image_strip(&images, rows[*pi].line, cx)),
+                            Some(images) => {
+                                d = d.child(self.image_strip(&images, rows[*pi].line, cx))
+                            }
                             None => d = d.child(live_line(*pi, &mut paints, &entity, &colors)),
                         }
                     }
@@ -10607,11 +10420,9 @@ impl Render for LiveMarkdownView {
                         window_counts.push(row_els.len() - els_before);
                         continue;
                     }
-                    // Preview-parity grid. The cell under the cursor renders
-                    // its own source (markers visible) through `plan_cell`, so
-                    // it can be edited in place — the rest stay rendered.
-                    let active = self.table_active_cell(rows.as_slice(), idxs, cursor);
-                    // Preview-parity grid.
+
+                    let start_line = rows[idxs[0]].line;
+                    let is_last = rows[*idxs.last().unwrap()].line == last_line;
                     let col_count = grid_rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                     let aligns: Vec<CellAlign> = (0..col_count)
                         .map(|c| {
@@ -10622,726 +10433,396 @@ impl Render for LiveMarkdownView {
                                 .unwrap_or(CellAlign::None)
                         })
                         .collect();
-                    let start_line = rows[idxs[0]].line;
-                    let is_first = start_line == 0;
-                    let is_last = rows[*idxs.last().unwrap()].line == last_line;
-                    // Typora 的表格工具栏：光标在表内时浮在表格上方。
-                    // 左侧列×行计数、中间对齐按钮、右侧 More（同右键菜单）。
-                    let cursor_in_table = idxs.iter().any(|pi| rows[*pi].line == cursor.line);
-                    // 「全宽」状态：卡片脱离 780px 窄栏、占满编辑器宽度。
-                    // 宽表（列多/内容长）在窄栏里每列只剩几十像素，必须能撑开。
-                    let wide = self.block_is_wide(start_line);
-                    // 横向滚动：表格列是 `flex_1`（无自然宽度），这里给内容一个
-                    // 「列数 × 每列可读最小宽」的下界 —— 视口更宽时列平分不滚动，
-                    // 更窄时才横向滚动，而不是把每列压到不可读。
-                    let (h_state, h_handle) = self.h_scroll.slot(start_line, cx);
-                    let table_min_w = table_natural_width(col_count);
-                    let mut outer = div()
-                        .id(("live-table", start_line))
-                        .debug_selector(|| "live-table-outer".into())
-                        // 全宽：脱离窄栏（由 `wide_blocks` 驱动，见 render 尾部）。
-                        .when(!wide, |this| this.w_full())
-                        .relative()
-                        .flex_shrink_0()
-                        .mt_6()
-                        .mb_4()
-                        .rounded(px(8.0))
-                        .border(px(1.0))
-                        .border_color(colors.table_border)
-                        .bg(colors.panel_bg.opacity(0.5));
-                    if is_first {
-                        outer = outer.mt_0();
-                    }
-                    if is_last {
-                        outer = outer.mb_0();
-                    }
-                    let toolbar_inside = cursor_in_table && table_toolbar_inside;
-                    let mut table_toolbar_el: Option<gpui::AnyElement> = None;
-                    // Pinned for the duration of a pointer gesture: revealing
-                    // the toolbar mid-drag slides the rows down under the
-                    // pointer (see `toolbar_frozen`).
-                    if self.table_toolbar_visible(start_line, cursor_in_table) {
-                        // 当前列的对齐（高亮对应按钮）。
-                        let cur_col = crate::editor::markdown_live::table_ops::column_at(
-                            &src_lines,
-                            cursor.line.saturating_sub(start_line),
-                            cursor.col,
-                        )
-                        .unwrap_or(0);
-                        let cur_align = aligns.get(cur_col).copied().unwrap_or(CellAlign::None);
-                        let align_btn =
-                            |label: &'static str,
-                             op: TableMenuOp,
-                             want: CellAlign,
-                             ent: Entity<Self>| {
-                                let on = cur_align == want;
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "live-table-tb-align-{start_line}-{label}"
-                                    )))
-                                    .debug_selector(move || format!("live-table-toolbar-{label}"))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(if on { ui.accent } else { ui.text_muted })
-                                    .hover(|s| s.bg(ui.text.opacity(0.08)))
-                                    .child(label)
-                                    .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
-                                        ent.update(cx, |v, cx| v.run_table_menu_op(op, cx));
-                                    })
-                            };
-                        // Typora 工具栏（spec #14）：左端「尺寸」按钮开 resize
-                        // 弹层（行/列数步进器）、中间对齐 ×3、右端 More▾（= 右键
-                        // 菜单同一套条目）。原 `+行/+列/重排/删除表` 平铺按钮
-                        // 移入弹层/菜单。
-                        let resize_open = self.table_resize_open;
-                        let resize_ent = entity.clone();
-                        // 工具栏浮在表格**上方**（Winc 风格）：绝对定位，不占
-                        // 文档流高度。光标进入/离开表格时工具栏显隐不会把表格
-                        // 向下挤/向上拉，避免编辑时整张表跳动。顶部空间不够时
-                        // 它贴表格上沿内侧（覆盖而非推挤），同样不改变表格位置。
-                        table_toolbar_el = Some(
-                            div()
-                                .id(("live-table-toolbar", start_line))
-                                .debug_selector(|| "live-table-toolbar".into())
-                                .absolute()
-                                .top(if toolbar_inside { px(2.0) } else { px(-30.0) })
-                                .left(px(-1.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(colors.table_border)
-                                .bg(ui.panel_background)
-                                // 工具栏内部点击不得冒泡到外层「点表格跳块首」
-                                // 监听：按下时被打回块首会让工具栏操作作用到
-                                // 错误的行列上。
-                                .on_mouse_down(MouseButton::Left, |_, _, cx: &mut gpui::App| {
-                                    cx.stop_propagation()
-                                })
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "live-table-tb-resize-{start_line}"
-                                        )))
-                                        .debug_selector(|| "live-table-toolbar-resize".into())
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(if resize_open {
-                                            ui.accent
-                                        } else {
-                                            ui.text_muted
-                                        })
-                                        .hover(|s| s.bg(ui.text.opacity(0.08)).text_color(ui.text))
-                                        .child("尺寸")
-                                        .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
-                                            resize_ent.update(cx, |v, cx| {
-                                                v.table_resize_open = !v.table_resize_open;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(div().w(px(1.0)).h(px(12.0)).bg(colors.table_border))
-                                .child(align_btn(
-                                    "左对齐",
-                                    TableMenuOp::AlignLeft,
-                                    CellAlign::Left,
-                                    entity.clone(),
-                                ))
-                                .child(align_btn(
-                                    "居中",
-                                    TableMenuOp::AlignCenter,
-                                    CellAlign::Center,
-                                    entity.clone(),
-                                ))
-                                .child(align_btn(
-                                    "右对齐",
-                                    TableMenuOp::AlignRight,
-                                    CellAlign::Right,
-                                    entity.clone(),
-                                ))
-                                .child(div().w(px(1.0)).h(px(12.0)).bg(colors.table_border))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "live-table-tb-more-{start_line}"
-                                        )))
-                                        .debug_selector(|| "live-table-toolbar-more".into())
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(ui.text_muted)
-                                        .hover(|s| s.bg(ui.text.opacity(0.08)).text_color(ui.text))
-                                        .child("更多▾")
-                                        .on_click(cx.listener(
-                                            move |this, event: &ClickEvent, window, cx| {
-                                                let position = match event {
-                                                    ClickEvent::Mouse(e) => e.down.position,
-                                                    _ => return,
-                                                };
-                                                this.open_table_menu(position, window, cx);
-                                            },
-                                        )),
-                                )
-                                // 「全宽」：占满编辑器宽度（窄栏里的宽表只能看到
-                                // 前几列）。放在最右、与 More▾ 同款样式，激活时
-                                // 用 accent 高亮 —— 状态可见，再点一次还原。
-                                // 文档级全宽时隐藏（已全宽，无可切换效果）；
-                                // 按块状态保留，切回标宽后原样恢复。
-                                .when(!wide_doc, |bar| {
-                                    bar.child(div().w(px(1.0)).h(px(12.0)).bg(colors.table_border))
-                                        .child({
-                                            let wide_ent = entity.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "live-table-tb-wide-{start_line}"
-                                                )))
-                                                .debug_selector(|| "live-table-toolbar-wide".into())
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .cursor_pointer()
-                                                .text_size(px(11.0))
-                                                .text_color(if wide {
-                                                    ui.accent
-                                                } else {
-                                                    ui.text_muted
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(ui.text.opacity(0.08)).text_color(ui.text)
-                                                })
-                                                .child(if wide { "全宽 ✓" } else { "全宽" })
-                                                .on_click(
-                                                    move |_: &ClickEvent, _, cx: &mut gpui::App| {
-                                                        wide_ent.update(cx, |v, cx| {
-                                                            v.toggle_wide_block(start_line, cx)
-                                                        });
-                                                    },
-                                                )
-                                        })
-                                })
-                                .into_any_element(),
-                        );
-                    }
-                    // Click the grid to jump the cursor into the block source.
-                    outer = outer.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.edit_no_scroll(cx, |m| m.move_to(start_line, 0, false));
-                            cx.notify();
-                        }),
-                    );
-                    // Typora 的 tracker 骨架（spec #14）：不再是扁平 CSS grid，
-                    // 改为「列把手条 + 逐行 flex 容器」——行把手 8px 在每行最左，
-                    // 列把手条在表头上方，格子在行内 `flex_1` 平分。
-                    let mut grid = div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .rounded(px(8.0))
-                        .overflow_hidden();
-                    // 列把手条：左侧 8px 留白与行把手对齐，之后每段 `flex_1`
-                    // 与一列同宽；拖动即整列重排（insert marker = 高亮这段）。
-                    let mut col_strip = div()
-                        .flex()
-                        .w_full()
-                        .h(px(6.0))
-                        .child(div().w(px(8.0)).flex_shrink_0());
-                    for col in 0..col_count {
-                        let cg = div()
-                            .id(SharedString::from(format!(
-                                "live-table-col-gutter-{start_line}-{col}"
-                            )))
-                            .debug_selector(move || format!("live-table-col-gutter-{col}"))
-                            .flex_1()
-                            .cursor_grab()
-                            .hover(|s| s.bg(ui.accent.opacity(0.35)));
-                        let cg = attach_table_drag(
-                            cg,
-                            TableDrag {
-                                table_start: start_line,
-                                index: col,
-                                is_row: false,
-                            },
-                            entity.clone(),
-                            ui.accent,
-                            ui.drop_target_border,
-                        );
-                        col_strip = col_strip.child(cg);
-                    }
-                    grid = grid.child(col_strip);
-                    // grid_rows[0] = header, [1] = delimiter (skipped),
-                    // [2..] = data. `preview_idx` matches the preview's
-                    // row indices (header 0, data 1, 2, …) for dividers/zebra.
-                    for (di, _cells) in grid_rows.iter().enumerate() {
+                    // The active cell is absent on the (hidden) delimiter row;
+                    // Winc does not draw a toolbar in that state either.
+                    let active = self
+                        .table_active_cell(rows.as_slice(), idxs, cursor)
+                        .filter(|(line, ..)| {
+                            !crate::editor::markdown_live::table_ops::is_delimiter_row(
+                                self.buffer.line(*line).unwrap_or(""),
+                            )
+                        });
+
+                    // ── Winc-style table layout ─────────────────────────────
+                    // Text is one step smaller than body copy; every cell is
+                    // measured with its actual styled runs (header bold, live
+                    // cell markers revealed) to derive per-column min/max
+                    // widths, then widths are water-filled across the table
+                    // column plus the side margins (bleed), falling back to a
+                    // horizontal scroller only when even that cannot hold the
+                    // minimum widths.
+                    let base_font_px = style.base_text_style.font_size.to_pixels(window.rem_size());
+                    let base_font = f32::from(base_font_px);
+                    let metrics = TableMetrics::from_base(base_font);
+                    let table_font_px = px(metrics.font);
+                    let table_line_h = window.pixel_snap(px(metrics.line_h));
+                    let table_refs = self.planned_refs.clone();
+                    let mut min_widths = vec![metrics.padding_x(); col_count];
+                    let mut max_widths = vec![metrics.padding_x(); col_count];
+                    let mut table_rows_data: Vec<(usize, usize, Vec<TableCellBuild>)> = Vec::new();
+                    for (di, src_line) in src_lines.iter().enumerate() {
+                        // Row 1 is the GFM delimiter row: structural, never drawn.
                         if di == 1 {
                             continue;
                         }
+                        let row_line = rows[idxs[di]].line;
                         let is_header = di == 0;
-                        let preview_idx = di - usize::from(di > 0);
-                        let row_line = rows[idxs[di.min(idxs.len() - 1)]].line;
-                        // —— 行把手（最左 8px）：点击 = 光标落到本行首格内容起点；
-                        // 数据行可上下拖拽重排（表头行固定，不挂拖拽）。
-                        let mut gutter = div()
-                            .id(SharedString::from(format!(
-                                "live-table-row-gutter-{start_line}-{di}"
-                            )))
-                            .debug_selector(move || format!("live-table-row-gutter-{di}"))
-                            .w(px(8.0))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ui.text.opacity(0.15)));
-                        if preview_idx > 0 {
-                            gutter = gutter.border_t(px(1.0)).border_color(colors.table_border);
-                        }
-                        if is_header {
-                            gutter = gutter.bg(colors.elevated_bg);
-                        } else if preview_idx % 2 == 0 {
-                            gutter = gutter.bg(colors.panel_bg);
-                        }
-                        let g_line = row_line;
-                        gutter = gutter.on_click(cx.listener(move |this, _event, _window, cx| {
-                            if let Some((cs, _)) = this.table_cell_content_at(g_line, 0) {
-                                this.edit_no_scroll(cx, |m| m.move_to(g_line, cs, false));
-                                this.after_move(cx);
-                            }
-                        }));
-                        if !is_header {
-                            gutter = attach_table_drag(
-                                gutter,
-                                TableDrag {
-                                    table_start: start_line,
-                                    index: row_line,
-                                    is_row: true,
-                                },
-                                entity.clone(),
-                                ui.accent,
-                                ui.drop_target_border,
-                            );
-                        }
-                        let mut row_div = div().flex().w_full().child(gutter);
-                        for (col, align) in aligns.iter().enumerate() {
-                            let mut cell_div = div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .px_3()
-                                .py_2()
-                                .text_size(px(14.));
-                            if col > 0 || preview_idx > 0 {
-                                cell_div = cell_div.border_color(colors.table_border);
-                                if col > 0 {
-                                    cell_div = cell_div.border_l(px(1.0));
-                                }
-                                if preview_idx > 0 {
-                                    cell_div = cell_div.border_t(px(1.0));
-                                }
-                            }
-                            if is_header {
-                                cell_div = cell_div.bg(colors.elevated_bg);
-                            } else if preview_idx % 2 == 0 {
-                                cell_div = cell_div.bg(colors.panel_bg);
-                            }
-                            match align {
-                                CellAlign::Left => cell_div = cell_div.justify_start(),
-                                CellAlign::Center => cell_div = cell_div.justify_center(),
-                                CellAlign::Right => cell_div = cell_div.justify_end(),
-                                CellAlign::None => {}
-                            }
-                            // 活动格：光标所在的那一格显示自己的源码（标记
-                            // 可见），并且用 `LiveLine` 渲染以复用光标绘制 /
-                            // 命中测试 / 拖拽选择。其余格保持渲染态。
-                            let is_active = active
+                        let spans = table_cell_spans(src_line);
+                        let mut cells = Vec::with_capacity(col_count);
+                        for col in 0..col_count {
+                            let (s, e) = spans
+                                .get(col)
+                                .copied()
+                                .unwrap_or((src_line.len(), src_line.len()));
+                            let raw = &src_line[s..e];
+                            let lead = raw.len() - raw.trim_start().len();
+                            let trail = raw.len() - raw.trim_end().len();
+                            let content = (s + lead)..(e - trail).max(s + lead);
+                            let active_here = active
                                 .as_ref()
                                 .is_some_and(|(l, c, _)| *l == row_line && *c == col);
-                            if is_active {
-                                let content = active
-                                    .as_ref()
-                                    .map(|(_, _, r)| r.clone())
-                                    .expect("is_active 蕴含 active 存在");
-                                // 探针：活动格（测试断言点击/打字落在格内）。
+                            let plan = if active_here {
+                                let byte = byte_for_col(src_line, cursor.col);
+                                plan_cell_edit(src_line, content.clone(), Some(byte), &table_refs)
+                            } else {
+                                plan_cell(src_line, content.clone(), None, &table_refs)
+                            };
+                            let mut base = row_base_style(&plan, &style);
+                            if is_header {
+                                base.refine(&gpui::TextStyleRefinement {
+                                    font_weight: Some(gpui::FontWeight::BOLD),
+                                    ..Default::default()
+                                });
+                            }
+                            let mut runs =
+                                runs_for_row(&plan, &base, &colors, &style, &self.hl, &theme);
+                            if let Some((sel_s, sel_e)) = selection {
+                                let line_len = src_line.chars().count();
+                                if let Some((cs, ce, _)) =
+                                    line_selection(sel_s, sel_e, row_line, line_len)
+                                {
+                                    let bs = byte_for_col(src_line, cs).max(content.start);
+                                    let be = byte_for_col(src_line, ce).min(content.end);
+                                    if be > bs {
+                                        let vsel = (
+                                            vis_for_src(&plan.segs, bs),
+                                            vis_for_src(&plan.segs, be),
+                                        );
+                                        runs = apply_selection(
+                                            runs,
+                                            plan.visible.len(),
+                                            Some(vsel),
+                                            colors.selection,
+                                        );
+                                    }
+                                }
+                            }
+                            if !plan.visible.is_empty() {
+                                let (line_w, atom_w) =
+                                    measure_table_cell(&plan.visible, &runs, table_font_px, window);
+                                // 向上取整并留 1px 余量：GPUI 布局按像素取整/裁切，
+                                // 恰好等于自然宽的列会把最后一个字/单词挤到下一行。
+                                let line_w = line_w.ceil() + CELL_SLACK;
+                                let atom_w = atom_w.ceil() + CELL_SLACK;
+                                min_widths[col] =
+                                    min_widths[col].max(column_min_width(metrics, line_w, atom_w));
+                                max_widths[col] = max_widths[col].max(line_w + metrics.padding_x());
+                            }
+                            let caret_vis = (active_here && show_caret).then(|| {
+                                let byte = byte_for_col(src_line, cursor.col);
+                                vis_for_src(&plan.segs, byte).min(plan.visible.len())
+                            });
+                            let (caret_block_width, caret_block_text) = if active_here && show_caret
+                            {
+                                let ch = src_line.chars().nth(cursor.col);
+                                Self::caret_block_for(
+                                    cursor_shape,
+                                    ch,
+                                    &base,
+                                    table_font_px,
+                                    table_line_h,
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                (CURSOR_WIDTH, None)
+                            };
+                            cells.push(TableCellBuild {
+                                col,
+                                plan,
+                                runs,
+                                content,
+                                align: aligns.get(col).copied().unwrap_or(CellAlign::None),
+                                active: active_here,
+                                caret_vis,
+                                caret_block_width,
+                                caret_block_text,
+                            });
+                        }
+                        table_rows_data.push((di, row_line, cells));
+                    }
+
+                    // Available width inside this row's wrapper: default rows
+                    // use the 780px reading column (px_8 padding), full-width
+                    // document mode uses px_4 padding.
+                    let vp_w = {
+                        let w = f32::from(self.scroll.bounds().size.width);
+                        if w > 1.0 {
+                            w
+                        } else {
+                            f32::from(window.viewport_size().width)
+                        }
+                    };
+                    let wide_doc = self.wide_doc;
+                    let avail_w = if wide_doc {
+                        (vp_w - 32.0).max(1.0)
+                    } else {
+                        (vp_w - 64.0).max(1.0)
+                    };
+                    let col_w = if wide_doc {
+                        avail_w
+                    } else {
+                        (vp_w.min(780.0) - 64.0).max(1.0)
+                    };
+                    let bleed_left = if wide_doc {
+                        0.0
+                    } else {
+                        ((vp_w - 780.0) / 2.0).max(0.0)
+                    };
+                    let bleed_right = if wide_doc {
+                        0.0
+                    } else {
+                        (avail_w - bleed_left - col_w).max(0.0)
+                    };
+                    let budget = (col_w + bleed_left + bleed_right - 1.0).max(1.0);
+                    let widths = column_widths(&min_widths, &max_widths, budget);
+                    // Winc's table rect adds 1 to the sum of column widths
+                    // for the outer frame; our outer box is border-box with
+                    // 1px borders on both sides, so reserve one more pixel
+                    // from the final column so the inside fits exactly.
+                    let total: f32 = widths.iter().sum::<f32>() + 1.0;
+                    let (content_left, bleed) = if wide_doc {
+                        (0.0, (0.0, 0.0))
+                    } else {
+                        (bleed_left, (bleed_left, bleed_right))
+                    };
+                    let (rel_x, scroll_view) = table_place(0.0, col_w, total, bleed);
+                    let table_left = (content_left + rel_x).max(0.0);
+                    let overflow = scroll_view.is_some();
+                    let (h_state, h_handle) = self.h_scroll.slot(start_line, cx);
+
+                    let mut render_widths = widths.clone();
+                    if let Some(last) = render_widths.last_mut() {
+                        *last = (*last - 1.0).max(1.0);
+                    }
+
+                    // Build the grid: header fill + rounded frame, row
+                    // separators only (no vertical lines, no zebra), bold
+                    // header text, Winc text/padding/line-height.
+                    let mut grid = div()
+                        .id(("live-table", start_line))
+                        .debug_selector(|| "live-table-outer".into())
+                        .w(px(total))
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .rounded(px(TABLE_RADIUS))
+                        .border_1()
+                        .border_color(colors.table_frame)
+                        .overflow_hidden()
+                        .text_size(table_font_px)
+                        .line_height(px(metrics.line_h))
+                        .text_color(colors.text);
+                    for (di, row_line, cells) in table_rows_data {
+                        let is_header = di == 0;
+                        let mut row_div = div()
+                            .w_full()
+                            .flex()
+                            .flex_shrink_0()
+                            .min_h(px(metrics.min_row_height()));
+                        if is_header {
+                            row_div = row_div
+                                .bg(colors.table_head)
+                                .rounded_tl(px(TABLE_RADIUS))
+                                .rounded_tr(px(TABLE_RADIUS));
+                        } else {
+                            row_div = row_div.border_t(px(1.0)).border_color(colors.table_line);
+                        }
+                        for cell in cells {
+                            let col = cell.col;
+                            let align = match cell.align {
+                                CellAlign::Center => TextAlign::Center,
+                                CellAlign::Right => TextAlign::Right,
+                                _ => TextAlign::Left,
+                            };
+                            let mut cell_div = div()
+                                .w(px(render_widths[col]))
+                                .flex_shrink_0()
+                                .px(px(metrics.pad_x))
+                                .py(px(metrics.pad_y))
+                                .text_align(align);
+                            if cell.active {
                                 cell_div = cell_div.debug_selector(move || {
                                     format!("live-table-active-{di}-{col}")
                                 });
-                                let src_line = src_lines
-                                    .get(di.min(src_lines.len() - 1))
-                                    .map(|l| l.as_str())
-                                    .unwrap_or("");
-                                // Typora `.md-expand`：整格保持渲染，只把光标
-                                // 所在的那个行内元素的标记展开（`**粗体**` 里的
-                                // `**`），而不是整格翻成源码。
-                                let expand = self.table_cell_expand_range(
-                                    src_line,
-                                    content.clone(),
-                                    cursor.col,
-                                    row_line == cursor.line,
-                                );
-                                let plan =
-                                    plan_cell(src_line, content.clone(), expand, &table_refs);
-                                let base = row_base_style(&plan, &style);
-                                let mut runs =
-                                    runs_for_row(&plan, &base, &colors, &style, &self.hl, &theme);
-                                // 选区高亮：与普通行同一套映射（源列 → 源字节
-                                // → 可见字节），但**夹在本格内容范围内** —— 拖过
-                                // 格边界时不会把 `|` 和相邻格染上。
-                                if let Some((s, e)) = selection {
-                                    let line_len = src_line.chars().count();
-                                    if let Some((cs, ce, _)) =
-                                        line_selection(s, e, row_line, line_len)
-                                    {
-                                        let bs = byte_for_col(src_line, cs).max(content.start);
-                                        let be = byte_for_col(src_line, ce).min(content.end);
-                                        if be > bs {
-                                            let vsel = (
-                                                vis_for_src(&plan.segs, bs),
-                                                vis_for_src(&plan.segs, be),
-                                            );
-                                            runs = apply_selection(
-                                                runs,
-                                                plan.visible.len(),
-                                                Some(vsel),
-                                                colors.selection,
-                                            );
-                                        }
-                                    }
-                                }
-                                let caret_vis = show_caret.then(|| {
-                                    vis_for_src(&plan.segs, byte_for_col(src_line, cursor.col))
-                                });
-                                // 单元格光标高度：与行渲染同一套度量（基础样式
-                                // 行高），不另造数字。
-                                let cell_base = row_base_style(&plan, &style);
-                                let cell_font = cell_base.font_size.to_pixels(window.rem_size());
-                                let cell_caret_h = window.pixel_snap(
-                                    cell_base
-                                        .line_height
-                                        .to_pixels(cell_font.into(), window.rem_size()),
-                                );
-                                cell_div = cell_div.child(
-                                    LiveLine::new(
-                                        ("live-table-cell", start_line + di * 64 + col),
-                                        plan.visible.clone(),
-                                        runs,
-                                        row_line,
-                                        entity.clone(),
-                                        false,
-                                        caret_vis,
-                                        colors.caret,
-                                        CURSOR_WIDTH,
-                                        cell_caret_h,
-                                    )
-                                    .with_cell_segs(plan.segs.clone(), content.clone())
-                                    .with_caret_shape(self.effective_cursor_shape())
-                                    .with_caret_opacity(caret_opacity)
-                                    .with_caret_metric_height(caret_metric_height)
-                                    .with_cell_key(row_line, col),
-                                );
                             } else {
-                                // 非活动格：与活动格同一套 LiveLine 规划（reveal=false，
-                                // 标记隐藏），只是不上光标。两条路径共用一份
-                                // 规划器，光标移进/移出格子时文字不会跳变；
-                                // 选区高亮同样渲染（spec #6 跨格选区要可见），
-                                // 且与活动格一致夹在本格内容范围内。
-                                let src_line = src_lines
-                                    .get(di.min(src_lines.len() - 1))
-                                    .map(|l| l.as_str())
-                                    .unwrap_or("");
-                                let (s, e) = table_cell_spans(src_line)
-                                    .get(col)
-                                    .copied()
-                                    .unwrap_or((0, src_line.len()));
-                                let raw = &src_line[s..e];
-                                let lead = raw.len() - raw.trim_start().len();
-                                let trail = raw.len() - raw.trim_end().len();
-                                let content = (s + lead)..(e - trail).max(s + lead);
-                                let plan = plan_cell(src_line, content.clone(), None, &table_refs);
-                                let cell_base = row_base_style(&plan, &style);
-                                let mut runs = runs_for_row(
-                                    &plan, &cell_base, &colors, &style, &self.hl, &theme,
-                                );
-                                // 选区高亮：与活动格同一套映射，夹在本格内容内
-                                //（选区外的格 line_selection 落空，不染色）。
-                                if let Some((s, e)) = selection {
-                                    let line_len = src_line.chars().count();
-                                    if let Some((cs, ce, _)) =
-                                        line_selection(s, e, row_line, line_len)
-                                    {
-                                        let bs = byte_for_col(src_line, cs).max(content.start);
-                                        let be = byte_for_col(src_line, ce).min(content.end);
-                                        if be > bs {
-                                            let vsel = (
-                                                vis_for_src(&plan.segs, bs),
-                                                vis_for_src(&plan.segs, be),
-                                            );
-                                            runs = apply_selection(
-                                                runs,
-                                                plan.visible.len(),
-                                                Some(vsel),
-                                                colors.selection,
-                                            );
-                                        }
-                                    }
-                                }
-                                // 探针：非活动格（测试断言点击落在该格）。
                                 cell_div = cell_div
                                     .debug_selector(move || format!("live-table-cell-{di}-{col}"));
-                                cell_div = cell_div.child(
-                                    LiveLine::new(
-                                        ("live-table-cell", start_line + di * 64 + col),
-                                        plan.visible.clone(),
-                                        runs,
-                                        row_line,
-                                        entity.clone(),
-                                        false,
-                                        None, // 光标只在活动格
-                                        colors.caret,
-                                        CURSOR_WIDTH,
-                                        px(0.0),
-                                    )
-                                    .with_cell_segs(plan.segs.clone(), content.clone())
-                                    .with_caret_shape(self.effective_cursor_shape())
-                                    .with_cell_key(row_line, col),
-                                );
                             }
-                            // spec #6：元素级按下/移动认领 —— 命中框 = 整格
-                            //（含内边距/未填满区域），只有指针所在的格触发；
-                            // 坐标 → 行列的映射走本格 LiveLine 的帧内记录
-                            //（cell_hits；双击/Shift 语义仍走
-                            // on_table_cell_mouse_down）。
+                            let cell_line_h = if cell.active { table_line_h } else { px(0.0) };
+                            let live = LiveLine::new(
+                                SharedString::from(format!("live-table-cell-{row_line}-{col}")),
+                                cell.plan.visible.clone(),
+                                cell.runs,
+                                row_line,
+                                entity.clone(),
+                                false,
+                                cell.caret_vis,
+                                colors.caret,
+                                CURSOR_WIDTH,
+                                cell_line_h,
+                            )
+                            .with_cell_segs(cell.plan.segs.clone(), cell.content.clone())
+                            .with_caret_shape(cursor_shape)
+                            .with_caret_opacity(caret_opacity)
+                            .with_caret_metric_height(caret_metric_height)
+                            .with_cell_key(row_line, col);
+                            let live = if cell.active {
+                                live.with_caret_block(cell.caret_block_width, cell.caret_block_text)
+                            } else {
+                                live
+                            };
                             let hit_key = (row_line, col);
-                            cell_div = cell_div.on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(
-                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            let cell_el = cell_div
+                                .child(live)
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(
+                                        move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                            let Some(c) = this.cell_col_at(
+                                                hit_key.0,
+                                                hit_key.1,
+                                                event.position,
+                                            ) else {
+                                                return;
+                                            };
+                                            this.on_table_cell_mouse_down(
+                                                hit_key.0,
+                                                c,
+                                                event.click_count,
+                                                event.modifiers.shift,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    move |this, event: &gpui::MouseMoveEvent, _window, cx| {
+                                        if !matches!(
+                                            event.pressed_button,
+                                            Some(gpui::MouseButton::Left)
+                                        ) {
+                                            return;
+                                        }
                                         let Some(c) =
                                             this.cell_col_at(hit_key.0, hit_key.1, event.position)
                                         else {
                                             return;
                                         };
-                                        this.on_table_cell_mouse_down(
-                                            hit_key.0,
-                                            c,
-                                            event.click_count,
-                                            event.modifiers.shift,
-                                            window,
-                                            cx,
-                                        );
+                                        this.on_table_cell_drag(hit_key.0, c, cx);
                                     },
-                                ),
-                            );
-                            cell_div = cell_div.on_mouse_move(cx.listener(
-                                move |this, event: &gpui::MouseMoveEvent, _window, cx| {
-                                    if !matches!(
-                                        event.pressed_button,
-                                        Some(gpui::MouseButton::Left)
-                                    ) {
-                                        return;
-                                    }
-                                    let Some(c) =
-                                        this.cell_col_at(hit_key.0, hit_key.1, event.position)
-                                    else {
-                                        return;
-                                    };
-                                    this.on_table_cell_drag(hit_key.0, c, cx);
-                                },
-                            ));
-                            row_div = row_div.child(cell_div.into_any_element());
+                                ));
+                            row_div = row_div.child(cell_el.into_any_element());
                         }
                         grid = grid.child(row_div);
                     }
-                    // 横向滚动：grid 用 `overflow_x_scroll` 承载溢出（gpui 负责
-                    // 钳制与滚轮），内容下界 `table_min_w` 保证列不会被压到不可读。
-                    // 滚动条是**兄弟节点**、排在滚动容器之后：轨道挂在视口坐标上，
-                    // 不跟着内容滚走（否则拖到右端就摸不到 thumb）。
-                    //
-                    // `restrict_scroll_to_axis` 必须开：gpui 的
-                    // `paint_scroll_listener` 在「只开 x 轴」时会把纵向滚轮增量
-                    // 喂给 x 轴，普通上下滚动会被表格截胡。
-                    let grid_scroll = div()
-                        .id(("live-table-scroll", start_line))
-                        .debug_selector(|| "live-table-scroll".into())
-                        .w_full()
-                        .overflow_x_scroll()
-                        .track_scroll(&h_handle)
-                        .restrict_scroll_to_axis()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_shrink_0()
-                                .min_w(table_min_w)
-                                .child(grid),
-                        );
-                    outer = outer.child(grid_scroll);
-                    // 滚动条条带：独立占位（不是覆盖层），永远不会压住最后一行。
-                    outer = outer.child(h_bar_strip(
-                        ("live-table-hbar", start_line),
-                        h_state,
-                        h_handle.clone(),
-                        px(6.0),
-                        ui.border.opacity(0.75),
-                        ui.border_strong,
-                        h_handle.max_offset().x > px(0.5),
-                    ));
-                    // 浮层工具栏排在 grid / 横条之后绘制：命中框后画者优先，
-                    // 否则贴表格上沿（top:2）时会点不到按钮。
-                    if let Some(el) = table_toolbar_el {
-                        outer = outer.child(el);
+
+                    // Stage: gripless table body in its scroll viewport (if
+                    // overflowing), Winc edge fades, reserved scrollbar room,
+                    // and the floating toolbar above the table.
+                    let bg = ui.app_background;
+                    let mut table_area = div().relative().w_full().flex_shrink_0();
+                    if overflow {
+                        let scroll = div()
+                            .id(("live-table-scroll", start_line))
+                            .debug_selector(|| "live-table-scroll".into())
+                            .w_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&h_handle)
+                            .child(grid);
+                        table_area = table_area.child(scroll);
+                        let max_scroll = (total - avail_w).max(0.0);
+                        let off = (-f32::from(h_handle.offset().x)).clamp(0.0, max_scroll);
+                        let left_strength = (off / TABLE_FADE).min(1.0);
+                        let right_strength = ((max_scroll - off) / TABLE_FADE).min(1.0);
+                        if left_strength > 0.001 {
+                            table_area =
+                                table_area.child(table_fade_overlay(true, left_strength, bg));
+                        }
+                        if right_strength > 0.001 {
+                            table_area =
+                                table_area.child(table_fade_overlay(false, right_strength, bg));
+                        }
+                    } else {
+                        let row = div().w_full().flex().flex_shrink_0().justify_start();
+                        let row = if table_left > 0.01 {
+                            row.child(div().ml(px(table_left)).flex().flex_shrink_0().child(grid))
+                        } else {
+                            row.child(grid)
+                        };
+                        table_area = table_area.child(row);
                     }
-                    // 尺寸弹层（Typora 的 resize popover，spec #14）：行/列数
-                    // 步进器（行 2..=99、列 1..=40，超限由 `set_*_count` 内部
-                    // 夹紧 → 点到头就是无变化）。必须排在 grid **之后**（否则
-                    // 被后画的兄弟盖住），并用 `.absolute()` 挂到工具栏下方。
-                    if cursor_in_table && self.table_resize_open {
-                        let rc = crate::editor::markdown_live::table_ops::table_data_rows(
-                            &src_lines,
-                            (0, src_lines.len().saturating_sub(1)),
-                        )
-                        .len();
-                        // 一个步进按钮（−/+）：按当前光标块算目标值再走 op。
-                        let sb = |probe: &'static str, glyph: &'static str, ent: Entity<Self>| {
-                            div()
-                                .id(SharedString::from(format!(
-                                    "live-table-tb-step-{start_line}-{probe}"
-                                )))
-                                .debug_selector(move || format!("live-table-resize-{probe}"))
-                                .px(px(7.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .text_size(px(12.0))
-                                .text_color(ui.text_muted)
-                                .hover(|s| s.bg(ui.text.opacity(0.10)).text_color(ui.text))
-                                .child(glyph)
-                                .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
-                                    ent.update(cx, |v, cx| {
-                                        use crate::editor::markdown_live::table_ops as t;
-                                        let lines = v.buffer.lines().to_vec();
-                                        let cur = v.buffer.cursor();
-                                        let Some(block) = t::table_block_range(&lines, cur.line)
-                                        else {
-                                            return;
-                                        };
-                                        match probe {
-                                            "row-plus" | "row-minus" => {
-                                                let n = t::table_data_rows(&lines, block).len();
-                                                if n == 0 {
-                                                    return;
-                                                }
-                                                let target =
-                                                    if probe == "row-plus" { n + 1 } else { n - 1 };
-                                                v.run_table_op(cx, |m| t::set_row_count(m, target));
-                                            }
-                                            _ => {
-                                                let c = t::table_col_count(&lines, block);
-                                                let target = if probe == "col-plus" {
-                                                    c + 1
-                                                } else {
-                                                    c.saturating_sub(1)
-                                                };
-                                                v.run_table_op(cx, |m| t::set_col_count(m, target));
-                                            }
-                                        }
-                                    });
-                                })
-                        };
-                        let stepper = |label: &'static str, value: usize, base: &'static str| {
-                            let ent_row = entity.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.0))
-                                .text_color(ui.text)
-                                .child(label)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(sb(
-                                            // 'static 探针名按按钮拼接：
-                                            // base = "row" / "col"。
-                                            if base == "row" {
-                                                "row-minus"
-                                            } else {
-                                                "col-minus"
-                                            },
-                                            "-",
-                                            ent_row.clone(),
-                                        ))
-                                        .child(
-                                            div()
-                                                .w(px(34.0))
-                                                .text_size(px(12.0))
-                                                .child(format!("{value}")),
-                                        )
-                                        .child(sb(
-                                            if base == "row" {
-                                                "row-plus"
-                                            } else {
-                                                "col-plus"
-                                            },
-                                            "+",
-                                            ent_row,
-                                        )),
-                                )
-                        };
-                        outer = outer.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "live-table-resize-{start_line}"
-                                )))
-                                .debug_selector(|| "live-table-resize-panel".into())
-                                .absolute()
-                                .top(if toolbar_inside { px(30.0) } else { px(2.0) })
-                                .left(px(6.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(6.0))
-                                .border(px(1.0))
-                                .border_color(ui.border)
-                                .bg(colors.elevated_bg)
-                                // 弹层内部点击同样不得冒泡到「跳块首」监听。
-                                .on_mouse_down(MouseButton::Left, |_, _, cx: &mut gpui::App| {
-                                    cx.stop_propagation()
-                                })
-                                .child(stepper("行数", rc, "row"))
-                                .child(stepper("列数", col_count, "col")),
-                        );
+                    let mut stage = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .relative()
+                        .mt_0()
+                        .flex_shrink_0();
+                    if !is_last {
+                        stage = stage.mb(px(base_font));
+                    }
+                    stage = stage.child(table_area);
+                    if overflow {
+                        stage = stage.child(h_bar_strip(
+                            ("live-table-hbar", start_line),
+                            h_state,
+                            h_handle.clone(),
+                            px(SCROLL_BAR_ROOM),
+                            ui.border.opacity(0.7),
+                            ui.border_strong,
+                            true,
+                        ));
+                    }
+                    if let Some((_, active_col, _)) = active.as_ref() {
+                        let cur_align = aligns.get(*active_col).copied().unwrap_or(CellAlign::None);
+                        let toolbar_left = if overflow { 0.0 } else { table_left };
+                        stage = stage.child(table_toolbar(
+                            entity.clone(),
+                            start_line,
+                            cur_align,
+                            table_toolbar_inside,
+                            px(toolbar_left),
+                            &colors,
+                            ui,
+                        ));
                     }
                     if idxs.iter().any(|pi| rows[*pi].line == cursor.line) {
                         caret_el_ix = Some(row_els.len());
                     }
                     self.row_targets
                         .push((rows[idxs[0]].line, rows[*idxs.last().unwrap()].line));
-                    // 右键菜单（Typora 的表格菜单）：与工具栏 More▾ 共用
-                    // `table_menu_body` 一套条目，两处行为天然一致；`context_menu`
-                    // 会改变元素类型，所以必须是 `outer` 的最后一步。
                     let menu_ent = entity.clone();
-                    if wide {
-                        wide_rows.insert(row_els.len());
-                    }
-                    row_els.push(
-                        outer
-                            .context_menu(
-                                ("live-table-menu", start_line),
-                                move |menu, _window, _cx| table_menu_body(menu, menu_ent.clone()),
-                            )
-                            .into_any_element(),
-                    );
+                    let row_el = stage
+                        .context_menu(
+                            ("live-table-menu", start_line),
+                            move |menu, _window, _cx| table_menu_body(menu, menu_ent.clone()),
+                        )
+                        .into_any_element();
+                    table_rows.insert(row_els.len());
+                    row_els.push(row_el);
                 }
             }
             window_counts.push(row_els.len() - els_before);
@@ -11378,6 +10859,15 @@ impl Render for LiveMarkdownView {
                 );
             } else if rows.is_empty() {
                 let ent = entity.clone();
+                let (empty_block_width, empty_block_text) = Self::caret_block_for(
+                    cursor_shape,
+                    None,
+                    &style.base_text_style,
+                    base_font_size,
+                    caret_metric_height,
+                    window,
+                    cx,
+                );
 
                 self.row_targets.push((0, 0));
                 row_els.push(
@@ -11394,19 +10884,12 @@ impl Render for LiveMarkdownView {
                                 show_caret.then_some(0),
                                 colors.caret,
                                 CURSOR_WIDTH,
-                                px(26.),
+                                caret_metric_height,
                             )
-                            .with_caret_shape(self.effective_cursor_shape())
+                            .with_caret_shape(cursor_shape)
                             .with_caret_opacity(caret_opacity)
                             .with_caret_metric_height(caret_metric_height)
-                            .with_caret_block(
-                                if self.effective_cursor_shape().is_block_like() {
-                                    (px(26.) * 0.6).max(CURSOR_WIDTH)
-                                } else {
-                                    CURSOR_WIDTH
-                                },
-                                None,
-                            ),
+                            .with_caret_block(empty_block_width, empty_block_text),
                         )
                         .into_any_element(),
                 );
@@ -11511,9 +10994,7 @@ impl Render for LiveMarkdownView {
                             .when(vim_on, |this| {
                                 this.bg(ui.accent.opacity(0.15)).text_color(ui.accent)
                             })
-                            .when(!vim_on, |this| {
-                                this.bg(ui.panel_background.opacity(0.4))
-                            })
+                            .when(!vim_on, |this| this.bg(ui.panel_background.opacity(0.4)))
                             .hover(|this| this.bg(ui.tab_hover_background))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -11642,7 +11123,11 @@ impl Render for LiveMarkdownView {
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(6.))
-                            .text_color(if typewriter_mode { ui.accent } else { ui.text_muted })
+                            .text_color(if typewriter_mode {
+                                ui.accent
+                            } else {
+                                ui.text_muted
+                            })
                             .hover(|this| this.bg(ui.tab_hover_background))
                             .child("打字机")
                             .on_mouse_down(
@@ -11663,7 +11148,11 @@ impl Render for LiveMarkdownView {
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(6.))
-                            .text_color(if heading_numbers_on { ui.accent } else { ui.text_muted })
+                            .text_color(if heading_numbers_on {
+                                ui.accent
+                            } else {
+                                ui.text_muted
+                            })
                             .hover(|this| this.bg(ui.tab_hover_background))
                             .child("编号")
                             .on_mouse_down(
@@ -11959,90 +11448,58 @@ impl Render for LiveMarkdownView {
         });
 
         // 图片拖拽缩放时的尺寸预览胶囊（跟随鼠标）。
-        let image_resize_preview = self
-            .image_resize
-            .as_ref()
-            .filter(|r| r.dragging)
-            .map(|r| {
-                let w = r.width.round().max(1.0) as u32;
-                let h = (r.width / r.ratio).round().max(1.0) as u32;
-                let pill = div()
-                    .id("live-image-resize-preview")
-                    .debug_selector(|| "live-image-resize-preview".into())
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(ui.accent)
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(gpui::white())
-                    .child(format!("{w} × {h}"));
+        let image_resize_preview = self.image_resize.as_ref().filter(|r| r.dragging).map(|r| {
+            let w = r.width.round().max(1.0) as u32;
+            let h = (r.width / r.ratio).round().max(1.0) as u32;
+            let pill = div()
+                .id("live-image-resize-preview")
+                .debug_selector(|| "live-image-resize-preview".into())
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(ui.accent)
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(gpui::white())
+                .child(format!("{w} × {h}"));
+            gpui::deferred(
+                gpui::anchored()
+                    .position(gpui::point(
+                        px(f32::from(r.pointer.x)),
+                        px(f32::from(r.pointer.y) - 12.0),
+                    ))
+                    .anchor(gpui::Anchor::BottomCenter)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(pill),
+            )
+            .with_priority(100)
+            .into_any_element()
+        });
+
+        // 代码块语言徽章下拉菜单浮层（PopupMenu）。
+        let code_lang_overlay = self
+            .code_lang_menu
+            .clone()
+            .zip(self.code_lang_menu_position)
+            .map(|(menu, position)| {
+                let menu_focus = menu.focus_handle(cx);
+                if !menu_focus.contains_focused(window, cx) {
+                    menu_focus.focus(window, cx);
+                }
                 gpui::deferred(
                     gpui::anchored()
-                        .position(gpui::point(
-                            px(f32::from(r.pointer.x)),
-                            px(f32::from(r.pointer.y) - 12.0),
-                        ))
-                        .anchor(gpui::Anchor::BottomCenter)
+                        .position(position)
+                        .anchor(gpui::Anchor::TopLeft)
                         .snap_to_window_with_margin(px(8.0))
-                        .child(pill),
+                        .child(menu),
                 )
                 .with_priority(100)
                 .into_any_element()
             });
 
-        // 工具栏 More▾ 的手动表格菜单浮层（右键菜单由 ContextMenu 自带浮层，
-        // 这里是 `open_table_menu` 手动模式的挂载点）。
-        let table_menu_overlay =
-            self.table_menu
-                .clone()
-                .zip(self.table_menu_position)
-                .map(|(menu, position)| {
-                    // 与 ContextMenu 一致：菜单可见期间**在帧内**把焦点贴到菜单
-                    // 上（派发期同步 focus 会被丢弃），Esc/↑↓/Enter 才走得到菜单。
-                    let menu_focus = menu.focus_handle(cx);
-                    if !menu_focus.contains_focused(window, cx) {
-                        menu_focus.focus(window, cx);
-                    }
-                    gpui::deferred(
-                        gpui::anchored()
-                            .position(position)
-                            .anchor(gpui::Anchor::TopLeft)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(menu),
-                    )
-                    .with_priority(100)
-                    .into_any_element()
-                });
-
-        // 代码块语言徽章下拉菜单浮层（与表格 More▾ 同款 PopupMenu 挂载）。
-        let code_lang_overlay =
-            self.code_lang_menu
-                .clone()
-                .zip(self.code_lang_menu_position)
-                .map(|(menu, position)| {
-                    let menu_focus = menu.focus_handle(cx);
-                    if !menu_focus.contains_focused(window, cx) {
-                        menu_focus.focus(window, cx);
-                    }
-                    gpui::deferred(
-                        gpui::anchored()
-                            .position(position)
-                            .anchor(gpui::Anchor::TopLeft)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(menu),
-                    )
-                    .with_priority(100)
-                    .into_any_element()
-                });
-
         // 菜单刚关闭（Esc / 点菜单项 / 点别处）：焦点还悬在已卸载的菜单句柄
         // 上，这里把它还回编辑器，键盘输入才不会失联。
-        if self.table_menu_restore_focus && self.table_menu.is_none() {
-            self.table_menu_restore_focus = false;
-            window.focus(&self.focus, cx);
-        }
         if self.code_lang_menu_restore_focus && self.code_lang_menu.is_none() {
             self.code_lang_menu_restore_focus = false;
             window.focus(&self.focus, cx);
@@ -12054,11 +11511,7 @@ impl Render for LiveMarkdownView {
         // 「全宽」状态按块首行记账，行号会随编辑漂移 —— 收帧时裁到仍存在的块。
         self.prune_wide_blocks();
 
-        let focus_active_el_ix = if self.focus_mode {
-            caret_el_ix
-        } else {
-            None
-        };
+        let focus_active_el_ix = if self.focus_mode { caret_el_ix } else { None };
 
         // 文末脚注汇总卡片（MVP：定义行仍保留原位置，额外在底部汇总一份可
         // 点击回跳的清单；show_source 源码模式不显示）。
@@ -12193,7 +11646,9 @@ impl Render for LiveMarkdownView {
             .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_after))
             .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_before))
             .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_end_of_line))
-            .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_first_non_whitespace))
+            .on_action(
+                window.listener_for(&vim_action_entity, Self::vim_insert_first_non_whitespace),
+            )
             .on_action(window.listener_for(&vim_action_entity, Self::vim_join_lines))
             .on_action(window.listener_for(&vim_action_entity, Self::vim_left))
             .on_action(window.listener_for(&vim_action_entity, Self::vim_matching_bracket))
@@ -12283,11 +11738,9 @@ impl Render for LiveMarkdownView {
                     this.update_image_resize(event.event.position, cx);
                 },
             ))
-            .on_drop(cx.listener(
-                |this, _drag: &ImageResizeDrag, _window, cx| {
-                    this.finish_image_resize(cx);
-                },
-            ))
+            .on_drop(cx.listener(|this, _drag: &ImageResizeDrag, _window, cx| {
+                this.finish_image_resize(cx);
+            }))
             .on_action(cx.listener(|this, _: &Copy, _window, cx| {
                 if let Some(t) = this.selected_source_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(t));
@@ -12364,14 +11817,29 @@ impl Render for LiveMarkdownView {
                                             // 文档级全宽时**所有行**都走全宽包装。
                                             .children(row_els.into_iter().enumerate().map(
                                                 |(ix, el)| {
-                                                    let el = if let Some(active) = focus_active_el_ix
+                                                    let el = if let Some(active) =
+                                                        focus_active_el_ix
                                                         && active != ix
                                                     {
-                                                        div().opacity(0.3).child(el).into_any_element()
+                                                        div()
+                                                            .opacity(0.3)
+                                                            .child(el)
+                                                            .into_any_element()
                                                     } else {
                                                         el
                                                     };
-                                                    if wide_doc || wide_rows.contains(&ix) {
+                                                    if table_rows.contains(&ix) {
+                                                        div()
+                                                            .w_full()
+                                                            .flex_shrink_0()
+                                                            .when(wide_doc, |this| this.px_4())
+                                                            .when(!wide_doc, |this| this.px_8())
+                                                            .debug_selector(|| {
+                                                                "live-table-row".into()
+                                                            })
+                                                            .child(el)
+                                                            .into_any_element()
+                                                    } else if wide_doc || wide_rows.contains(&ix) {
                                                         wide_row(el)
                                                     } else {
                                                         center_narrow(el)
@@ -12425,7 +11893,6 @@ impl Render for LiveMarkdownView {
                     ),
             )
             .when_some(outline_panel, |this, panel| this.child(panel))
-            .when_some(table_menu_overlay, |this, menu| this.child(menu))
             .when_some(code_lang_overlay, |this, menu| this.child(menu))
             .when_some(selection_toolbar, |this, bar| this.child(bar))
             .when_some(image_resize_preview, |this, el| this.child(el))
@@ -13208,13 +12675,10 @@ mod live_frame_tests {
             "插入的字符应在该行：{line_after:?}"
         );
         assert!(
-            text.contains("| A    | B    |"),
-            "表头结构不变，仅随 spec #13 自动重排列宽对齐：{text:?}"
+            text.contains("| A | B |"),
+            "Winc 不自动重排：源表格保持原样：{text:?}"
         );
-        assert!(
-            text.contains("| 3    | 4    |"),
-            "其他数据行结构不变，仅随 spec #13 对齐：{text:?}"
-        );
+        assert!(text.contains("| 3 | 4 |"), "其他数据行结构不变：{text:?}");
         assert_eq!(
             text.lines().count(),
             6,
@@ -13501,14 +12965,14 @@ mod live_frame_tests {
         cx.simulate_keystrokes("cmd-backspace");
         cx.run_until_parked();
         let line2 = view.read_with(cx, |v, _| v.buffer.line(2).map(str::to_string));
-        // 删除后触发 spec #13 自动重排：结构（3 根管道）保留，列宽补齐为 4。
+        // Winc 不自动重排：只删掉格内容（`2`），管道和原有空格保持。
         assert_eq!(
             line2.as_deref(),
-            Some("|      |      |"),
-            "Cmd+退格只删格内容，保留管道（随后自动重排对齐）"
+            Some("|   |  |"),
+            "Cmd+退格只删格内容，保留管道"
         );
         let c = view.read_with(cx, |v, _| v.buffer.cursor());
-        assert_eq!((c.line, c.col), (2, 14), "空格内容起点 = 右管道前");
+        assert_eq!((c.line, c.col), (2, 6), "空格内容起点 = 右管道前");
 
         // 5) Cmd+Delete → 删到格内容尾。
         view.update(cx, |v, cx| {
@@ -13518,11 +12982,10 @@ mod live_frame_tests {
         cx.simulate_keystrokes("cmd-delete");
         cx.run_until_parked();
         let line3 = view.read_with(cx, |v, _| v.buffer.line(3).map(str::to_string));
-        // 删掉 `3` 后自动重排（spec #13）：col0 变空、补齐为宽 4。
         assert_eq!(
             line3.as_deref(),
-            Some("|      | 4    |"),
-            "Cmd+Delete 只删到格内容尾（随后自动重排对齐）"
+            Some("|  | 4 |"),
+            "Cmd+Delete 只删到格内容尾"
         );
     }
 
@@ -13587,9 +13050,9 @@ mod live_frame_tests {
                 .filter_map(|i| v.buffer.line(i).map(str::to_string))
                 .collect()
         });
-        assert_eq!(lines[0], "| a    | bb   |", "表头列宽补齐");
-        assert_eq!(lines[1], "| ---- | ---- |", "分隔行统一形态");
-        assert_eq!(lines[2], "| x1   | 2    |", "数据行对齐");
+        assert_eq!(lines[0], "| a | bb |", "源表头原样保留（Winc 不重排）");
+        assert_eq!(lines[1], "|---|---|", "分隔行原样保留");
+        assert_eq!(lines[2], "| x1 | 2 |", "数据行原样保留");
         let c = view.read_with(cx, |v, _| v.buffer.cursor());
         assert_eq!((c.line, c.col), (2, 3), "光标留在同格同偏移（x 与 1 之间）");
 
@@ -13597,28 +13060,24 @@ mod live_frame_tests {
         cx.simulate_keystrokes("y");
         cx.run_until_parked();
         let line2 = view.read_with(cx, |v, _| v.buffer.line(2).map(str::to_string));
-        assert_eq!(line2.as_deref(), Some("| xy1  | 2    |"));
+        assert_eq!(line2.as_deref(), Some("| xy1 | 2 |"));
         let c = view.read_with(cx, |v, _| v.buffer.cursor());
         assert_eq!((c.line, c.col), (2, 4), "光标继续跟在 xy 之后");
 
-        // 3) **一步**撤销跨过「打字 + 两次重排」→ 回到原始文档。
+        // 3) **一步**撤销跨过「打字」→ 回到原始文档。
         cx.simulate_keystrokes("cmd-z");
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |v, _| v.text()),
             DOC,
-            "打字+重排必须是一步撤销"
+            "打字必须是一步撤销"
         );
 
-        // 4) 重做恢复到重排后的形态（撤销/重做不被自动重排破坏）。
+        // 4) 重做恢复打字后的形态。
         cx.simulate_keystrokes("cmd-shift-z");
         cx.run_until_parked();
         let line2 = view.read_with(cx, |v, _| v.buffer.line(2).map(str::to_string));
-        assert_eq!(
-            line2.as_deref(),
-            Some("| xy1  | 2    |"),
-            "重做恢复重排后状态"
-        );
+        assert_eq!(line2.as_deref(), Some("| xy1 | 2 |"), "重做恢复打字后状态");
     }
 
     /// spec #13 续：「源码」模式里裸编辑**不**自动重排（保护手写格式）；
@@ -13660,10 +13119,10 @@ mod live_frame_tests {
         let line2 = view.read_with(cx, |v, _| v.buffer.line(2).map(str::to_string));
         assert_eq!(
             line0.as_deref(),
-            Some("| a    | bb   |"),
-            "退出源码模式恢复重排"
+            Some("| a | bb |"),
+            "退出源码模式仍保持 Winc 原始表格文本"
         );
-        assert_eq!(line2.as_deref(), Some("| xy1  | 2    |"));
+        assert_eq!(line2.as_deref(), Some("| xy1 | 2 |"));
     }
 
     /// spec #15/#14：表格内光标折叠 Cmd+C = 整行复制（选中该行 + 源码进剪贴板）；
@@ -13698,20 +13157,13 @@ mod live_frame_tests {
             "复制后该行应处于选中态（Typora lineWiseCopyCut）"
         );
 
-        // 2) 菜单「复制表格」→ 整表源码，且不动文本。
-        view.update(cx, |v, cx| {
-            v.edit(cx, |m| m.move_to(2, 6, false));
-            v.after_move(cx);
-        });
-        view.update(cx, |v, cx| v.run_table_menu_op(TableMenuOp::CopyTable, cx));
-        cx.run_until_parked();
-        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+        // 2) Winc 的表格工具栏不含「复制表格」：直接调复制语义已移除，
+        //    文本保持不变（工具栏只保留对齐/插入/删除）。
         assert_eq!(
-            clip.as_deref(),
-            Some("| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |"),
-            "复制表格 = 整表源码"
+            view.read_with(cx, |v, _| v.text()),
+            DOC,
+            "表格工具栏不得改动文本"
         );
-        assert_eq!(view.read_with(cx, |v, _| v.text()), DOC, "复制不得改动文本");
 
         // 3) Cmd+Shift+Alt+L 在表格里 → 删除本行（行数 -1）。
         view.update(cx, |v, cx| {
@@ -13771,7 +13223,7 @@ mod live_frame_tests {
             v.edit(cx, |m| m.move_to(2, 2, false));
             v.after_move(cx);
         });
-        view.update(cx, |v, cx| v.run_table_menu_op(TableMenuOp::RowBelow, cx));
+        view.update(cx, |v, cx| v.run_table_tool("row", cx));
         cx.refresh().unwrap();
         cx.run_until_parked();
 
@@ -13991,223 +13443,115 @@ mod live_frame_tests {
         );
     }
 
-    /// spec #14：工具栏 = 尺寸弹层（行 2..=99 / 列 1..=40 步进器）+ 对齐 ×3 +
-    /// More▾（与右键菜单同款条目）；点工具栏不挪光标；行把手点击落到本行首格
-    /// 内容起点；光标一动弹层即收起。
+    /// Winc-aligned table toolbar: compact align/insert/delete buttons above
+    /// the active table; no Typora resize popover, More menu, wide toggle or
+    /// gutter handles.
     #[gpui::test]
     fn live_table_toolbar_resize_and_gutter_spec14(cx: &mut gpui::TestAppContext) {
-        use crate::editor::markdown_live::table_ops as t;
         cx.update(|cx| {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
-            // 生产入口（main.rs）注册的组件按键绑定：PopupMenu 的
-            // escape→Cancel / enter→Confirm / ↑↓ 都在这儿，不注册则
-            // 菜单吃不到 Esc（测试 setup 默认不跑 components::init）。
             crate::components::init(cx);
         });
-        const DOC: &str = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\ntail\n";
+        let doc = "| A | B |\n|---|---|\n| 1 | 2 |\n\ntail\n";
         let (host, cx) =
-            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(DOC, cx))));
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| LiveMarkdownView::with_text(doc, cx))));
         let view = host.read_with(cx, |h, _| h.0.clone());
         cx.update(|window, cx| {
             window.focus(&view.read(cx).focus_handle(), cx);
         });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-
-        // 0) 光标在表内 → 新三件套可见，旧平铺按钮已移除，把手骨架存在。
         view.update(cx, |v, cx| {
-            v.edit(cx, |m| m.move_to(2, 6, false));
+            v.edit(cx, |m| m.move_to(2, 2, false));
             v.after_move(cx);
         });
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert!(
-            cx.debug_bounds("live-table-toolbar-resize").is_some(),
-            "尺寸按钮应在"
+            cx.debug_bounds("live-table-toolbar").is_some(),
+            "表格工具栏应渲染"
         );
-        assert!(
-            cx.debug_bounds("live-table-toolbar-more").is_some(),
-            "More▾ 按钮应在"
-        );
-        assert!(
-            cx.debug_bounds("live-table-toolbar-重排").is_none(),
-            "旧「重排」平铺按钮已移入菜单"
-        );
-        assert!(
-            cx.debug_bounds("live-table-toolbar-+行").is_none(),
-            "旧「+行」平铺按钮已移除"
-        );
-        assert!(
-            cx.debug_bounds("live-table-row-gutter-2").is_some(),
-            "行把手应在"
-        );
-        assert!(
-            cx.debug_bounds("live-table-col-gutter-1").is_some(),
-            "列把手条应在"
-        );
-
-        // 1) 点「尺寸」展开弹层，且不挪光标（外层「点表格跳块首」被工具栏拦下）。
-        let b = cx
-            .debug_bounds("live-table-toolbar-resize")
-            .expect("尺寸按钮 bounds");
-        cx.simulate_click(b.center(), gpui::Modifiers::none());
+        for probe in [
+            "live-table-toolbar-align-left",
+            "live-table-toolbar-align-center",
+            "live-table-toolbar-align-right",
+            "live-table-toolbar-row",
+            "live-table-toolbar-column",
+            "live-table-toolbar-delete-row",
+            "live-table-toolbar-delete-column",
+            "live-table-toolbar-delete",
+        ] {
+            assert!(
+                cx.debug_bounds(probe).is_some(),
+                "缺少 Winc 工具栏按钮 {probe}"
+            );
+        }
+        // Old Typora chrome must be gone.
+        for old in [
+            "live-table-toolbar-resize",
+            "live-table-toolbar-more",
+            "live-table-toolbar-wide",
+            "live-table-resize-panel",
+            "live-table-row-gutter-2",
+            "live-table-col-gutter-1",
+        ] {
+            assert!(cx.debug_bounds(old).is_none(), "旧表格 UI 应已删除：{old}");
+        }
+        // Insert row below (Winc "row" op) adds a row.
+        let before_rows = view.read_with(cx, |v, _| v.buffer.line_count());
+        view.update(cx, |v, cx| {
+            v.run_table_tool("row", cx);
+        });
         cx.refresh().unwrap();
         cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("live-table-resize-panel").is_some(),
-            "尺寸弹层应展开"
-        );
-        let c = view.read_with(cx, |v, _| v.buffer.cursor());
-        assert_eq!((c.line, c.col), (2, 6), "点工具栏不得挪动光标");
-
-        // 2) 行步进器：+1 → 多一行；−1 → 回到原样（弹层保持展开）。
-        let rows_before = view.read_with(cx, |v, _| v.buffer.line_count());
-        let pb = cx
-            .debug_bounds("live-table-resize-row-plus")
-            .expect("行 + 按钮 bounds");
-        cx.simulate_click(pb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
+        let rows = view.read_with(cx, |v, _| v.buffer.line_count());
         assert_eq!(
-            view.read_with(cx, |v, _| v.buffer.line_count()),
-            rows_before + 1,
-            "行步进器 +1 应新增一行"
+            rows,
+            before_rows + 1,
+            "插入行后应多一行（tail 保留）：{:?}",
+            view.read_with(cx, |v, _| v.text())
         );
-        assert!(
-            cx.debug_bounds("live-table-resize-panel").is_some(),
-            "步进后弹层保持展开"
-        );
-        let pb = cx
-            .debug_bounds("live-table-resize-row-minus")
-            .expect("行 − 按钮 bounds");
-        cx.simulate_click(pb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert_eq!(
-            view.read_with(cx, |v, _| v.buffer.line_count()),
-            rows_before,
-            "行步进器 −1 应删掉刚加的行"
-        );
-
-        // 3) 列步进器：+1 → 列数 +1；−1 → 回到原样。
-        let counts = |v: &LiveMarkdownView| -> (usize, usize) {
-            let lines = v.buffer.lines().to_vec();
-            let cur = v.buffer.cursor();
-            let Some(block) = t::table_block_range(&lines, cur.line) else {
-                return (0, 0);
-            };
-            (
-                t::table_data_rows(&lines, block).len(),
-                t::table_col_count(&lines, block),
-            )
-        };
-        let (_, c0) = view.read_with(cx, |v, _| counts(v));
-        let pb = cx
-            .debug_bounds("live-table-resize-col-plus")
-            .expect("列 + 按钮 bounds");
-        cx.simulate_click(pb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let (_, c1) = view.read_with(cx, |v, _| counts(v));
-        assert_eq!(c1, c0 + 1, "列步进器 +1 应新增一列");
-        let pb = cx
-            .debug_bounds("live-table-resize-col-minus")
-            .expect("列 − 按钮 bounds");
-        cx.simulate_click(pb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let (_, c2) = view.read_with(cx, |v, _| counts(v));
-        assert_eq!(c2, c0, "列步进器 −1 应删掉刚加的列");
-
-        // 4) 上限由 `set_*_count` 夹紧（行 ≤99、列 ≤40）：直接顶到上限后，
-        // 再点 + 也不再变化（spec #14：99 行 / 40 列）。
+        // Insert column to the right of the active column (col 0 -> col 1).
         view.update(cx, |v, cx| {
-            v.run_table_op(cx, |m| t::set_row_count(m, 500));
-        });
-        cx.run_until_parked();
-        let (r, _) = view.read_with(cx, |v, _| counts(v));
-        assert_eq!(r, 99, "行数上限 99");
-        let pb = cx
-            .debug_bounds("live-table-resize-row-plus")
-            .expect("行 + 按钮 bounds");
-        cx.simulate_click(pb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let (r, _) = view.read_with(cx, |v, _| counts(v));
-        assert_eq!(r, 99, "顶到 99 行后再点 + 应无变化");
-        view.update(cx, |v, cx| {
-            v.run_table_op(cx, |m| t::set_row_count(m, 3));
-        });
-        cx.run_until_parked();
-        view.update(cx, |v, cx| {
-            v.run_table_op(cx, |m| t::set_col_count(m, 500));
-        });
-        cx.run_until_parked();
-        let (_, c) = view.read_with(cx, |v, _| counts(v));
-        assert_eq!(c, 40, "列数上限 40");
-        let pb = cx
-            .debug_bounds("live-table-resize-col-plus")
-            .expect("列 + 按钮 bounds");
-        cx.simulate_click(pb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let (_, c) = view.read_with(cx, |v, _| counts(v));
-        assert_eq!(c, 40, "顶到 40 列后再点 + 应无变化");
-        view.update(cx, |v, cx| {
-            v.run_table_op(cx, |m| t::set_col_count(m, 2));
-        });
-        cx.run_until_parked();
-
-        // 5) 光标一动（↓）→ 弹层收起。
-        cx.simulate_keystrokes("down");
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("live-table-resize-panel").is_none(),
-            "光标移动后弹层应收起"
-        );
-
-        // 6) 行把手点击 → 光标落到本行首格内容起点（`| 1 …` → col 2）。
-        view.update(cx, |v, cx| {
-            v.edit(cx, |m| m.move_to(2, 6, false));
+            v.edit(cx, |m| m.move_to(2, 2, false));
             v.after_move(cx);
         });
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let gb = cx
-            .debug_bounds("live-table-row-gutter-2")
-            .expect("行把手 bounds");
-        cx.simulate_click(gb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        let c = view.read_with(cx, |v, _| v.buffer.cursor());
-        assert_eq!((c.line, c.col), (2, 2), "行把手点击 = 本行首格内容起点");
-
-        // 7) More▾ → 手动打开表格菜单（与右键菜单共用条目），光标不动；
-        //    Esc 关闭。
-        let mb = cx
-            .debug_bounds("live-table-toolbar-more")
-            .expect("More▾ 按钮 bounds");
-        cx.simulate_click(mb.center(), gpui::Modifiers::none());
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        assert!(
-            view.read_with(cx, |v, _| v.table_menu.is_some()),
-            "More▾ 应打开表格菜单"
-        );
-        let c = view.read_with(cx, |v, _| v.buffer.cursor());
-        assert_eq!((c.line, c.col), (2, 2), "点 More▾ 不得挪动光标");
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        assert!(
-            view.read_with(cx, |v, _| v.table_menu.is_none()),
-            "Esc 应关闭菜单"
-        );
-        // 关闭后焦点还回编辑器（否则焦点悬空在菜单句柄上，键入失联）。
-        let view_focus = view.read_with(cx, |v, _| v.focus_handle());
-        cx.update(|window, _cx| {
-            assert!(view_focus.is_focused(window), "菜单关闭后焦点应还给编辑器");
+        view.update(cx, |v, cx| {
+            v.run_table_tool("column", cx);
         });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| split_table_row(v.buffer.line(0).unwrap()).len()),
+            3,
+            "插入列后表头应为 3 列：{:?}",
+            view.read_with(cx, |v, _| v.text())
+        );
+        // Alignment button writes Winc-style colon marks.
+        view.update(cx, |v, cx| {
+            v.edit(cx, |m| m.move_to(2, 2, false));
+            v.after_move(cx);
+        });
+        view.update(cx, |v, cx| {
+            v.run_table_tool("center", cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.buffer.line(1).unwrap().contains(":--")),
+            "居中应写成 Winc 对齐标记：{:?}",
+            view.read_with(cx, |v, _| v.text())
+        );
+        // Clicking the row button should also work through the real hitbox.
+        let btn = cx.debug_bounds("live-table-toolbar-row").expect("row 按钮");
+        let before = view.read_with(cx, |v, _| v.buffer.line_count());
+        cx.simulate_click(btn.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.buffer.line_count()),
+            before + 1,
+            "点击工具栏插入行应生效"
+        );
     }
 
     /// 表格里方向键不应把光标停在管道或格间空格上（Typora 语义：只有格
@@ -14657,6 +14001,75 @@ mod live_caret_animation_tests {
             }
             other => panic!("两侧都应有四边形: {other:?}"),
         }
+    }
+
+    /// md 编辑器 Normal 模式的块状光标宽度：英文按字形实际宽、中文按全角宽，
+    /// 不再统一被 0.6×行高的过宽估算值撑大。
+    #[gpui::test]
+    fn block_caret_width_tracks_actual_glyph_width(cx: &mut gpui::TestAppContext) {
+        let (_view, mut vc) = setup_with(cx, SAMPLE);
+        tick(&mut vc);
+        vc.update(|window, cx| {
+            let style = MarkdownStyle::themed(window, cx);
+            let base = &style.base_text_style;
+            let font_size = base.font_size.to_pixels(window.rem_size());
+            let caret_h = base
+                .line_height
+                .to_pixels(font_size.into(), window.rem_size());
+            let (i_w, _) = LiveMarkdownView::caret_block_for(
+                CursorShape::Block,
+                Some('i'),
+                base,
+                font_size,
+                caret_h,
+                window,
+                cx,
+            );
+            let (wide_w, _) = LiveMarkdownView::caret_block_for(
+                CursorShape::Block,
+                Some('W'),
+                base,
+                font_size,
+                caret_h,
+                window,
+                cx,
+            );
+            let (cjk_w, _) = LiveMarkdownView::caret_block_for(
+                CursorShape::Block,
+                Some('中'),
+                base,
+                font_size,
+                caret_h,
+                window,
+                cx,
+            );
+            let (eol_w, _) = LiveMarkdownView::caret_block_for(
+                CursorShape::Block,
+                None,
+                base,
+                font_size,
+                caret_h,
+                window,
+                cx,
+            );
+            assert!(
+                f32::from(i_w) < f32::from(caret_h) * 0.6,
+                "窄英文字母块宽应贴合实际字形（旧实现至少为 0.6×行高）: i={i_w:?} h={caret_h:?}"
+            );
+            assert!(
+                f32::from(cjk_w) > f32::from(i_w),
+                "中文块宽应明显大于窄英文字母: cjk={cjk_w:?} i={i_w:?}"
+            );
+            assert!(
+                f32::from(wide_w) >= f32::from(i_w),
+                "宽英文字母块宽不应小于窄英文字母: wide={wide_w:?} i={i_w:?}"
+            );
+            assert!(
+                f32::from(cjk_w) >= f32::from(wide_w),
+                "中文全角块宽不应小于英文单字块宽: cjk={cjk_w:?} wide={wide_w:?}"
+            );
+            assert!(f32::from(eol_w) > 0.0, "行尾仍按一格宽绘制");
+        });
     }
 }
 
@@ -16751,10 +16164,7 @@ mod live_ime_tests {
             });
         });
         let line0 = view.read_with(cx, |v, _| v.buffer.line(0).unwrap().to_string());
-        assert!(
-            line0.len() > "| a | b |".len(),
-            "提交后应恢复自动重排：{line0:?}"
-        );
+        assert_eq!(line0, "| a | b |", "提交后仍是 Winc 原始表格（无自动重排）");
         let line2 = view.read_with(cx, |v, _| v.buffer.line(2).unwrap().to_string());
         assert!(line2.contains('你'), "提交文本应在格内：{line2:?}");
     }
@@ -16897,9 +16307,7 @@ mod live_table_regression_tests {
             v.edit(cx, |m| m.move_to(3, 4, false));
             v.after_move(cx);
         });
-        view.update(cx, |v, cx| {
-            v.run_table_menu_op(TableMenuOp::DeleteColumn, cx)
-        });
+        view.update(cx, |v, cx| v.run_table_tool("delete-column", cx));
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert_eq!(
@@ -16926,7 +16334,7 @@ mod live_table_regression_tests {
             v.edit(cx, |m| m.move_to(2, 4, false));
             v.after_move(cx);
         });
-        view.update(cx, |v, cx| v.run_table_menu_op(TableMenuOp::DeleteRow, cx));
+        view.update(cx, |v, cx| v.run_table_tool("delete-row", cx));
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert_eq!(
@@ -17677,9 +17085,7 @@ mod incremental_plan_tests {
 #[cfg(test)]
 mod hscroll_and_wide_tests {
     use super::*;
-    use crate::editor::markdown_live::scrollbar::{
-        TRACK_INSET, scroll_for_drag, table_natural_width, thumb_metrics,
-    };
+    use crate::editor::markdown_live::scrollbar::{TRACK_INSET, scroll_for_drag, thumb_metrics};
     use gpui::{point, size};
 
     struct Host(gpui::Entity<LiveMarkdownView>);
@@ -17780,15 +17186,6 @@ mod hscroll_and_wide_tests {
         );
     }
 
-    /// 表格自然宽度下界随列数增长（列多 → 下界大 → 更容易触发横向滚动）。
-    #[test]
-    fn table_natural_width_grows_with_columns() {
-        assert!(table_natural_width(1) < table_natural_width(4));
-        assert!(table_natural_width(4) < table_natural_width(12));
-        // 单列也要有可读下界（不是 0）。
-        assert!(f32::from(table_natural_width(1)) >= 96.0);
-    }
-
     /// 窄窗口里的宽表：横向滚动容器存在、可滚（`max_offset.x > 0`），
     /// 且滚动条条带画出来了。
     #[gpui::test]
@@ -17838,59 +17235,78 @@ mod hscroll_and_wide_tests {
         );
     }
 
-    /// 窄栏里的表格在「全宽」后占满编辑器宽度（比窄栏宽）。
+    /// Winc table bleed: a table wider than the 780px reading column expands
+    /// into the side margins (centered) before any horizontal scrolling is
+    /// needed; no per-table "wide" toggle exists.
     #[gpui::test]
     fn wide_toggle_breaks_table_out_of_narrow_column(cx: &mut gpui::TestAppContext) {
         let mut doc = String::from("|");
-        for c in 0..6 {
-            doc.push_str(&format!(" 列{c} |"));
+        for _ in 0..6 {
+            doc.push_str(&format!(" {} |", "x".repeat(25)));
         }
         doc.push_str("\n|");
         for _ in 0..6 {
-            doc.push_str("---|");
+            doc.push_str(" --- |");
         }
         doc.push_str("\n|");
         for c in 0..6 {
             doc.push_str(&format!(" v{c} |"));
         }
         doc.push_str("\n\ntail\n");
-        let (view, mut vc) = setup(cx, size(px(1400.), px(600.)), &doc);
+        let (_view, mut vc) = setup(cx, size(px(1400.), px(600.)), &doc);
         for _ in 0..2 {
             vc.refresh().unwrap();
             vc.run_until_parked();
         }
-        let narrow = vc.debug_bounds("live-table-outer").expect("表格应渲染");
-        // 窄栏 = 780 - px_8(32) 两侧 = 716 内容宽。
+        let table = vc.debug_bounds("live-table-outer").expect("表格应渲染");
         assert!(
-            f32::from(narrow.size.width) <= 720.0,
-            "默认应落在 780px 阅读窄栏里，实际 {narrow:?}"
+            f32::from(table.size.width) > 780.0,
+            "宽表应占用两侧留白、明显宽于 780 窄栏，实际 {table:?}"
         );
-        // 切「全宽」：直接调状态（等价于点按钮），再断言宽度撑开。
-        view.update(&mut vc, |v, cx| v.toggle_wide_block(0, cx));
-        for _ in 0..2 {
+        assert!(
+            f32::from(table.size.width) <= 1336.0,
+            "表格最多占满可用宽度（1400 − 64），实际 {table:?}"
+        );
+        let center = f32::from(table.origin.x) + f32::from(table.size.width) / 2.0;
+        assert!(
+            (center - 700.0).abs() < 2.0,
+            "占用两侧留白时应以阅读栏为中心，实际中心 {center}"
+        );
+        assert!(
+            vc.debug_bounds("live-table-toolbar-wide").is_none(),
+            "不得再有按块全宽按钮"
+        );
+    }
+
+    /// 回归：短内容不应在列内换行（中文两字 / 英文单词都保持单行），
+    /// 列宽按自然宽度撑开而不是被压成很窄。
+    #[gpui::test]
+    fn short_table_cells_do_not_wrap(cx: &mut gpui::TestAppContext) {
+        let doc = "| 姓名 | 年龄 | 城市 |\n| --- | --- | --- |\n| Alice | 30 | 北京 |\n| Bob | 25 | 上海 |\n";
+        let (view, mut vc) = setup(cx, size(px(900.), px(600.)), doc);
+        for _ in 0..3 {
             vc.refresh().unwrap();
             vc.run_until_parked();
         }
-        let wide = vc.debug_bounds("live-table-outer").expect("表格应仍在");
+        let outer = vc.debug_bounds("live-table-outer").expect("table");
         assert!(
-            f32::from(wide.size.width) > 1000.0,
-            "「全宽」后表格应占满 1400px 窗口（含边距），实际 {wide:?}"
+            f32::from(outer.size.width) >= 140.0,
+            "自然宽度表格不应被压窄: {outer:?}"
         );
-        assert!(
-            f32::from(wide.size.width) > f32::from(narrow.size.width) + 200.0,
-            "全宽应显著宽于窄栏：{narrow:?} → {wide:?}"
-        );
-        // 再点一次还原。
-        view.update(&mut vc, |v, cx| v.toggle_wide_block(0, cx));
-        for _ in 0..2 {
-            vc.refresh().unwrap();
-            vc.run_until_parked();
-        }
-        let back = vc.debug_bounds("live-table-outer").expect("表格应仍在");
-        assert!(
-            f32::from(back.size.width) <= 720.0,
-            "取消全宽应回到窄栏，实际 {back:?}"
-        );
+        view.read_with(&vc, |v, _| {
+            let mut keys: Vec<_> = v.cell_hits.keys().copied().collect();
+            keys.sort_unstable();
+            for key in keys {
+                let hit = &v.cell_hits[&key];
+                assert!(
+                    !hit.layout.wrapped_text().contains('\n'),
+                    "表格单元格 {:?} 不应换行: {:?} / bounds={:?}",
+                    key,
+                    hit.layout.wrapped_text(),
+                    hit.text_bounds
+                );
+            }
+        });
     }
 
     /// 状态条「全宽」按钮：整个文档脱离 780px 窄栏（含正文段落），
@@ -17962,13 +17378,12 @@ mod hscroll_and_wide_tests {
         );
     }
 
-    /// 文档级全宽时，逐块「全宽」按钮（表格工具栏 / mermaid 卡片）隐藏 ——
-    /// 已全宽，单块按钮没有可切换的效果；切回标宽后按钮恢复，按块状态保留。
+    /// Cursor in a table always shows the compact Winc toolbar (and never a
+    /// per-block wide button), in both normal and full-width document modes.
     #[gpui::test]
     fn doc_wide_hides_per_block_wide_button(cx: &mut gpui::TestAppContext) {
         let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n\ntail\n";
         let (view, mut vc) = setup(cx, size(px(1200.), px(600.)), doc);
-        // 光标进表 → 工具栏出现（含「全宽」按钮）。
         view.update(&mut vc, |v, cx| {
             v.edit(cx, |m| m.move_to(2, 2, false));
             v.after_move(cx);
@@ -17978,11 +17393,13 @@ mod hscroll_and_wide_tests {
             vc.run_until_parked();
         }
         assert!(
-            vc.debug_bounds("live-table-toolbar-wide").is_some(),
-            "setup：标宽时表格工具栏的「全宽」按钮应在"
+            vc.debug_bounds("live-table-toolbar").is_some(),
+            "光标在表内应显示 Winc 工具栏"
         );
-        // 先置位按块全宽：切到文档全宽再切回来，状态必须保留。
-        view.update(&mut vc, |v, cx| v.toggle_wide_block(0, cx));
+        assert!(
+            vc.debug_bounds("live-table-toolbar-wide").is_none(),
+            "Winc 工具栏没有全宽按钮"
+        );
         view.update(&mut vc, |v, cx| v.toggle_wide_doc(cx));
         for _ in 0..2 {
             vc.refresh().unwrap();
@@ -17990,20 +17407,7 @@ mod hscroll_and_wide_tests {
         }
         assert!(
             vc.debug_bounds("live-table-toolbar-wide").is_none(),
-            "文档全宽时按块「全宽」按钮应隐藏"
-        );
-        view.update(&mut vc, |v, cx| v.toggle_wide_doc(cx));
-        for _ in 0..2 {
-            vc.refresh().unwrap();
-            vc.run_until_parked();
-        }
-        assert!(
-            vc.debug_bounds("live-table-toolbar-wide").is_some(),
-            "切回标宽后按钮应恢复"
-        );
-        assert!(
-            view.read_with(&vc, |v, _| v.is_wide_block(0)),
-            "切回标宽后按块全宽状态应保留"
+            "文档全宽时也没有按块全宽按钮"
         );
     }
 
@@ -18782,60 +18186,6 @@ mod hscroll_and_wide_tests {
         );
     }
 
-    /// 点击表格工具栏的「全宽」按钮：走真实点击链路（不是直接调状态），
-    /// 并且再点一次能还原。
-    #[gpui::test]
-    fn clicking_table_wide_button_toggles_full_width(cx: &mut gpui::TestAppContext) {
-        let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n\ntail\n";
-        let (view, mut vc) = setup(cx, size(px(1200.), px(600.)), doc);
-        // 光标进表 → 工具栏出现。
-        view.update(&mut vc, |v, cx| {
-            v.edit(cx, |m| m.move_to(2, 2, false));
-            v.after_move(cx);
-        });
-        for _ in 0..2 {
-            vc.refresh().unwrap();
-            vc.run_until_parked();
-        }
-        let btn = vc
-            .debug_bounds("live-table-toolbar-wide")
-            .expect("「全宽」按钮应随工具栏出现");
-        let before = vc.debug_bounds("live-table-outer").expect("表格");
-        vc.simulate_click(btn.center(), gpui::Modifiers::none());
-        for _ in 0..2 {
-            vc.refresh().unwrap();
-            vc.run_until_parked();
-        }
-        // 表格的块 id 是**块首行**（0），不是光标所在行。
-        assert!(
-            view.read_with(&vc, |v, _| v.is_wide_block(0)),
-            "点击「全宽」按钮应置位该表格块的全宽状态"
-        );
-        let after = vc.debug_bounds("live-table-outer").expect("表格");
-        assert!(
-            f32::from(after.size.width) > f32::from(before.size.width) + 200.0,
-            "点击后表格应明显变宽：{before:?} → {after:?}"
-        );
-        // 再点一次还原。
-        let btn = vc
-            .debug_bounds("live-table-toolbar-wide")
-            .expect("按钮仍在");
-        vc.simulate_click(btn.center(), gpui::Modifiers::none());
-        for _ in 0..2 {
-            vc.refresh().unwrap();
-            vc.run_until_parked();
-        }
-        assert!(
-            !view.read_with(&vc, |v, _| v.is_wide_block(0)),
-            "再点一次应取消全宽"
-        );
-        let back = vc.debug_bounds("live-table-outer").expect("表格");
-        assert!(
-            f32::from(back.size.width) < f32::from(after.size.width) - 200.0,
-            "取消后应回到窄栏：{after:?} → {back:?}"
-        );
-    }
-
     /// 横向滚轮（触控板双指左右滑）能滚宽表。
     ///
     /// 「纵向滚轮不被表格截胡」由 `table_scroll_container_is_x_only` 覆盖。
@@ -19020,11 +18370,7 @@ mod links_and_footnotes_tests {
     #[test]
     fn readme_header_plans_as_five_html_groups() {
         let readme = include_str!("../../../README.md");
-        let text = readme
-            .lines()
-            .take(23)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = readme.lines().take(23).collect::<Vec<_>>().join("\n");
         let lines = lines_from_text(&text);
         let rows: Vec<Rc<PlannedRow>> = plan_document(&lines, Reveal::default())
             .into_iter()
@@ -19068,7 +18414,10 @@ mod links_and_footnotes_tests {
 
         // 块 2：居中 H1。
         let HBlock::Heading {
-            level, align, inlines, ..
+            level,
+            align,
+            inlines,
+            ..
         } = &docs[1].blocks[0]
         else {
             panic!("block 2 not heading");
@@ -19114,7 +18463,11 @@ mod links_and_footnotes_tests {
         assert_eq!(images[1].alt, "Rust 1.95+");
         assert_eq!(images[2].alt, "GPUI");
         assert_eq!(images[3].alt, "macOS | Linux | Windows");
-        assert!(images.iter().all(|i| i.width.is_none() && i.height.is_none()));
+        assert!(
+            images
+                .iter()
+                .all(|i| i.width.is_none() && i.height.is_none())
+        );
 
         // 块 5：100% 宽截图。
         let HBlock::Paragraph { align, inlines, .. } = &docs[4].blocks[0] else {
@@ -19139,10 +18492,7 @@ mod links_and_footnotes_tests {
         let outline = outline_entries(&rows);
         assert_eq!(
             outline,
-            vec![
-                (0, 1, "DeepTerm".to_string()),
-                (2, 2, "简介".to_string())
-            ]
+            vec![(0, 1, "DeepTerm".to_string()), (2, 2, "简介".to_string())]
         );
     }
 
@@ -19182,18 +18532,17 @@ mod links_and_footnotes_tests {
         }
         let idxs = fm.expect("front matter group");
         assert_eq!(idxs.len(), 4);
-        assert!(idxs.iter().all(|pi| matches!(rows[*pi].block, Block::FrontMatter)));
+        assert!(
+            idxs.iter()
+                .all(|pi| matches!(rows[*pi].block, Block::FrontMatter))
+        );
     }
 
     #[gpui::test]
     fn frontmatter_and_toc_render_without_panicking(cx: &mut gpui::TestAppContext) {
         struct Host(gpui::Entity<LiveMarkdownView>);
         impl gpui::Render for Host {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut Context<Self>,
-            ) -> impl gpui::IntoElement {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
                 self.0.clone()
             }
         }
@@ -19235,11 +18584,7 @@ mod links_and_footnotes_tests {
     fn readme_header_renders_html_without_panicking(cx: &mut gpui::TestAppContext) {
         struct Host(gpui::Entity<LiveMarkdownView>);
         impl gpui::Render for Host {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut Context<Self>,
-            ) -> impl gpui::IntoElement {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
                 self.0.clone()
             }
         }
@@ -19264,11 +18609,7 @@ mod links_and_footnotes_tests {
     fn jumps_to_html_anchor_and_heading(cx: &mut gpui::TestAppContext) {
         struct Host(gpui::Entity<LiveMarkdownView>);
         impl gpui::Render for Host {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut Context<Self>,
-            ) -> impl gpui::IntoElement {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
                 self.0.clone()
             }
         }
@@ -19297,11 +18638,7 @@ mod links_and_footnotes_tests {
     fn jumps_move_cursor_to_anchors_and_footnotes(cx: &mut gpui::TestAppContext) {
         struct Host(gpui::Entity<LiveMarkdownView>);
         impl gpui::Render for Host {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut Context<Self>,
-            ) -> impl gpui::IntoElement {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
                 self.0.clone()
             }
         }
@@ -19335,11 +18672,7 @@ mod links_and_footnotes_tests {
     fn footnote_summary_card_renders_and_hides_in_source_mode(cx: &mut gpui::TestAppContext) {
         struct Host(gpui::Entity<LiveMarkdownView>);
         impl gpui::Render for Host {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut Context<Self>,
-            ) -> impl gpui::IntoElement {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
                 self.0.clone()
             }
         }
@@ -19392,7 +18725,10 @@ mod format_and_smart_paste_tests {
     fn open<'a>(
         cx: &'a mut gpui::TestAppContext,
         doc: &str,
-    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+    ) -> (
+        gpui::Entity<LiveMarkdownView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
         cx.update(|cx| {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
@@ -19473,7 +18809,7 @@ mod format_and_smart_paste_tests {
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |v, _| v.buffer.text()),
-            "| Name  | Age  |\n| ----- | ---- |\n| Alice | 30   |\n"
+            "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n"
         );
     }
 }
@@ -19492,7 +18828,10 @@ mod code_card_tools_tests {
     fn open<'a>(
         cx: &'a mut gpui::TestAppContext,
         doc: &str,
-    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+    ) -> (
+        gpui::Entity<LiveMarkdownView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
         cx.update(|cx| {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
@@ -19507,7 +18846,9 @@ mod code_card_tools_tests {
 
     #[gpui::test]
     fn code_wrap_and_line_numbers_toggle(cx: &mut gpui::TestAppContext) {
-        let long = "let value = some_function(alpha, beta, gamma, delta, epsilon, zeta, eta, theta); ".repeat(3);
+        let long =
+            "let value = some_function(alpha, beta, gamma, delta, epsilon, zeta, eta, theta); "
+                .repeat(3);
         let doc = format!("```rust\n{long}\n{long}\n```\n");
         let (view, cx) = open(cx, &doc);
         let before = cx.debug_bounds("live-code-inner").expect("code card");
@@ -19537,10 +18878,8 @@ mod code_card_tools_tests {
             v.toggle_code_wrap(0, cx);
             v.toggle_code_line_numbers(0, cx);
         });
-        assert!(
-            !view.read_with(&*cx, |v, _| v.code_wrap_blocks.contains(&0)
-                || v.code_line_numbers.contains(&0))
-        );
+        assert!(!view.read_with(&*cx, |v, _| v.code_wrap_blocks.contains(&0)
+            || v.code_line_numbers.contains(&0)));
     }
 
     #[gpui::test]
@@ -19618,7 +18957,10 @@ mod suggest_view_tests {
     fn open<'a>(
         cx: &'a mut gpui::TestAppContext,
         doc: &str,
-    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+    ) -> (
+        gpui::Entity<LiveMarkdownView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
         cx.update(|cx| {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
@@ -19705,7 +19047,10 @@ mod image_resize_view_tests {
     fn open<'a>(
         cx: &'a mut gpui::TestAppContext,
         doc: &str,
-    ) -> (gpui::Entity<LiveMarkdownView>, &'a mut gpui::VisualTestContext) {
+    ) -> (
+        gpui::Entity<LiveMarkdownView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
         cx.update(|cx| {
             crate::theme::init(cx);
             crate::settings::FontState::init(cx);
@@ -19759,7 +19104,10 @@ mod image_resize_view_tests {
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("live-image-resize-preview").is_some());
         assert_eq!(
-            view.read_with(&*cx, |v, _| v.image_resize.as_ref().map(|r| r.width.round() as u32)),
+            view.read_with(&*cx, |v, _| v
+                .image_resize
+                .as_ref()
+                .map(|r| r.width.round() as u32)),
             Some(180)
         );
         view.update(&mut *cx, |v, cx| v.finish_image_resize(cx));
@@ -19841,7 +19189,9 @@ mod live_reveal_stability_tests {
     }
 
     #[gpui::test]
-    fn granular_cursor_reveal_keeps_line_rendered_and_replans_markers(cx: &mut gpui::TestAppContext) {
+    fn granular_cursor_reveal_keeps_line_rendered_and_replans_markers(
+        cx: &mut gpui::TestAppContext,
+    ) {
         const DOC: &str = "see **bold** and [link](https://x.dev) ok\n\ntail\n";
         let (view, mut vc) = setup(cx, DOC);
         let line = DOC.lines().next().unwrap();
@@ -19933,15 +19283,20 @@ mod live_reveal_stability_tests {
             "工具栏应浮在表格上方：toolbar={toolbar:?} table={after:?}"
         );
 
-        // 浮层上面的按钮仍能点中（点击「尺寸」开合弹层）。
-        let resize = vc
-            .debug_bounds("live-table-toolbar-resize")
-            .expect("尺寸按钮");
-        vc.simulate_click(resize.center(), gpui::Modifiers::none());
+        // 浮层上面的按钮仍能点中（Winc 对齐按钮，不再有尺寸弹层）。
+        let align = vc
+            .debug_bounds("live-table-toolbar-align-center")
+            .expect("居中按钮");
+        vc.simulate_click(align.center(), gpui::Modifiers::none());
         settle(&mut vc);
         assert!(
-            vc.debug_bounds("live-table-resize-panel").is_some(),
-            "浮动工具栏按钮应可点击"
+            view.read_with(&vc, |v, _| v.buffer.line(3).unwrap().contains(":---:")),
+            "点击对齐按钮应改写分隔行：{:?}",
+            view.read_with(&vc, |v, _| v.text())
+        );
+        assert!(
+            vc.debug_bounds("live-table-resize-panel").is_none(),
+            "不应再有旧尺寸弹层"
         );
 
         // 光标离开表格：工具栏收起，表格位置仍与初始一致。
@@ -19960,18 +19315,16 @@ mod live_reveal_stability_tests {
 mod vim_markdown_tests {
     use super::*;
     use crate::vim::VimMode;
-    use gpui::{Entity, InputEvent as _, KeyDownEvent, Keystroke, Render, TestAppContext, VisualTestContext};
+    use gpui::{
+        Entity, InputEvent as _, KeyDownEvent, Keystroke, Render, TestAppContext, VisualTestContext,
+    };
 
     struct LiveHost {
         view: Entity<LiveMarkdownView>,
     }
 
     impl Render for LiveHost {
-        fn render(
-            &mut self,
-            _: &mut Window,
-            _: &mut Context<Self>,
-        ) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(self.view.clone())
         }
     }
@@ -20008,9 +19361,7 @@ mod vim_markdown_tests {
     }
 
     fn mode_of(view: &Entity<LiveMarkdownView>, cx: &mut VisualTestContext) -> VimMode {
-        view.read_with(cx, |v, _| {
-            v.vim.as_ref().expect("vim 应已启用").mode
-        })
+        view.read_with(cx, |v, _| v.vim.as_ref().expect("vim 应已启用").mode)
     }
 
     fn cursor_byte(view: &Entity<LiveMarkdownView>, cx: &mut VisualTestContext) -> usize {
@@ -20179,8 +19530,15 @@ mod vim_markdown_tests {
             view.update(cx, |v, cx| v.toggle_vim(window, cx));
         });
         cx.run_until_parked();
-        assert!(view.read_with(cx, |v, _| v.vim.is_none()), "关闭后应清空 vim 状态");
+        assert!(
+            view.read_with(cx, |v, _| v.vim.is_none()),
+            "关闭后应清空 vim 状态"
+        );
         type_text(cx, "Z");
-        assert_eq!(text_of(&view, cx), "Zabc\n", "关闭 vim 后应恢复普通文本输入");
+        assert_eq!(
+            text_of(&view, cx),
+            "Zabc\n",
+            "关闭 vim 后应恢复普通文本输入"
+        );
     }
 }
