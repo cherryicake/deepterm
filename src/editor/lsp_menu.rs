@@ -10,6 +10,7 @@
 //!
 //! ```text
 //! ●  rust-analyzer                ← 标题行，灯 + 名字
+//!    Show Problems                ← 聚合诊断问题标签页
 //!    View Logs                    ← 报文日志标签页
 //!    Restart Server
 //!    Stop Server  /  Start Server
@@ -120,6 +121,13 @@ impl LspMenu {
         // 菜单动作点完即关；日志标签已经在编辑器标签栏里激活。
         cx.emit(DismissEvent);
     }
+
+    fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host
+            .update(cx, |editor, cx| editor.open_problems_tab(window, cx))
+            .ok();
+        cx.emit(DismissEvent);
+    }
 }
 
 impl EventEmitter<DismissEvent> for LspMenu {}
@@ -172,6 +180,11 @@ impl Render for LspMenu {
             .border_color(theme.menu_border)
             .rounded(px(12.0))
             .occlude()
+            .child(
+                MenuItemElement::new("lsp-show-problems")
+                    .child("Show Problems")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_problems(window, cx))),
+            )
             .child(
                 MenuItemElement::new("lsp-view-logs")
                     .child("View Logs")

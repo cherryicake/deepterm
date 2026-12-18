@@ -168,6 +168,8 @@ actions!(
         CompletionCancel,
         /// 文档符号大纲（cmd-shift-o）。
         DocumentSymbols,
+        /// 显示问题标签页（cmd-shift-m）。
+        ShowProblems,
         /// 打开 Code Action 选择菜单（快速修复，cmd-.）。
         CodeAction,
         /// 切换 hover 浮层的键盘接管（vim normal 下的 `K`）。
@@ -261,6 +263,7 @@ pub fn init(cx: &mut App) {
                 Some("EditorPanel"),
                 cx,
             ),
+            crate::keymap::binding("secondary-shift-m", ShowProblems, Some("EditorPanel"), cx),
             crate::keymap::binding("secondary-.", CodeAction, Some("EditorPanel"), cx),
             // 键盘触发 hover 的**非 vim** 快捷键：`alt-h`。
             //
@@ -317,6 +320,8 @@ enum TabContent {
     },
     /// LSP 报文日志标签页（View Logs）：只读输出，占满内容区。
     LspLog(Entity<crate::editor::lsp_log_view::LspLogView>),
+    /// 诊断/问题标签页（Problems）：聚合当前打开标签的诊断。
+    Problems(Entity<crate::editor::problems::ProblemsView>),
 }
 
 impl TabContent {
@@ -351,6 +356,13 @@ impl TabContent {
     fn log(&self) -> Option<&Entity<crate::editor::lsp_log_view::LspLogView>> {
         match self {
             Self::LspLog(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn problems(&self) -> Option<&Entity<crate::editor::problems::ProblemsView>> {
+        match self {
+            Self::Problems(view) => Some(view),
             _ => None,
         }
     }
@@ -409,6 +421,18 @@ impl EditorFile {
 
     fn log(&self) -> Option<&Entity<crate::editor::lsp_log_view::LspLogView>> {
         self.content.log()
+    }
+
+    fn problems(&self) -> Option<&Entity<crate::editor::problems::ProblemsView>> {
+        self.content.problems()
+    }
+
+    /// 这个标签是否承载可诊断的文件内容（日志/问题/图片/diff 不是）。
+    fn supports_diagnostics(&self) -> bool {
+        self.diff().is_none()
+            && self.image().is_none()
+            && self.log().is_none()
+            && self.problems().is_none()
     }
 
     /// 这个标签的语言是否匹配某个服务器 key。
@@ -786,6 +810,8 @@ pub struct Editor {
     /// DismissEvent 回调拿不到 `Window`；与其在回调里 spawn 一个窗口任务，
     /// 不如像 markdown 语言菜单那样留一个标志，由下一帧 `render` 归还焦点。
     code_action_restore_focus: bool,
+    /// 问题标签页快照指纹（`None` = 下次刷新必须重建）。
+    problems_stamp: Option<u64>,
     /// LSP 悬浮提示浮层状态。
     hover: hover::HoverState,
     /// LSP 补全菜单状态。
@@ -1029,6 +1055,7 @@ impl Editor {
             _code_action_menu_subscription: None,
             code_action_menu_position: None,
             code_action_restore_focus: false,
+            problems_stamp: None,
             hover: hover::HoverState::new(),
             completion: completion::CompletionState::new(),
             rename_panel: None,
@@ -1212,8 +1239,8 @@ impl Editor {
     pub fn active_location(&self) -> Option<(PathBuf, Option<SshConnectionConfig>)> {
         let id = self.active_file_id.as_ref()?;
         let file = self.open_files.iter().find(|file| file.id == *id)?;
-        // 日志标签没有磁盘位置。
-        if file.log().is_some() {
+        // 日志/问题标签没有磁盘位置。
+        if file.log().is_some() || file.problems().is_some() {
             return None;
         }
         Some((PathBuf::from(&file.path), file.ssh_config.clone()))
@@ -1227,9 +1254,9 @@ impl Editor {
     pub fn get_open_files_info(&self, cx: &App) -> Vec<EditorOpenFileInfo> {
         self.open_files
             .iter()
-            // 日志标签是进程内的临时输出页：不随文件树状态持久化，切换
-            // 标签页组时自然关闭（日志本身仍在全局日志存储里）。
-            .filter(|f| f.log().is_none())
+            // 日志/问题标签是进程内的临时工具页：不随文件树状态持久化，
+            // 切换标签页组时自然关闭。
+            .filter(|f| f.log().is_none() && f.problems().is_none())
             .map(|f| EditorOpenFileInfo {
                 id: f.id.clone(),
                 path: f.path.clone(),
@@ -1268,6 +1295,7 @@ impl Editor {
                 && file.image().is_none()
                 && file.diff().is_none()
                 && file.log().is_none()
+                && file.problems().is_none()
             {
                 let state = file.editor_state.clone();
                 cached_states.insert(file.id.clone(), state);
@@ -1320,7 +1348,7 @@ impl Editor {
         let active_file_id = self.active_file_id.clone().filter(|id| {
             self.open_files
                 .iter()
-                .any(|f| f.id == *id && f.log().is_none())
+                .any(|f| f.id == *id && f.log().is_none() && f.problems().is_none())
         });
 
         // 清空编辑器
@@ -1655,6 +1683,7 @@ impl Editor {
                             this.sync_tab_modified(&observe_tab_id, dirty, cx);
                         }
                     }
+                    this.refresh_problems_view(cx);
                     cx.notify();
                 }),
             );
@@ -2179,7 +2208,7 @@ impl Editor {
         // 才能定位到 watch 引用计数（同一编辑器可打开多台主机的文件）。
         let mut paths: Vec<(PathBuf, Option<crate::ssh::SshConnectionConfig>)> = Vec::new();
         for f in &self.open_files {
-            if f.log().is_some() {
+            if f.log().is_some() || f.problems().is_some() {
                 continue;
             }
             let path = PathBuf::from(&f.path);
@@ -2210,6 +2239,7 @@ impl Editor {
         self._code_action_menu_subscription = None;
         self.code_action_menu_position = None;
         self.code_action_restore_focus = false;
+        self.problems_stamp = None;
         self.preview_file_id = None;
         self.loading_gens.clear();
         self.editor_state_subscriptions.clear();
@@ -2662,8 +2692,8 @@ impl Editor {
         else {
             return Err("当前文件不存在".into());
         };
-        if self.open_files[index].log().is_some() {
-            return Err("日志标签没有可重新加载的文件".into());
+        if self.open_files[index].log().is_some() || self.open_files[index].problems().is_some() {
+            return Err("该标签没有可重新加载的文件".into());
         }
         if !force && self.file_is_dirty(&self.open_files[index], cx) {
             return Err("有未保存的修改，使用 :e! 强制重新加载".into());
@@ -4770,7 +4800,11 @@ impl Editor {
             .iter()
             .find(|f| f.path == want)
             .filter(|f| {
-                f.diff().is_none() && f.image().is_none() && f.live().is_none() && f.log().is_none()
+                f.diff().is_none()
+                    && f.image().is_none()
+                    && f.live().is_none()
+                    && f.log().is_none()
+                    && f.problems().is_none()
             })
             .is_some_and(|f| f.editor_state.read(cx).focus_handle.is_focused(window))
     }
@@ -4808,6 +4842,7 @@ impl Editor {
             || file.image().is_some()
             || file.live().is_some()
             || file.log().is_some()
+            || file.problems().is_some()
         {
             return None;
         }
@@ -4909,7 +4944,10 @@ impl Editor {
             return;
         };
         if let Some(file) = self.open_files.iter().find(|f| f.id == tab_id)
-            && (file.image().is_some() || file.diff().is_some() || file.log().is_some())
+            && (file.image().is_some()
+                || file.diff().is_some()
+                || file.log().is_some()
+                || file.problems().is_some())
         {
             return;
         }
@@ -5085,7 +5123,7 @@ impl Editor {
     /// `Failed`……），那些是「用户已授权的操作」的结果，不该被这里抹掉。
     fn reconcile_lsp_placeholder(&mut self, cx: &mut Context<Self>) {
         for file in &self.open_files {
-            if file.log().is_some() {
+            if file.log().is_some() || file.problems().is_some() {
                 continue;
             }
             let (language, is_placeholder) = {
@@ -5263,6 +5301,214 @@ impl Editor {
         cx.notify();
     }
 
+    /// 打开（或切到）问题标签页。
+    ///
+    /// 与日志标签一样，这是进程内的临时工具页：不持久化到文件树状态，
+    /// 不接 LSP，也不参与保存/脏检查。
+    pub(crate) fn open_problems_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::editor::problems::{PROBLEMS_TAB_ID, ProblemsView};
+
+        if self
+            .open_files
+            .iter()
+            .any(|f| f.id.as_ref() == PROBLEMS_TAB_ID)
+        {
+            self.switch_to_file(PROBLEMS_TAB_ID, cx);
+            return;
+        }
+
+        let snapshot = self.collect_problems_snapshot(cx);
+        let stamp = self.problems_stamp(cx);
+        let host = cx.entity().downgrade();
+        let view = cx.new(|cx| ProblemsView::new(host, snapshot, cx));
+        let editor_state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).multi_line(true);
+            state.disabled = true;
+            state
+        });
+
+        if self.open_files.is_empty() {
+            self.begin_open_animation();
+        }
+        self.open_files.push(EditorFile {
+            id: PROBLEMS_TAB_ID.into(),
+            path: PROBLEMS_TAB_ID.to_string(),
+            label: "问题".into(),
+            ssh_config: None,
+            editor_state,
+            original_content: String::new(),
+            encoding: FileEncoding::Utf8,
+            read_only: true,
+            pending_reload: false,
+            reload_prompt_pending: false,
+            is_loading: false,
+            saving: false,
+            close_prompt_pending: false,
+            last_checked_text_version: 0,
+            dirty: false,
+            content: TabContent::Problems(view),
+            lsp: None,
+        });
+        self.tab_bar.update(cx, |tab_bar, cx| {
+            tab_bar.add_tab(
+                TabItem::new(PROBLEMS_TAB_ID, "问题").with_icon(Some(Icon::Warning)),
+                cx,
+            );
+        });
+        self.problems_stamp = Some(stamp);
+        self.switch_to_file(PROBLEMS_TAB_ID, cx);
+        cx.notify();
+    }
+
+    /// 低成本探测问题快照是否可能变化：只看各文件诊断集合的变更代数。
+    ///
+    /// 光标移动同样会触发 InputState 观察者，但没有新诊断时代数不变，
+    /// 因此这里直接返回相同指纹，跳过全量快照重建与 ProblemsView 重绘。
+    fn problems_stamp(&self, cx: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for file in &self.open_files {
+            if !file.supports_diagnostics() {
+                continue;
+            }
+            let generation = file
+                .editor_state
+                .read(cx)
+                .diagnostics()
+                .map(|set| set.generation())
+                .unwrap_or(0);
+            if generation == 0 {
+                continue;
+            }
+            file.id.hash(&mut hasher);
+            file.path.hash(&mut hasher);
+            file.label.hash(&mut hasher);
+            generation.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// 聚合当前所有可诊断标签的 `DiagnosticSet`。
+    fn collect_problems_snapshot(&self, cx: &App) -> crate::editor::problems::ProblemsSnapshot {
+        use crate::components::input::RopeExt as _;
+        use crate::editor::problems::{ProblemEntry, ProblemGroup, ProblemsSnapshot};
+        use crate::editor::syntax::DiagnosticSeverity;
+
+        let mut snapshot = ProblemsSnapshot::default();
+        for file in &self.open_files {
+            if !file.supports_diagnostics() {
+                continue;
+            }
+            let state = file.editor_state.read(cx);
+            let Some(diagnostics) = state.diagnostics() else {
+                continue;
+            };
+            if diagnostics.is_empty() {
+                continue;
+            }
+            let text = state.text();
+            let mut entries = Vec::with_capacity(diagnostics.len());
+            for diagnostic in diagnostics.items() {
+                let position = text.offset_to_position(diagnostic.range.start.min(text.len()));
+                match diagnostic.severity {
+                    DiagnosticSeverity::Error => snapshot.errors += 1,
+                    DiagnosticSeverity::Warning => snapshot.warnings += 1,
+                    DiagnosticSeverity::Info => snapshot.infos += 1,
+                    DiagnosticSeverity::Hint => snapshot.hints += 1,
+                }
+                entries.push(ProblemEntry {
+                    tab_id: file.id.clone(),
+                    range: diagnostic.range.clone(),
+                    line: position.line as usize,
+                    column: position.character as usize,
+                    severity: diagnostic.severity,
+                    message: diagnostic.message.clone(),
+                    source: diagnostic.source.clone(),
+                });
+            }
+            entries.sort_by(|a, b| {
+                b.severity
+                    .cmp(&a.severity)
+                    .then(a.range.start.cmp(&b.range.start))
+                    .then(a.range.end.cmp(&b.range.end))
+            });
+            snapshot.groups.push(ProblemGroup {
+                tab_id: file.id.clone(),
+                label: file.label.clone(),
+                path: file.path.clone(),
+                entries,
+            });
+        }
+        snapshot
+    }
+
+    /// 有问题标签开着时，把最新快照推给它；没变化就直接跳过。
+    fn refresh_problems_view(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.open_files.iter().find_map(|f| f.problems().cloned()) else {
+            self.problems_stamp = None;
+            return;
+        };
+        let stamp = self.problems_stamp(cx);
+        if self.problems_stamp == Some(stamp) {
+            return;
+        }
+        let snapshot = self.collect_problems_snapshot(cx);
+        view.update(cx, |view, cx| view.set_snapshot(snapshot, cx));
+        self.problems_stamp = Some(stamp);
+    }
+
+    /// 点击问题行：切到目标文件、选中诊断区间并把焦点交给编辑器。
+    pub(crate) fn open_problem_entry(
+        &mut self,
+        tab_id: &str,
+        range: &std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::components::input::RopeExt as _;
+
+        let Some(file) = self.open_files.iter().find(|f| f.id.as_ref() == tab_id) else {
+            return;
+        };
+        // live Markdown 的真实内容在 LiveMarkdownView 里，走既有的行跳转。
+        if file.live().is_some() {
+            let (line, column) = {
+                let state = file.editor_state.read(cx);
+                let text = state.text();
+                let position = text.offset_to_position(range.start.min(text.len()));
+                (position.line + 1, Some(position.character + 1))
+            };
+            self.jump_to_line_col(tab_id, line, column, window, cx);
+            return;
+        }
+        if file.is_loading
+            || file.diff().is_some()
+            || file.image().is_some()
+            || file.log().is_some()
+            || file.problems().is_some()
+        {
+            self.switch_to_file(tab_id, cx);
+            return;
+        }
+
+        let editor_state = file.editor_state.clone();
+        let (start, end) = {
+            let state = editor_state.read(cx);
+            let len = state.text().len();
+            let start = range.start.min(len);
+            let end = range.end.min(len).max(start);
+            (start, end)
+        };
+        editor_state.update(cx, |state, cx| {
+            state.selected_range = (start..end).into();
+            state.scroll_to_center(start, cx);
+            cx.notify();
+        });
+        self.switch_to_file(tab_id, cx);
+        self.focus_editor_tab(tab_id, window, cx);
+    }
+
     /// 找出所有「属于这个服务器 key」的标签。
     ///
     /// 判定用 `language` + 项目根一致：进程的唯一标识就是
@@ -5280,8 +5526,8 @@ impl Editor {
         self.open_files
             .iter()
             .filter(|f| {
-                // 日志标签没有文档、不接 LSP 会话。
-                if f.log().is_some() {
+                // 日志/问题标签没有文档、不接 LSP 会话。
+                if f.log().is_some() || f.problems().is_some() {
                     return false;
                 }
                 // 归属必须一致：本地标签只归本地 key，远端标签只归同一台主机的 key。
@@ -5921,6 +6167,7 @@ impl Editor {
             .iter()
             .find(|f| {
                 f.log().is_none()
+                    && f.problems().is_none()
                     && f.path == path
                     && match (&f.ssh_config, ssh) {
                         (None, None) => true,
@@ -5948,7 +6195,11 @@ impl Editor {
         // 这几种标签渲染的不是 InputState（diff / 图片 / 实时 md / 日志各有
         // 自己的视图），聚焦一个屏幕上不存在的输入框等于把键盘焦点从界面上
         // 拿走。
-        if file.diff().is_some() || file.image().is_some() || file.log().is_some() {
+        if file.diff().is_some()
+            || file.image().is_some()
+            || file.log().is_some()
+            || file.problems().is_some()
+        {
             return;
         }
         if let Some(live) = file.live().cloned() {
@@ -7318,6 +7569,7 @@ impl Editor {
                         this.completion.hide_in(&state_entity, cx);
                     }
                 }
+                this.refresh_problems_view(cx);
             }),
         );
         }
@@ -7446,6 +7698,7 @@ impl Editor {
         if self.open_files[idx].image().is_some()
             || self.open_files[idx].diff().is_some()
             || self.open_files[idx].log().is_some()
+            || self.open_files[idx].problems().is_some()
         {
             return;
         }
@@ -7671,13 +7924,16 @@ impl Editor {
         self.tab_bar.update(cx, |tab_bar, cx| {
             tab_bar.set_active_tab(id, cx);
         });
+        if id == crate::editor::problems::PROBLEMS_TAB_ID {
+            self.refresh_problems_view(cx);
+        }
         cx.notify();
     }
 
     /// 判断文件当前是否有未保存的修改（编辑器文本 vs 磁盘基线）。
     fn file_is_dirty(&self, file: &EditorFile, cx: &mut App) -> bool {
-        // 日志标签是只读输出，不参与未保存确认。
-        if file.log().is_some() {
+        // 日志/问题标签是只读输出，不参与未保存确认。
+        if file.log().is_some() || file.problems().is_some() {
             return false;
         }
         let state = file.editor_state.read(cx);
@@ -7707,8 +7963,8 @@ impl Editor {
         let Some(file) = self.open_files.iter().find(|f| f.id.as_ref() == tab_id) else {
             return;
         };
-        // 日志标签没有磁盘文件，跳过 Git 行标记。
-        if file.log().is_some() {
+        // 日志/问题标签没有磁盘文件，跳过 Git 行标记。
+        if file.log().is_some() || file.problems().is_some() {
             return;
         }
         let path = file.path.clone();
@@ -7808,7 +8064,7 @@ impl Editor {
         let ids: Vec<gpui::SharedString> = self
             .open_files
             .iter()
-            .filter(|f| f.diff().is_none() && f.log().is_none())
+            .filter(|f| f.diff().is_none() && f.log().is_none() && f.problems().is_none())
             .map(|f| f.id.clone())
             .collect();
         for id in ids {
@@ -8173,8 +8429,8 @@ impl Editor {
             return;
         };
 
-        // 日志标签是只读输出，不写盘。
-        if self.open_files[idx].log().is_some() {
+        // 日志/问题标签是只读输出，不写盘。
+        if self.open_files[idx].log().is_some() || self.open_files[idx].problems().is_some() {
             return;
         }
 
@@ -8359,7 +8615,9 @@ impl Editor {
         if let Some(index) = pos {
             // 关闭的是当前 tab：先收起它的补全菜单，否则 `CompletionState`
             // 会保留一个指向已移除 InputState 的可见状态。
-            if self.active_file_id.as_deref() == Some(id) && self.open_files[index].log().is_none()
+            if self.active_file_id.as_deref() == Some(id)
+                && self.open_files[index].log().is_none()
+                && self.open_files[index].problems().is_none()
             {
                 let editor = self.open_files[index].editor_state.clone();
                 self.completion.hide_in(&editor, cx);
@@ -8371,16 +8629,17 @@ impl Editor {
             }
             let path = self.open_files[index].path.clone();
             let is_remote = self.open_files[index].ssh_config.is_some();
-            let is_log = self.open_files[index].log().is_some();
+            let is_virtual = self.open_files[index].log().is_some()
+                || self.open_files[index].problems().is_some();
             // 同一路径可能同时打开预览/编辑两个 tab：
             // 仅当这是最后一个引用该路径的 tab 时才取消文件监听并清理内容缓存。
-            // 日志标签没有磁盘路径，不碰 watcher / 远端缓存。
+            // 日志/问题标签没有磁盘路径，不碰 watcher / 远端缓存。
             let has_other_tab = self
                 .open_files
                 .iter()
                 .find(|f| f.path == path && f.id.as_ref() != id)
                 .is_some();
-            if !is_log && !has_other_tab {
+            if !is_virtual && !has_other_tab {
                 // 文件关闭后同步清理 RemoteFileTreeCache 中的内容缓存，避免重新打开时看到旧内容
                 if is_remote {
                     // 关键防御：用 let-else 替代 unwrap，状态不一致时跳过缓存清理，
@@ -8404,6 +8663,7 @@ impl Editor {
             self.tab_bar.update(cx, |tab_bar, cx| {
                 tab_bar.remove_tab(id, cx);
             });
+            self.refresh_problems_view(cx);
 
             let was_active = self.active_file_id.as_ref().map(|s| s.as_ref()) == Some(id);
             if was_active {
@@ -8441,8 +8701,8 @@ impl Editor {
     ) {
         let mut renamed = 0usize;
         for file in &mut self.open_files {
-            // 日志标签没有磁盘路径，不跟随文件重命名。
-            if file.log().is_some() {
+            // 日志/问题标签没有磁盘路径，不跟随文件重命名。
+            if file.log().is_some() || file.problems().is_some() {
                 continue;
             }
             // 后端必须匹配：两台主机上可能有同名路径的文件。
@@ -8465,6 +8725,7 @@ impl Editor {
             renamed += 1;
         }
         if renamed > 0 {
+            self.refresh_problems_view(cx);
             log::info!("重命名后同步了 {renamed} 个已打开的标签");
             cx.notify();
         }
@@ -8487,6 +8748,7 @@ impl Editor {
             .iter()
             .filter(|f| {
                 f.log().is_none()
+                    && f.problems().is_none()
                     && f.ssh_config.as_ref() == ssh_config
                     && path_is_under(Path::new(&f.path), removed)
                     && !self.file_is_dirty(f, cx)
@@ -8772,6 +9034,19 @@ impl Render for Editor {
                             .pl(px(self.content_left_padding + 6.0))
                             .pb(px(self.content_bottom_padding))
                             .child(log.clone())
+                            .into_any_element()
+                    } else if let Some(problems) = file.problems() {
+                        div()
+                            .id("problems-tab")
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .bg(gpui::transparent_black())
+                            .px(px(6.0))
+                            .pl(px(self.content_left_padding + 6.0))
+                            .pb(px(self.content_bottom_padding))
+                            .child(problems.clone())
                             .into_any_element()
                     } else {
                         let status_bar = self.render_status_bar(file, window, cx);
@@ -9080,6 +9355,9 @@ impl Render for Editor {
                 }))
                 .on_action(cx.listener(|this, _: &DocumentSymbols, window, cx| {
                     this.toggle_symbols(&DocumentSymbols, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ShowProblems, window, cx| {
+                    this.open_problems_tab(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &Hover, window, cx| {
                     this.toggle_hover(&Hover, window, cx);
@@ -10206,6 +10484,201 @@ mod tests {
                 "live tab must keep its LiveMarkdownView after restore"
             );
         });
+    }
+
+    /// 问题标签页聚合所有打开的代码标签的语法/LSP 诊断：
+    /// 分组、按严重级别排序、点击跳回目标文件并选中诊断范围；
+    /// 诊断更新后快照跟着刷新，且问题标签本身不参与文件树持久化。
+    #[gpui::test]
+    fn problems_tab_aggregates_diagnostics_updates_and_jumps(cx: &mut gpui::TestAppContext) {
+        use crate::editor::problems::PROBLEMS_TAB_ID;
+        use crate::editor::syntax::{Diagnostic, DiagnosticSeverity};
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+            crate::file_manager::watcher::init(cx);
+            crate::editor::vim::init(cx);
+            crate::keymap::init(cx);
+            crate::components::init(cx);
+            crate::editor::lsp::LspManager::init(cx);
+        });
+        struct Host {
+            editor: gpui::Entity<Editor>,
+        }
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.editor.clone())
+            }
+        }
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| Editor::new(window, cx));
+            editor.update(cx, |e, _| e.suppress_open_animation = true);
+            Host { editor }
+        });
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+
+        let dir = std::env::temp_dir().join(format!("deepterm-problems-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.rs");
+        let path_b = dir.join("b.rs");
+        std::fs::write(&path_a, "let a = 1;\nlet b = 2;\n").unwrap();
+        std::fs::write(&path_b, "let c = 3;\n").unwrap();
+        let id_a = Editor::local_tab_id(&path_a);
+        let id_b = Editor::local_tab_id(&path_b);
+
+        with_lsp_disabled(|| {
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    for (path, content) in [
+                        (&path_a, "let a = 1;\nlet b = 2;\n"),
+                        (&path_b, "let c = 3;\n"),
+                    ] {
+                        editor.open_file_with_content(
+                            OpenFileRequest {
+                                tab_id: Editor::local_tab_id(path),
+                                path_str: path.to_string_lossy().to_string(),
+                                content: content.to_string(),
+                                path: path.clone(),
+                                ssh_config: None,
+                                encoding: FileEncoding::Utf8,
+                                read_only: false,
+                                is_loading: false,
+                                live_mode: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        let input_a = editor.read_with(cx, |e, _| {
+            e.open_files
+                .iter()
+                .find(|f| f.id.as_ref() == id_a)
+                .expect("a.rs open")
+                .editor_state
+                .clone()
+        });
+        let input_b = editor.read_with(cx, |e, _| {
+            e.open_files
+                .iter()
+                .find(|f| f.id.as_ref() == id_b)
+                .expect("b.rs open")
+                .editor_state
+                .clone()
+        });
+        input_a.update(cx, |state, cx| {
+            state.set_diagnostics(vec![
+                Diagnostic::new(6..7, DiagnosticSeverity::Warning, "unused").with_source("rustc"),
+                Diagnostic::new(0..3, DiagnosticSeverity::Error, "bad")
+                    .with_source("rust-analyzer"),
+            ]);
+            cx.notify();
+        });
+        input_b.update(cx, |state, cx| {
+            state.set_diagnostics(vec![
+                Diagnostic::new(0..3, DiagnosticSeverity::Info, "note").with_source("clippy"),
+            ]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.open_problems_tab(window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let view = editor.read_with(cx, |editor, app| {
+            assert_eq!(editor.active_file_id.as_deref(), Some(PROBLEMS_TAB_ID));
+            assert_eq!(editor.open_files.last().unwrap().label.as_str(), "问题");
+            assert!(
+                editor
+                    .open_files
+                    .iter()
+                    .any(|f| f.id.as_ref() == PROBLEMS_TAB_ID && f.problems().is_some())
+            );
+            assert!(
+                editor.active_text_editor(app).is_none(),
+                "problems tab is not a text editor"
+            );
+            assert!(editor.active_location().is_none());
+            assert_eq!(
+                editor.get_open_files_info(app).len(),
+                2,
+                "problems tab must stay out of file-tree state"
+            );
+            editor
+                .open_files
+                .iter()
+                .find_map(|f| f.problems().cloned())
+                .expect("problems view")
+        });
+
+        let snapshot = view.read_with(cx, |view, _| view.snapshot().clone());
+        assert_eq!(snapshot.total(), 3);
+        assert_eq!(
+            (
+                snapshot.errors,
+                snapshot.warnings,
+                snapshot.infos,
+                snapshot.hints
+            ),
+            (1, 1, 1, 0)
+        );
+        assert_eq!(snapshot.groups.len(), 2);
+        let a_group = snapshot
+            .groups
+            .iter()
+            .find(|g| g.tab_id.as_ref() == id_a)
+            .expect("a.rs group");
+        assert_eq!(a_group.entries.len(), 2);
+        // 同一文件内错误排在警告前；行列按 1 基显示。
+        assert_eq!(a_group.entries[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(a_group.entries[0].range, 0..3);
+        assert_eq!(a_group.entries[0].position_label(), "1:1");
+        assert_eq!(a_group.entries[1].severity, DiagnosticSeverity::Warning);
+        assert_eq!(a_group.entries[1].position_label(), "1:7");
+
+        // 点击问题：切回目标文件、选中范围、问题标签保留在标签栏。
+        let jump_range = a_group.entries[0].range.clone();
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.open_problem_entry(&id_a, &jump_range, window, cx);
+            });
+        });
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.active_file_id.as_deref(), Some(id_a.as_str()));
+            assert!(
+                editor
+                    .open_files
+                    .iter()
+                    .any(|f| f.id.as_ref() == PROBLEMS_TAB_ID)
+            );
+        });
+        assert_eq!(
+            input_a.read_with(cx, |state, _| state.selected_range),
+            (0..3).into()
+        );
+
+        // 后台诊断更新：即使问题标签不在前台，快照也应刷新。
+        input_a.update(cx, |state, cx| {
+            state.set_diagnostics(vec![
+                Diagnostic::new(0..3, DiagnosticSeverity::Error, "still bad")
+                    .with_source("rust-analyzer"),
+            ]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let updated = view.read_with(cx, |view, _| view.snapshot().clone());
+        assert_eq!(updated.total(), 2);
+        assert_eq!((updated.errors, updated.warnings, updated.infos), (1, 0, 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Code Action 请求要把当前行重叠的诊断转回 LSP 形态一并送出；

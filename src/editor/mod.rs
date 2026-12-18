@@ -21,6 +21,7 @@ pub mod lsp_log_view;
 pub mod lsp_menu;
 pub mod markdown;
 pub mod markdown_element;
+pub mod problems;
 pub mod markdown_live;
 pub mod markdown_parser;
 pub mod markdown_selectable;

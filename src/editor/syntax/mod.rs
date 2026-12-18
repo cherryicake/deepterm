@@ -129,6 +129,11 @@ pub struct DiagnosticSet {
     max_end_prefix: Vec<usize>,
     /// 是否有任何诊断，避免渲染热路径反复 `is_empty()` 穿透 Vec。
     non_empty: bool,
+    /// 内容变更代数：每次 `set` / `clear` 递增。
+    ///
+    /// 给「问题/诊断」这类聚合视图做低成本变更检测：光标移动也会触发
+    /// `InputState` 观察者，但没有新诊断时代数不变，不必重建全量快照。
+    generation: u64,
 }
 
 impl DiagnosticSet {
@@ -145,6 +150,12 @@ impl DiagnosticSet {
         self.items.clear();
         self.max_end_prefix.clear();
         self.non_empty = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// 内容变更代数（见字段说明）。
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// 整体替换诊断集合（LSP / 语法诊断的统一入口）。
@@ -182,6 +193,7 @@ impl DiagnosticSet {
         }
         self.non_empty = !items.is_empty();
         self.items = items;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn is_empty(&self) -> bool {
