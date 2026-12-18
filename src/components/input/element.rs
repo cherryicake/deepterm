@@ -2230,6 +2230,7 @@ impl TextElement {
         let state = self.state.read(cx);
         let text = &state.text;
         let is_multi_line = state.mode.is_multi_line();
+        let goto_link_range = state.goto_link_range().cloned();
 
         let (mut highlighter_ref, diagnostics) = match &state.mode {
             InputMode::CodeEditor {
@@ -2361,6 +2362,25 @@ impl TextElement {
                     filled.push((cursor..fill_end, HighlightStyle::default()));
                 }
                 styles = filled;
+            }
+        }
+
+        // Cmd/Ctrl 悬停：给可跳转符号加实线下划线（Winc / VSCode 的
+        // go-to-definition 链接提示）。放在 gap 补齐之后作为 overlay 合并，
+        // 既保留语法前景色，也能在诊断已有下划线时压过诊断样式。
+        if let Some(range) = goto_link_range {
+            let start = range.start.max(visible_byte_range.start);
+            let end = range.end.min(visible_byte_range.end);
+            if start < end {
+                let link_style = HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(cx.theme().accent),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                };
+                styles = combine_highlights_stable(styles, vec![(start..end, link_style)]);
             }
         }
 
@@ -3279,6 +3299,7 @@ impl TextElement {
         let bounds = prepaint.bounds;
         let selected_range = state.selected_range;
         let text_align = prepaint.last_layout.text_align;
+        let goto_link_active = state.goto_link_range().is_some();
 
         // 鼠标光标（Zed `EditorElement::paint_text` + `paint_line_numbers`，
         // VSCode `viewLines.css` 的 `cursor:text` + `lineNumbers.css` 的
@@ -3294,7 +3315,12 @@ impl TextElement {
         // 滚动条是**悬浮**在文本右缘/底缘之上的，与文本命中区有意重叠；这里
         // 把箭头请求放在文本之后（gpui 取最后一条命中项，`NextFrame::
         // cursor_style`），条带上就压掉 IBeam。
-        window.set_cursor_style(CursorStyle::IBeam, &prepaint.text_hitbox);
+        let text_cursor = if goto_link_active {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        window.set_cursor_style(text_cursor, &prepaint.text_hitbox);
         window.set_cursor_style(CursorStyle::Arrow, &prepaint.gutter_hitbox);
         if let Some(hitbox) = prepaint.v_scrollbar_hitbox.as_ref() {
             window.set_cursor_style(CursorStyle::Arrow, hitbox);
@@ -3304,7 +3330,7 @@ impl TextElement {
         }
         #[cfg(test)]
         {
-            record_cursor_request(CursorStyle::IBeam, prepaint.text_hitbox.bounds);
+            record_cursor_request(text_cursor, prepaint.text_hitbox.bounds);
             record_cursor_request(CursorStyle::Arrow, prepaint.gutter_hitbox.bounds);
             if let Some(hitbox) = prepaint.v_scrollbar_hitbox.as_ref() {
                 record_cursor_request(CursorStyle::Arrow, hitbox.bounds);
@@ -5631,6 +5657,107 @@ mod tests {
         assert!(
             gutter.bounds.contains(&gutter_probe) && !text.bounds.contains(&gutter_probe),
             "行号栏中心的指针应只命中行号栏命中区"
+        );
+    }
+
+    /// Cmd/Ctrl 悬停跳转提示：目标词画实线下划线，光标切为手型；
+    /// 清空范围后恢复 IBeam，且下划线只覆盖目标词范围。
+    #[gpui::test]
+    fn goto_link_range_underlines_word_and_switches_to_pointing_hand(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::components::input::InputState;
+        use gpui::AppContext as _;
+
+        struct Host {
+            state: gpui::Entity<InputState>,
+        }
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                crate::components::input::EditorInput::new(&self.state)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+        });
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut s = InputState::new(window, cx)
+                    .multi_line(true)
+                    .code_editor("rust");
+                s.set_text("fn foo() {}\n", cx);
+                s
+            });
+            Host { state }
+        });
+        let state = host.read_with(cx, |h, _| h.state.clone());
+        state.update(cx, |state, cx| state.set_goto_link_range(Some(3..6), cx));
+        assert_eq!(
+            state.read_with(cx, |s, _| s.goto_link_range().cloned()),
+            Some(3..6)
+        );
+
+        let viewport = size(px(600.0), px(200.0));
+        let _ = take_cursor_requests();
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.draw(point(px(0.0), px(0.0)), viewport, |_, _| {
+            TextElement::new(state.clone())
+        });
+        let requests = take_cursor_requests();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.style == CursorStyle::PointingHand),
+            "Cmd/Ctrl over jumpable symbol must show pointing hand, got {requests:?}"
+        );
+
+        cx.update(|_window, cx| {
+            let mut element = TextElement::new(state.clone());
+            let len = state.read(cx).text.len();
+            let styles = element
+                .highlight_lines(&[0], px(0.0), 0..len, cx)
+                .expect("syntax styles");
+            let (_, style) = styles
+                .iter()
+                .find(|(range, _)| range.start <= 3 && range.end >= 6)
+                .expect("link range must be present in visible styles");
+            let underline = style.underline.expect("link word must be underlined");
+            assert_eq!(underline.color, Some(cx.theme().accent));
+            assert!(
+                !underline.wavy,
+                "goto-definition link uses a solid underline"
+            );
+            assert!(
+                styles
+                    .iter()
+                    .filter(|(range, _)| range.end <= 3 || range.start >= 6)
+                    .all(|(_, style)| style.underline.is_none()),
+                "only the target word should be underlined"
+            );
+        });
+
+        state.update(cx, |state, cx| state.set_goto_link_range(None, cx));
+        let _ = take_cursor_requests();
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.draw(point(px(0.0), px(0.0)), viewport, |_, _| {
+            TextElement::new(state.clone())
+        });
+        let requests = take_cursor_requests();
+        assert!(
+            requests.iter().any(|r| r.style == CursorStyle::IBeam),
+            "clearing link range must restore IBeam, got {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.style == CursorStyle::PointingHand),
+            "no jumping link should remain after clear, got {requests:?}"
         );
     }
 

@@ -65,6 +65,19 @@ impl InputState {
             .is_some_and(|b| b.contains(&position))
     }
 
+    /// 当前 Cmd/Ctrl 悬停的跳转目标范围（用于绘制下划线与手型指针）。
+    pub fn goto_link_range(&self) -> Option<&Range<usize>> {
+        self.goto_link_range.as_ref()
+    }
+
+    /// 设置 Cmd/Ctrl 悬停留下的跳转目标范围；变化时才重绘。
+    pub fn set_goto_link_range(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        if self.goto_link_range != range {
+            self.goto_link_range = range;
+            cx.notify();
+        }
+    }
+
     /// 浮层当前是否被键盘接管（`K` 第二次按下）。
     ///
     /// 隐藏逻辑要先问它：被接管期间鼠标移动与点击外部都**不该**收起浮层，

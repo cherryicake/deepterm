@@ -708,6 +708,11 @@ pub struct InputState {
     /// hover 浮层在窗口坐标系里的矩形；见
     /// [`Self::record_hover_popover_bounds`]。
     hover_popover_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// Cmd/Ctrl 悬停时标记的跳转目标范围（字节区间）。
+    ///
+    /// 由 Editor 根据鼠标位置与修饰键写入；`TextElement` 绘制下划线与
+    /// 手型指针时读取。文本变更、滚动、失焦或离开正文时清空。
+    goto_link_range: Option<Range<usize>>,
     /// hover 卡片的定宽缓存：`(排版可用宽度, 卡片宽度)`。
     ///
     /// 卡片必须用**显式宽度**渲染，markdown 里的 `w_full`/`max_w_full`
@@ -909,6 +914,7 @@ impl InputState {
             pending_hover: None,
             hover_pointer_inside: false,
             hover_popover_bounds: None,
+            goto_link_range: None,
             hover_card_width: None,
             hover_keyboard_takeover: false,
             hover_hide_deadline: None,
@@ -1315,6 +1321,8 @@ impl InputState {
     ///   出的语法树应用到新文本上。
     fn bump_text_version(&mut self) {
         self.text_version = self.text_version.wrapping_add(1);
+        // 文本变化后旧的跳转目标字节范围立即失效。
+        self.goto_link_range = None;
         // 旧 hint 的字节偏移不再对应当前文本。
         //
         // **不直接清空**：清空会让每次击键都「所有 hint 消失 → 一次 LSP
@@ -3765,9 +3773,13 @@ impl InputState {
         //
         // 指针在卡片上时上面已经 `return`（交给卡片自己滚），所以这里不会
         // 把「用户正在读的那张卡片」误收。
-        if old_offset != self.scroll_handle.offset() && self.hover_popover.is_some() {
-            self.clear_hover_popover();
-            self.cancel_hover_hide();
+        if old_offset != self.scroll_handle.offset() {
+            // 滚动后旧的字形位置已变，下划线会造成「跟错字」的假象。
+            self.goto_link_range = None;
+            if self.hover_popover.is_some() {
+                self.clear_hover_popover();
+                self.cancel_hover_hide();
+            }
         }
 
         // Only stop propagation if the offset actually changed
@@ -4496,6 +4508,8 @@ impl InputState {
         // `if !self.hover_state.focused(window, cx) { hide_hover(self, cx); }`
         // ——卡片没被键盘接管时直接收。
         self.clear_hover_popover();
+        // 失焦后没有鼠标移动事件来清掉 Cmd/Ctrl 跳转下划线。
+        self.goto_link_range = None;
 
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.stop(cx);

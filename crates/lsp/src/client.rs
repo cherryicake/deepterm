@@ -773,6 +773,14 @@ impl LspClient {
         supports_goto(&self.capabilities.capabilities, method)
     }
 
+    /// 服务器是否声明支持 `textDocument/definition`。
+    ///
+    /// 供编辑器在 Cmd/Ctrl 悬停时决定要不要画跳转下划线；与
+    /// [`Self::goto_definition`] 使用同一份能力判定。
+    pub fn supports_definition(&self) -> bool {
+        self.supports_goto("textDocument/definition")
+    }
+
     /// `textDocument/references`。
     pub async fn references(
         &self,

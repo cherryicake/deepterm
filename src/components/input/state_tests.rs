@@ -806,6 +806,24 @@ fn syntax_diagnostics_populate_after_edit(cx: &mut gpui::TestAppContext) {
         .unwrap();
 }
 
+/// 跳转下划线范围属于某一版文本：内容一改就必须清掉，避免把旧范围画到新文本上。
+#[gpui::test]
+fn goto_link_range_clears_when_text_changes(cx: &mut gpui::TestAppContext) {
+    let (input, cx) = build_fold_input(cx);
+    input
+        .downgrade()
+        .update_in(cx, |state, window, cx| {
+            state.set_goto_link_range(Some(3..6), cx);
+            assert_eq!(state.goto_link_range(), Some(&(3..6)));
+            state.set_value("fn other() {}", window, cx);
+            assert!(
+                state.goto_link_range().is_none(),
+                "text edit must clear stale goto link underline range"
+            );
+        })
+        .unwrap();
+}
+
 /// 无语法错误的文本不应产出诊断（避免满屏假阳性下划线）。
 #[gpui::test]
 fn syntax_diagnostics_empty_for_valid_source(cx: &mut gpui::TestAppContext) {

@@ -3501,6 +3501,64 @@ impl Editor {
         .detach();
     }
 
+    /// 更新 Cmd/Ctrl 悬停下的跳转链接下划线范围。
+    ///
+    /// 与 `goto_definition_at_click` 使用同一套触发条件（secondary 修饰键 +
+    /// 指针在正文 + 当前 LSP 支持 definition）。有目标时把符号的词范围写进
+    /// `InputState`，由 `TextElement` 画实线下划线并切手型指针；否则清空。
+    fn update_goto_link_highlight(
+        &mut self,
+        position: Option<gpui::Point<Pixels>>,
+        secondary: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_text_editor(cx) else {
+            return;
+        };
+        let range = if secondary
+            && self
+                .active_lsp_client(cx)
+                .is_some_and(|client| client.supports_definition())
+        {
+            position.and_then(|position| {
+                let state = editor.read(cx);
+                if !state.click_is_in_text(position)
+                    || state.hover_popover_contains(position)
+                    || state.hover_keyboard_takeover()
+                {
+                    return None;
+                }
+                let offset = state.hover_offset_for_mouse(position)?;
+                state.text.word_range(offset)
+            })
+        } else {
+            None
+        };
+        editor.update(cx, |state, cx| state.set_goto_link_range(range, cx));
+    }
+
+    fn clear_goto_link_highlight(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_text_editor(cx) {
+            editor.update(cx, |state, cx| state.set_goto_link_range(None, cx));
+        }
+    }
+
+    /// 进入 Cmd/Ctrl 跳转模式时收起/quiesce 普通 LSP hover 卡片。
+    ///
+    /// 与 VSCode / Winc 的链接手势一致：修饰键按住期间用户是在选跳转目标，
+    /// 此时再弹注解卡既干扰下划线，也可能在停顿时截走点击。
+    fn suppress_hover_for_goto(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_text_editor(cx) else {
+            return;
+        };
+        if editor.read(cx).hover_popover().is_some() {
+            self.hover.hide_in(&editor, cx);
+            cx.notify();
+        } else {
+            self.hover.cancel_request(&editor, cx);
+        }
+    }
+
     /// Cmd+Click（其余平台 Ctrl+Click）跳到点击处的定义——和 VSCode 一样。
     ///
     /// 事件顺序天然对齐 VSCode：更深一层的输入框先收到这次按下，并把光标
@@ -3525,6 +3583,7 @@ impl Editor {
         if !editor.read(cx).click_is_in_text(event.position) {
             return;
         }
+        editor.update(cx, |state, cx| state.set_goto_link_range(None, cx));
         self.goto_kind(LspGotoKind::Definition, window, cx);
     }
 
@@ -7912,6 +7971,8 @@ impl Editor {
         // 把候选插进新文件。点当前 tab 不算切换，保留菜单。
         if self.active_file_id.as_deref() != Some(id) {
             if let Some(previous) = self.active_text_editor(cx) {
+                // Cmd/Ctrl 跳转下划线属于旧标签，切走后不能留着。
+                previous.update(cx, |state, cx| state.set_goto_link_range(None, cx));
                 self.completion.hide_in(&previous, cx);
             }
             // 菜单锚在旧标签的光标上；切标签后不能继续挂在原处。
@@ -9063,9 +9124,37 @@ impl Render for Editor {
                             .pb(px(self.content_bottom_padding))
                             .child(
                                 div()
+                                    .id("editor-code-surface")
                                     .relative()
                                     .flex_1()
                                     .min_h_0()
+                                    // 修饰键变化（尤其按住/松开 Cmd/Ctrl）不一定
+                                    // 伴随鼠标移动：用窗口当前鼠标位置即时刷新
+                                    // 跳转下划线，才能做到「一按住 Cmd 就标记符号」。
+                                    .on_modifiers_changed(cx.listener(
+                                        move |this,
+                                              event: &gpui::ModifiersChangedEvent,
+                                              window,
+                                              cx| {
+                                            let secondary =
+                                                crate::keymap::is_secondary(&event.modifiers);
+                                            this.update_goto_link_highlight(
+                                                Some(window.mouse_position()),
+                                                secondary,
+                                                cx,
+                                            );
+                                            if secondary {
+                                                this.suppress_hover_for_goto(cx);
+                                            }
+                                        },
+                                    ))
+                                    .on_hover(cx.listener(
+                                        move |this, hovered: &bool, _window, cx| {
+                                            if !*hovered {
+                                                this.clear_goto_link_highlight(cx);
+                                            }
+                                        },
+                                    ))
                                     .child(EditorInput::new(&file.editor_state))
                                     // Cmd+Click 跳定义。挂在**容器**上而不是输入框
                                     // 内部：那里拿不到 uri/client，也碰不到 Editor 的
@@ -9096,6 +9185,7 @@ impl Render for Editor {
                                             // 对照 Zed `element/mouse.rs:466`：它开头
                                             // 就是 `if editor.hover_state.focused(..) { return }`。
                                             if editor.read(cx).hover_keyboard_takeover() {
+                                                this.clear_goto_link_highlight(cx);
                                                 return;
                                             }
                                             // **指针在 hover 卡片上时不再向底下发请求。**
@@ -9126,6 +9216,20 @@ impl Render for Editor {
                                                 .read(cx)
                                                 .hover_popover_contains(event.position)
                                             {
+                                                this.clear_goto_link_highlight(cx);
+                                                return;
+                                            }
+                                            // Cmd/Ctrl 悬停：在发起 LSP hover 之前先更新
+                                            // 跳转下划线（只做本地词范围，不发请求）。
+                                            let secondary =
+                                                crate::keymap::is_secondary(&event.modifiers);
+                                            this.update_goto_link_highlight(
+                                                Some(event.position),
+                                                secondary,
+                                                cx,
+                                            );
+                                            if secondary {
+                                                this.suppress_hover_for_goto(cx);
                                                 return;
                                             }
                                             // 指针回到编辑区 = 离开了浮层。复位这个标记，
@@ -9180,6 +9284,7 @@ impl Render for Editor {
                                     // 点外部只是顺手，浮层必须留着。
                                     .on_mouse_down_out(cx.listener(
                                         move |this, _: &gpui::MouseDownEvent, _window, cx| {
+                                            this.clear_goto_link_highlight(cx);
                                             let Some(editor) = this.active_text_editor(cx) else {
                                                 return;
                                             };
