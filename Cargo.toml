@@ -23,11 +23,15 @@ vt = { path = "crates/vt" }
 agent = { path = "crates/agent" }
 ssh = { path = "crates/ssh" }
 daemon = { path = "crates/daemon" }
+# 别名避免与应用层 `pub mod vim` 重名；核心引擎在独立 crate `crates/vim`。
+vim_crate = { package = "vim", path = "crates/vim" }
 
 # ── 外部依赖 ────────────────────────────────────────────────────────────────
 # 只在这里写版本。多 crate 各自写版本号会漂移，升级时必漏。
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+schemars = "1.0"
+sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
 # 语言服务器协议类型。`Url`/`Range`/`Position` 都由它传递导出，
 # 故协议层与 app 侧共用同一份定义。
 lsp-types = "0.95.1"
@@ -150,6 +154,7 @@ agent.workspace = true
 ssh.workspace = true
 lsp.workspace = true
 daemon.workspace = true
+vim_crate.workspace = true
 
 gpui.workspace = true
 serde.workspace = true
@@ -157,7 +162,7 @@ serde_json.workspace = true
 # 手写配置文件里的注释与尾逗号（与 Zed 用同一个 crate）。
 serde_json_lenient = "0.2"
 serde_repr = "0.1"
-schemars = "1.0"
+schemars.workspace = true
 enum-iterator = "2.1"
 rust-embed = { version = "8.0", features = ["include-flate", "include-exclude"] }
 dirs.workspace = true
@@ -212,7 +217,7 @@ zeroize = "1"
 
 # Code Editor
 ropey.workspace = true
-sum-tree = { version = "0.2.0", package = "zed-sum-tree" }
+sum-tree.workspace = true
 smallvec = "1"
 tree-sitter = "0.25"
 streaming-iterator = "0.1"

@@ -3,7 +3,6 @@
 //! 这些是与 `InputState` 状态无关的纯函数，从 state.rs 拆出独立成文件，
 //! 便于单测与复用（state.rs 曾因此膨胀到 5600+ 行）。
 
-use crate::components::input::rope_ext::RopeExt;
 use ropey::Rope;
 use std::collections::VecDeque;
 
@@ -21,61 +20,12 @@ pub(crate) const OCCURRENCE_MAX_TEXT_LEN: usize = 2_000_000;
 /// 同词高亮最多标记的匹配数。
 pub(crate) const OCCURRENCE_MAX_MATCHES: usize = 2_000;
 
-/// 单个 CJK 字符不做同词高亮（噪音），由 `word_range_at` 过滤。
-pub(crate) fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
+/// 词字符/词范围与 vim 引擎共享同一实现（`crates/vim` 的 `text` 模块）。
+pub(crate) use crate::vim::{is_word_char, word_range_at};
 
 /// ASCII 词字符（字节路径专用快速判定）。
 pub(crate) fn is_ascii_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// 光标处的词字节范围（要求光标在词内或紧贴词边界）。
-///
-/// 支持 Unicode 标识符（如 `变量1`）；单个非 ASCII 字符（如孤立 CJK 单字）
-/// 返回 `None` 以避免全文件单字噪音（延续此前 ASCII 策略的意图）。
-pub(crate) fn word_range_at(text: &Rope, offset: usize) -> Option<Range<usize>> {
-    use sum_tree::Bias;
-    let len = text.len();
-    // 光标恒在字符边界（见 `cursor()`），先钳到边界。ropey 2.0 的 `get_char`
-    // 取字节下标，前一字符需经 `clip_offset(Left)` 回到其起始边界。
-    let offset = text.clip_offset(offset.min(len), Bias::Left);
-    let prev_is_word = if offset == 0 {
-        false
-    } else {
-        let pb = text.clip_offset(offset - 1, Bias::Left);
-        text.get_char(pb).is_ok_and(is_word_char)
-    };
-    let next_is_word = offset < len && text.get_char(offset).is_ok_and(is_word_char);
-    if !prev_is_word && !next_is_word {
-        return None;
-    }
-    let mut start = offset;
-    while start > 0 {
-        let pb = text.clip_offset(start - 1, Bias::Left);
-        match text.get_char(pb) {
-            Ok(c) if is_word_char(c) => start = pb,
-            _ => break,
-        }
-    }
-    let mut end = offset;
-    while end < len {
-        match text.get_char(end) {
-            Ok(c) if is_word_char(c) => end += c.len_utf8(),
-            _ => break,
-        }
-    }
-    if start >= end {
-        return None;
-    }
-    // 单个非 ASCII 字符：视为噪音，不高亮。
-    let mut chars = text.slice(start..end).chars();
-    let first = chars.next();
-    if chars.next().is_none() && first.is_some_and(|c| !c.is_ascii()) {
-        return None;
-    }
-    Some(start..end)
 }
 
 /// 全文件找 `word`（字节范围）的所有边界完整出现。超过 `max_matches` 返回 None。

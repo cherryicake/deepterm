@@ -158,9 +158,7 @@ let very_long_line = "This is a very long line that should trigger horizontal sc
 ---
 
 ## 6. 表格 Table（已美化：横向滚动 + 斑马纹）
-
 > 外层 `rounded 8 / border 0.22 / bg panel 0.5 / overflow_x_scroll` + 内层 `grid`，表头 `elevated_bg`，偶数行 `panel_bg`，单元格 `px_3 py_2 14px`，支持左/中/右对齐。
-
 | 功能 | 样式 | 状态 |
 | :--- | :---: | ---: |
 | 标题层级 | 加粗 + 1.875rem + hover `#`（仅视觉） | ✅ |
@@ -180,7 +178,6 @@ let very_long_line = "This is a very long line that should trigger horizontal sc
 | 123 | 456 | 789 |
 
 ### 6.2 超宽表格（验证横向滚动）
-
 | 列 A 很长很长 | 列 B | 列 C | 列 D | 列 E | 列 F | 列 G |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 当表格总宽度超过 780px 时，外层容器应出现横向滚动条而非挤压换行 | 2 | 3 | 4 | 5 | 6 | 7 |

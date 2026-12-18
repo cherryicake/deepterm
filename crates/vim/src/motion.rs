@@ -6,13 +6,13 @@
 //! `w` 会停在 `.` 上（3 个词段），而 Unicode 分词把它当 1~2 个词。
 //! 语义不同，所以这里独立实现，并用测试固定行为。
 //!
-//! 词字符判定复用 [`crate::components::input::is_word_char`]，与高亮、
-//! 双击选词等既有功能保持同一口径。
+//! 词字符判定复用本 crate 的 [`crate::is_word_char`]，与编辑器高亮、
+//! 双击选词保持同一口径。
 
 use ropey::Rope;
 use sum_tree::Bias;
 
-use crate::components::input::{RopeExt as _, is_word_char};
+use crate::text::{RopeExt as _, is_word_char};
 
 /// 字符类别。vim 的移动规则建立在三类字符的转移上。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -6,7 +6,9 @@
 //! 2. **转发独立 crate**——`support` / `vt` / `agent` / `ssh` / `daemon` 是
 //!    workspace 成员，这里用 `pub use <crate>;` 让全仓既有的 `crate::ssh::xxx`
 //!    这类路径继续成立。旧写法是 `src/ssh.rs` 里写一行 `pub use ssh::*;`，
-//!    那只是给编译器看的一层空壳文件，删掉后路径不变；
+//!    那只是给编译器看的一层空壳文件，删掉后路径不变；`vim` 引擎同样是独立
+//!    crate（`crates/vim`），但 `src/vim` 还承载设置/输入框/键位接线胶水，故
+//!    保持模块形式并在内部 `pub use vim_crate::*` 转发核心引擎；
 //! 3. **启动初始化**——[`init`] 按顺序装配各子系统的全局状态。
 //!
 //! 窗口本体（`AppWindow`）在 [`workspace::app_window`]，不在这里：它一度占据本

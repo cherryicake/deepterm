@@ -31,6 +31,7 @@ use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Serialize};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use crate::vim::engine::VimActions as _;
 use sum_tree::Bias;
 use unicode_segmentation::*;
 
@@ -293,12 +294,19 @@ pub fn init(cx: &mut App) {
     // 订阅必须活到进程结束：`Subscription` 一旦 drop，拦截器就被注销，
     // `f`/`t`/`r` 的参数会重新被当作命令派发。挂在全局上保活。
     let subscription = cx.intercept_keystrokes(|event, window, cx| {
-        let Some(focused) = focused_for_intercept(window, cx) else {
-            return;
+        let consumed = if let Some(focused) = focused_for_intercept(window, cx) {
+            focused.update(cx, |state, cx| {
+                state.on_intercept_keystroke(event, window, cx)
+            })
+        } else if let Some(live) =
+            crate::editor::markdown_live::view::focused_live_for_intercept(window, cx)
+        {
+            live.update(cx, |view, cx| {
+                view.on_vim_intercept_keystroke(event, window, cx)
+            })
+        } else {
+            false
         };
-        let consumed = focused.update(cx, |state, cx| {
-            state.on_intercept_keystroke(event, window, cx)
-        });
         if consumed {
             cx.stop_propagation();
         }

@@ -16,13 +16,15 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity,
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Render, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, TextAlign, TextRun, UTF16Selection, Window, div, px, rems, svg,
+    InteractiveElement, IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Render, ScrollHandle, ShapedLine, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, TextAlign, TextRun,
+    UTF16Selection, WeakEntity, Window, div, px, rems, svg,
 };
 
 use crate::assets::Icon;
 use crate::components::input::{
+    RopeExt as _,
     blink_cursor::{BlinkCursor, CURSOR_WIDTH},
     cursor::CursorShape,
     search::{SearchPanel, SearchTarget},
@@ -73,6 +75,8 @@ use crate::editor::markdown_live::scrollbar::{
 use crate::editor::md_image::MAX_IMAGE_BYTES;
 use crate::settings::{MarkdownContent, SettingsStore};
 use crate::theme::ActiveTheme;
+use crate::vim::engine::{VimActions as _, VimHost};
+use crate::vim::vim_action_wrappers;
 use ropey::Rope;
 
 #[derive(Debug, Clone)]
@@ -105,6 +109,38 @@ struct StatCache {
     selection_chars: Option<usize>,
     /// 每行的非空白字符数，与 `buffer.lines()` 同长。
     line_chars: Vec<u32>,
+}
+
+thread_local! {
+    /// 已创建的 `LiveMarkdownView`（焦点句柄 + 弱引用），供 App 级击键
+    /// 拦截器找到当前聚焦的 live 编辑器（vim `f`/`t`/`r` 的参数必须
+    /// 在绑定解析前截住）。只存弱引用，避免阻止实体析构导致泄漏。
+    static FOCUSED_LIVE_VIEWS: std::cell::RefCell<Vec<(FocusHandle, WeakEntity<LiveMarkdownView>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn register_live_for_intercept(handle: FocusHandle, weak: WeakEntity<LiveMarkdownView>) {
+    FOCUSED_LIVE_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        views.retain(|(_, w)| w.upgrade().is_some());
+        views.push((handle, weak));
+    });
+}
+
+/// 当前持有键盘焦点的 live 编辑器（供 `components::input::state::init`
+/// 的全局击键拦截器调用）。
+pub(crate) fn focused_live_for_intercept(
+    window: &mut Window,
+    _cx: &mut App,
+) -> Option<Entity<LiveMarkdownView>> {
+    FOCUSED_LIVE_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        views.retain(|(_, weak)| weak.upgrade().is_some());
+        views
+            .iter()
+            .find(|(handle, _)| handle.is_focused(window))
+            .and_then(|(_, weak)| weak.upgrade())
+    })
 }
 
 pub struct LiveMarkdownView {
@@ -337,6 +373,18 @@ pub struct LiveMarkdownView {
     /// 本帧是否已向 `Window` 注册 `EntityInputHandler`（`render` 每帧复位；
     /// 光标行每帧认领，其余行仅在未注册时兜底一次）。
     pub(crate) input_registered: bool,
+    /// Vim 状态：与代码编辑器共用 `crate::vim::engine` 的共享引擎，
+    /// 本视图只作为 [`VimHost`] 提供文本/选区/撤销等宿主原语。
+    vim: Option<crate::vim::VimState>,
+    /// Insert 会话中用户真实键入的文本，供 `.` 重放。
+    vim_insert_buffer: String,
+    /// Insert 会话开始时模型光标对应的字节偏移。
+    vim_insert_start: Option<usize>,
+    /// `LiveBuffer` 文本的 `Rope` 镜像：共享引擎以字节偏移查询文本，
+    /// 模型按行/字符列存储，因此这里维护一份按 `text_version` 同步的镜像。
+    vim_text_cache: Rope,
+    /// `vim_text_cache` 对应的 `LiveBuffer::text_version`。
+    vim_text_version: u64,
     /// 测试探针：上帧 `(groups_total, groups_rendered, virtualized)`。
     #[cfg(test)]
     last_render_stats: (usize, usize, bool),
@@ -352,18 +400,30 @@ impl LiveMarkdownView {
     pub fn with_text(text: &str, cx: &mut Context<Self>) -> Self {
         let blink = cx.new(|_| BlinkCursor::new());
         let image_cache = cx.new(|_| crate::editor::md_image::ImageCache::new());
+        let buffer = LiveBuffer::new(text);
+        let vim_text_version = buffer.text_version();
+        let vim_text_cache = Rope::from(buffer.text());
+        let vim = crate::vim::initial_state(cx);
+        let focus = cx.focus_handle();
+        register_live_for_intercept(focus.clone(), cx.entity().downgrade());
+        let vim_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
+            if this.sync_vim_state(cx) {
+                cx.notify();
+            }
+        });
         let _subscriptions = vec![
             cx.observe(&blink, |_, _, cx| cx.notify()),
             // 图片在后台加载完成时由缓存实体 notify，这里转发成整视图重绘。
             cx.observe(&image_cache, |_, _, cx| cx.notify()),
+            vim_subscription,
         ];
         let md_settings = cx
             .try_global::<SettingsStore>()
             .and_then(|store| store.get::<MarkdownContent>().cloned())
             .unwrap_or_default();
         Self {
-            buffer: LiveBuffer::new(text),
-            focus: cx.focus_handle(),
+            buffer,
+            focus,
             scroll: ScrollHandle::new(),
             hl: HighlightCache::new(),
             tab_size: 4,
@@ -468,6 +528,11 @@ impl LiveMarkdownView {
             image_cache,
             ime_marked_range: None,
             input_registered: false,
+            vim,
+            vim_insert_buffer: String::new(),
+            vim_insert_start: None,
+            vim_text_cache,
+            vim_text_version,
             #[cfg(test)]
             last_render_stats: (0, 0, false),
         }
@@ -475,6 +540,8 @@ impl LiveMarkdownView {
 
     pub fn value(mut self, text: &str) -> Self {
         self.buffer = LiveBuffer::new(text);
+        self.vim_text_cache = Rope::from(self.buffer.text());
+        self.vim_text_version = self.buffer.text_version();
         self
     }
 
@@ -523,6 +590,16 @@ impl LiveMarkdownView {
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer.set_text(text);
+        self.vim_text_cache = Rope::from(self.buffer.text());
+        self.vim_text_version = self.buffer.text_version();
+        self.vim_insert_buffer.clear();
+        self.vim_insert_start = None;
+        if let Some(vim) = self.vim.as_mut() {
+            vim.clear_pending();
+            vim.visual_anchor = None;
+            vim.visual_head = None;
+            vim.last_visual = None;
+        }
         self.pause_caret(cx);
         self.hl.clear();
         self.copied_code_blocks.clear();
@@ -608,6 +685,96 @@ impl LiveMarkdownView {
                 .update(cx, |b, cx| b.set_blink_enabled(blink, cx));
             cx.notify();
         }
+    }
+
+    /// 按设置同步 vim 状态：开启时装上，关闭时清掉（与代码编辑器
+    /// `InputState::sync_vim_state` 同一语义）。
+    pub(crate) fn sync_vim_state(&mut self, cx: &App) -> bool {
+        if crate::vim::enabled(cx) {
+            if self.vim.is_none() {
+                self.vim = crate::vim::initial_state(cx);
+                return true;
+            }
+        } else if self.vim.is_some() {
+            self.vim = None;
+            self.vim_insert_buffer.clear();
+            self.vim_insert_start = None;
+            return true;
+        }
+        false
+    }
+
+    /// 状态栏 vim 徽章点击：切换 `settings.vim.enabled`（与代码编辑器
+    /// `Editor::toggle_vim` 一致）。
+    fn toggle_vim(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if cx.try_global::<SettingsStore>().is_none() {
+            return;
+        }
+        let enabled = crate::vim::enabled(cx);
+        SettingsStore::update_user(cx, |content| {
+            content.vim.enabled = !enabled;
+        });
+        crate::keymap::reload(cx);
+        crate::vim::disable_all(cx);
+        self.sync_vim_state(cx);
+        cx.notify();
+    }
+
+    /// 把 `LiveBuffer` 当前文本同步到引擎使用的 `Rope` 镜像（O(1) 版本闸门）。
+    fn refresh_vim_text(&mut self) {
+        let version = self.buffer.text_version();
+        if self.vim_text_version != version {
+            self.vim_text_cache = Rope::from(self.buffer.text());
+            self.vim_text_version = version;
+        }
+    }
+
+    fn vim_blocks_text_input(&self) -> bool {
+        self.vim
+            .as_ref()
+            .is_some_and(|vim| vim.blocks_text_input())
+    }
+
+    /// 实际绘制光标形状：vim 启用时按模式（Normal/Visual 用配置形状），
+    /// 否则沿用编辑器自身设置。
+    fn effective_cursor_shape(&self) -> CursorShape {
+        if let Some(vim) = self.vim.as_ref() {
+            vim.cursor_shape(self.cursor_shape)
+        } else {
+            self.cursor_shape
+        }
+    }
+
+    /// App 级击键拦截器入口：`f`/`t`/`r` 等「等待一个字符」命令在绑定
+    /// 解析前截住参数（与 `InputState::on_intercept_keystroke` 同一套）。
+    pub(crate) fn on_vim_intercept_keystroke(
+        &mut self,
+        event: &gpui::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .vim
+            .as_ref()
+            .is_some_and(|vim| vim.pending_char.is_some())
+        {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.platform || keystroke.modifiers.control {
+            return false;
+        }
+        let Some(ch) = keystroke
+            .key_char
+            .as_deref()
+            .and_then(|s| s.chars().next())
+            .filter(|ch| !ch.is_control())
+        else {
+            return false;
+        };
+        self.refresh_vim_text();
+        self.vim_do_apply_pending_char(ch, window, cx);
+        true
     }
 
     fn pause_caret(&mut self, cx: &mut Context<Self>) {
@@ -1110,6 +1277,7 @@ impl LiveMarkdownView {
         self.scroll_to_cursor = true;
         self.pause_caret(cx);
         let out = self.buffer.edit(f);
+        self.refresh_vim_text();
         cx.notify();
         out
     }
@@ -1289,6 +1457,16 @@ impl LiveMarkdownView {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
             return;
+        }
+        // 记录 Insert 会话中真实键入的文本供 `.` 重放（与代码编辑器同口径：
+        // 只记真实键入 `autopair`，程序化插入不算用户输入）。
+        if autopair
+            && self
+                .vim
+                .as_ref()
+                .is_some_and(|vim| vim.mode == crate::vim::VimMode::Insert)
+        {
+            self.vim_insert_buffer.push_str(text);
         }
         use crate::editor::markdown_live::table_ops as t;
         // spec #6：跨格选区的覆盖输入 = 合并首尾格并把 typed 写进合并点
@@ -1933,6 +2111,7 @@ impl LiveMarkdownView {
                 self.auto_prettify_table(cx);
             }
             // 重排可能再次改文本：按**最终**版本记账/广播。
+            self.refresh_vim_text();
             self.emitted_version = self.buffer.text_version();
             // 查找面板的匹配跟随文档（`InputState::update_search` parity）。
             //
@@ -3927,6 +4106,18 @@ impl LiveMarkdownView {
         if self.search_panel_focused(window, cx)
             && !matches!((key, platform), ("f", true) | ("g", true) | ("escape", _))
         {
+            return;
+        }
+
+        // Vim Normal / Visual 下普通按键是命令：已绑定的键由 action 处理器
+        // 消费（不会走到这里），未绑定的键（含可打印字符、Backspace 等）
+        // 一律吞掉，不得落入 live markdown 自身的编辑/文本输入路径。
+        if self.vim_blocks_text_input()
+            && !platform
+            && !control
+            && !self.search_panel_focused(window, cx)
+        {
+            cx.stop_propagation();
             return;
         }
 
@@ -6693,6 +6884,422 @@ impl SearchTarget for LiveMarkdownView {
     }
 }
 
+
+/// `LiveMarkdownView` 的 [`VimHost`] 适配器：共享引擎只通过这里访问
+/// live markdown 的模型（行列 `Pos`）、文本镜像（`Rope` 字节偏移）、
+/// `EditorModel` 快照撤销与视图滚动状态。按键逻辑全部在
+/// `crate::vim::engine::VimActions`，本文件不再写任何 vim 命令实现。
+impl<'a> VimHost<Context<'a, LiveMarkdownView>> for LiveMarkdownView {
+    fn vim_state(&self) -> Option<&crate::vim::VimState> {
+        self.vim.as_ref()
+    }
+
+    fn vim_state_mut(&mut self) -> Option<&mut crate::vim::VimState> {
+        self.vim.as_mut()
+    }
+
+    fn vim_insert_buffer_mut(&mut self) -> &mut String {
+        &mut self.vim_insert_buffer
+    }
+
+    fn vim_set_insert_start(&mut self, start: Option<usize>) {
+        self.vim_insert_start = start;
+    }
+
+    fn vim_text(&self) -> &Rope {
+        &self.vim_text_cache
+    }
+
+    fn vim_cursor_byte(&self) -> usize {
+        self.buffer.offset_of_pos(self.buffer.cursor())
+    }
+
+    fn vim_selection(&self) -> std::ops::Range<usize> {
+        let cursor = self.vim_cursor_byte();
+        match self.buffer.selection() {
+            Some((s, e)) => self.buffer.offset_of_pos(s)..self.buffer.offset_of_pos(e),
+            None => cursor..cursor,
+        }
+    }
+
+    fn vim_selection_reversed(&self) -> bool {
+        self.buffer
+            .selection()
+            .is_some_and(|(start, _)| self.buffer.cursor() == start)
+    }
+
+    fn vim_set_selection(
+        &mut self,
+        range: std::ops::Range<usize>,
+        reversed: bool,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        let len = self.vim_text_cache.len();
+        let start = self
+            .vim_text_cache
+            .clip_offset(range.start.min(len), sum_tree::Bias::Left);
+        let end = self
+            .vim_text_cache
+            .clip_offset(range.end.min(len), sum_tree::Bias::Left);
+        let start = self.buffer.pos_of_offset(start);
+        let end = self.buffer.pos_of_offset(end);
+        if start == end {
+            self.edit(cx, |m| m.move_to(start.line, start.col, false));
+        } else if reversed {
+            self.edit(cx, |m| {
+                m.move_to(end.line, end.col, false);
+                m.move_to(start.line, start.col, true);
+            });
+        } else {
+            self.edit(cx, |m| {
+                m.move_to(start.line, start.col, false);
+                m.move_to(end.line, end.col, true);
+            });
+        }
+    }
+
+    fn vim_move_to(
+        &mut self,
+        offset: usize,
+        bias: Option<sum_tree::Bias>,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        let len = self.vim_text_cache.len();
+        let offset = self
+            .vim_text_cache
+            .clip_offset(offset.min(len), bias.unwrap_or(sum_tree::Bias::Left));
+        let pos = self.buffer.pos_of_offset(offset);
+        self.edit(cx, |m| m.move_to(pos.line, pos.col, false));
+    }
+
+    fn vim_move_vertical(
+        &mut self,
+        delta: isize,
+        _window: &mut Window,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let steps = delta.unsigned_abs();
+        self.edit(cx, |m| {
+            for _ in 0..steps {
+                if delta > 0 {
+                    m.move_down(false);
+                } else {
+                    m.move_up(false);
+                }
+            }
+            m.clamp_cursor_to_last_char();
+        });
+    }
+
+    fn vim_host_page_down(&mut self, window: &mut Window, cx: &mut Context<LiveMarkdownView>) {
+        let rows = self.vim_visible_rows().max(1) as isize;
+        self.vim_move_vertical(rows, window, cx);
+    }
+
+    fn vim_host_page_up(&mut self, window: &mut Window, cx: &mut Context<LiveMarkdownView>) {
+        let rows = self.vim_visible_rows().max(1) as isize;
+        self.vim_move_vertical(-rows, window, cx);
+    }
+
+    fn vim_scroll_to(&mut self, _offset: usize, cx: &mut Context<LiveMarkdownView>) {
+        self.scroll_to_cursor = true;
+        cx.notify();
+    }
+
+    fn vim_next_boundary(&self, offset: usize) -> usize {
+        let text = &self.vim_text_cache;
+        let len = text.len();
+        if offset >= len {
+            return len;
+        }
+        let mut next = text.clip_offset(offset.saturating_add(1), sum_tree::Bias::Right);
+        if text.char_at(next) == Some('\n') {
+            next = (next + 1).min(len);
+        }
+        next.min(len)
+    }
+
+    fn vim_previous_boundary(&self, offset: usize) -> usize {
+        let text = &self.vim_text_cache;
+        if offset == 0 {
+            return 0;
+        }
+        let mut prev = text.clip_offset(offset.saturating_sub(1), sum_tree::Bias::Left);
+        if text.char_at(prev) == Some('\n') {
+            prev = prev.saturating_sub(1);
+        }
+        prev
+    }
+
+    fn vim_apply_replace(
+        &mut self,
+        range: std::ops::Range<usize>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let len = self.vim_text_cache.len();
+        let start = self
+            .vim_text_cache
+            .clip_offset(range.start.min(len), sum_tree::Bias::Left);
+        let end = self
+            .vim_text_cache
+            .clip_offset(range.end.min(len), sum_tree::Bias::Left);
+        let (s, e) = (
+            self.buffer.pos_of_offset(start),
+            self.buffer.pos_of_offset(end),
+        );
+        self.edit(cx, |m| m.replace_range(s, e, new_text));
+        self.after_edit(cx);
+    }
+
+    fn vim_history_start_group(&mut self) {
+        self.buffer.break_coalescing();
+    }
+
+    fn vim_history_end_group(&mut self) {
+        self.buffer.break_coalescing();
+    }
+
+    fn vim_history_break_group(&mut self) {
+        self.buffer.break_coalescing();
+    }
+
+    fn vim_undo_action(&mut self, _window: &mut Window, cx: &mut Context<LiveMarkdownView>) {
+        self.skip_reformat = true;
+        let changed = self.edit(cx, |m| m.undo());
+        if changed {
+            self.after_edit(cx);
+        } else {
+            cx.notify();
+        }
+        self.skip_reformat = false;
+    }
+
+    fn vim_redo_action(&mut self, _window: &mut Window, cx: &mut Context<LiveMarkdownView>) {
+        self.skip_reformat = true;
+        let changed = self.edit(cx, |m| m.redo());
+        if changed {
+            self.after_edit(cx);
+        } else {
+            cx.notify();
+        }
+        self.skip_reformat = false;
+    }
+
+    fn vim_indent_unit(&self) -> String {
+        " ".repeat(self.tab_size.max(1))
+    }
+
+    fn vim_visible_rows(&self) -> usize {
+        let rows = self.row_layouts.len();
+        if rows > 0 { rows } else { 24 }
+    }
+
+    fn vim_visible_top_line(&self) -> usize {
+        let rows = self.vim_visible_rows();
+        self.buffer.cursor().line.saturating_sub(rows / 2)
+    }
+
+    fn vim_matching_bracket_at(&self, cursor: usize) -> Option<(usize, usize)> {
+        crate::components::input::InputState::matching_bracket(&self.vim_text_cache, cursor)
+    }
+
+    fn vim_search_word_impl(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        let cursor = self.vim_cursor_byte();
+        let Some(range) =
+            crate::components::input::word_range_at(&self.vim_text_cache, cursor)
+        else {
+            return;
+        };
+        if range.is_empty() {
+            return;
+        }
+        self.vim_set_selection(range, !forward, cx);
+        self.open_search(window, cx);
+        let ignore_case = self.vim.as_ref().is_some_and(|vim| vim.ignore_case);
+        if let Some(panel) = self.search_panel.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.set_case_insensitive(ignore_case, cx);
+            });
+        }
+    }
+
+    fn vim_search_step(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        if let Some(panel) = self.search_panel.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.jump(if forward { 1 } else { -1 }, window, cx);
+            });
+        }
+    }
+
+    fn vim_toggle_comment_impl(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<LiveMarkdownView>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let (start_line, end_line) = match self.buffer.selection() {
+            Some((s, e)) => (s.line.min(e.line), s.line.max(e.line)),
+            None => {
+                let line = self.buffer.cursor().line;
+                (line, line)
+            }
+        };
+        let last = self.buffer.line_count().saturating_sub(1);
+        let start_line = start_line.min(last);
+        let end_line = end_line.min(last);
+        let mut edits: Vec<(usize, String)> = Vec::new();
+        let mut all_commented = true;
+        for line in start_line..=end_line {
+            let Some(text) = self.buffer.line(line) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if !(trimmed.starts_with("<!--") && trimmed.ends_with("-->")) {
+                all_commented = false;
+            }
+        }
+        for line in start_line..=end_line {
+            let Some(text) = self.buffer.line(line).map(str::to_string) else {
+                continue;
+            };
+            let first = text.len() - text.trim_start().len();
+            let last_end = text.trim_end().len();
+            let indent = &text[..first];
+            let body = &text[first..last_end];
+            let trailing = &text[last_end..];
+            let new = if all_commented {
+                let inner = &body[4..body.len().saturating_sub(3)];
+                let inner = inner.strip_prefix(' ').unwrap_or(inner);
+                let inner = inner.strip_suffix(' ').unwrap_or(inner);
+                format!("{indent}{inner}{trailing}")
+            } else if body.is_empty() {
+                format!("{indent}<!-- -->{trailing}")
+            } else {
+                format!("{indent}<!-- {body} -->{trailing}")
+            };
+            if new != text {
+                edits.push((line, new));
+            }
+        }
+        if edits.is_empty() {
+            return;
+        }
+        self.edit(cx, |m| m.replace_rows_and_move(&edits, None));
+        self.after_edit(cx);
+    }
+}
+
+vim_action_wrappers!(
+    LiveMarkdownView,
+    Context<'_, LiveMarkdownView>,
+    {
+        vim_change_to_end_of_line: crate::vim::actions::ChangeToEndOfLine,
+        vim_count_1: crate::vim::actions::Count1,
+        vim_count_2: crate::vim::actions::Count2,
+        vim_count_3: crate::vim::actions::Count3,
+        vim_count_4: crate::vim::actions::Count4,
+        vim_count_5: crate::vim::actions::Count5,
+        vim_count_6: crate::vim::actions::Count6,
+        vim_count_7: crate::vim::actions::Count7,
+        vim_count_8: crate::vim::actions::Count8,
+        vim_count_9: crate::vim::actions::Count9,
+        vim_delete_char: crate::vim::actions::DeleteChar,
+        vim_delete_to_end_of_line: crate::vim::actions::DeleteToEndOfLine,
+        vim_down: crate::vim::actions::Down,
+        vim_end_of_document: crate::vim::actions::EndOfDocument,
+        vim_end_of_line: crate::vim::actions::EndOfLine,
+        vim_first_non_whitespace: crate::vim::actions::FirstNonWhitespace,
+        vim_first_non_whitespace_down: crate::vim::actions::FirstNonWhitespaceDown,
+        vim_half_page_down: crate::vim::actions::HalfPageDown,
+        vim_half_page_up: crate::vim::actions::HalfPageUp,
+        vim_indent: crate::vim::actions::IndentLine,
+        vim_insert_after: crate::vim::actions::InsertAfter,
+        vim_insert_before: crate::vim::actions::InsertBefore,
+        vim_insert_end_of_line: crate::vim::actions::InsertEndOfLine,
+        vim_insert_first_non_whitespace: crate::vim::actions::InsertFirstNonWhitespace,
+        vim_join_lines: crate::vim::actions::JoinLines,
+        vim_left: crate::vim::actions::Left,
+        vim_matching_bracket: crate::vim::actions::MatchingBracket,
+        vim_next_word_end: crate::vim::actions::NextWordEnd,
+        vim_next_word_start: crate::vim::actions::NextWordStart,
+        vim_normal_mode: crate::vim::actions::NormalMode,
+        vim_object_key_action: crate::vim::actions::ObjectKey,
+        vim_object_word: crate::vim::actions::ObjectWord,
+        vim_open_line_above: crate::vim::actions::OpenLineAbove,
+        vim_open_line_below: crate::vim::actions::OpenLineBelow,
+        vim_outdent: crate::vim::actions::OutdentLine,
+        vim_page_down: crate::vim::actions::PageDown,
+        vim_page_up: crate::vim::actions::PageUp,
+        vim_paste_after: crate::vim::actions::PasteAfter,
+        vim_paste_before: crate::vim::actions::PasteBefore,
+        vim_previous_word_start: crate::vim::actions::PreviousWordStart,
+        vim_push_change: crate::vim::actions::PushChange,
+        vim_push_delete: crate::vim::actions::PushDelete,
+        vim_push_find_after: crate::vim::actions::PushFindAfter,
+        vim_push_find_backward: crate::vim::actions::PushFindBackward,
+        vim_push_find_before: crate::vim::actions::PushFindBefore,
+        vim_push_find_forward: crate::vim::actions::PushFindForward,
+        vim_push_jump_mark: crate::vim::actions::PushJumpMark,
+        vim_push_jump_mark_line: crate::vim::actions::PushJumpMarkLine,
+        vim_push_object_around: crate::vim::actions::PushObjectAround,
+        vim_push_object_inner: crate::vim::actions::PushObjectInner,
+        vim_push_register: crate::vim::actions::PushRegister,
+        vim_push_replace: crate::vim::actions::PushReplace,
+        vim_push_set_mark: crate::vim::actions::PushSetMark,
+        vim_push_yank: crate::vim::actions::PushYank,
+        vim_redo: crate::vim::actions::Redo,
+        vim_repeat_change: crate::vim::actions::RepeatChange,
+        vim_repeat_find: crate::vim::actions::RepeatFind,
+        vim_repeat_find_reversed: crate::vim::actions::RepeatFindReversed,
+        vim_reselect_visual: crate::vim::actions::ReselectVisual,
+        vim_right: crate::vim::actions::Right,
+        vim_search_next: crate::vim::actions::SearchNext,
+        vim_search_prev: crate::vim::actions::SearchPrev,
+        vim_search_word_backward: crate::vim::actions::SearchWordBackward,
+        vim_search_word_forward: crate::vim::actions::SearchWordForward,
+        vim_start_of_document: crate::vim::actions::StartOfDocument,
+        vim_start_of_line: crate::vim::actions::StartOfLine,
+        vim_substitute_char: crate::vim::actions::SubstituteChar,
+        vim_substitute_line: crate::vim::actions::SubstituteLine,
+        vim_toggle_case: crate::vim::actions::ToggleCase,
+        vim_toggle_comment: crate::vim::actions::ToggleComment,
+        vim_undo: crate::vim::actions::Undo,
+        vim_up: crate::vim::actions::Up,
+        vim_visual_change: crate::vim::actions::VisualChange,
+        vim_visual_char: crate::vim::actions::VisualChar,
+        vim_visual_delete: crate::vim::actions::VisualDelete,
+        vim_visual_indent: crate::vim::actions::VisualIndent,
+        vim_visual_line: crate::vim::actions::VisualLine,
+        vim_visual_outdent: crate::vim::actions::VisualOutdent,
+        vim_visual_swap_ends: crate::vim::actions::VisualSwapEnds,
+        vim_visual_yank: crate::vim::actions::VisualYank,
+        vim_window_bottom: crate::vim::actions::WindowBottom,
+        vim_window_middle: crate::vim::actions::WindowMiddle,
+        vim_window_top: crate::vim::actions::WindowTop,
+        vim_yank_line: crate::vim::actions::YankLine,
+    }
+);
+
 impl Focusable for LiveMarkdownView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus.clone()
@@ -6769,8 +7376,12 @@ impl EntityInputHandler for LiveMarkdownView {
         cx: &mut Context<Self>,
     ) {
         // 只读/搜索面板聚焦/失焦：静默丢弃（**不**置 stop，避免平台仍在
-        // 派发的 `on_key` 被吞）。
-        if self.read_only || self.search_panel_focused(window, cx) || !self.focus.is_focused(window)
+        // 派发的 `on_key` 被吞）。vim Normal/Visual 下文本输入也必须让路，
+        // 否则平台输入处理器仍会把命令字符当文本插入。
+        if self.read_only
+            || self.vim_blocks_text_input()
+            || self.search_panel_focused(window, cx)
+            || !self.focus.is_focused(window)
         {
             return;
         }
@@ -6807,7 +7418,10 @@ impl EntityInputHandler for LiveMarkdownView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || self.search_panel_focused(window, cx) || !self.focus.is_focused(window)
+        if self.read_only
+            || self.vim_blocks_text_input()
+            || self.search_panel_focused(window, cx)
+            || !self.focus.is_focused(window)
         {
             return;
         }
@@ -6914,7 +7528,7 @@ impl EntityInputHandler for LiveMarkdownView {
     }
 
     fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        !self.read_only && self.focus.is_focused(window)
+        !self.read_only && !self.vim_blocks_text_input() && self.focus.is_focused(window)
     }
 }
 
@@ -8338,7 +8952,7 @@ impl Render for LiveMarkdownView {
             let (caret_block_width, caret_block_text) = if caret_vis.is_some() {
                 let src_line = self.buffer.line(row.line).unwrap_or("");
                 let ch = src_line.chars().nth(cursor.col);
-                Self::caret_block_for(self.cursor_shape, ch, &base, font_size, caret_h, window, cx)
+                Self::caret_block_for(self.effective_cursor_shape(), ch, &base, font_size, caret_h, window, cx)
             } else {
                 (CURSOR_WIDTH, None)
             };
@@ -8374,7 +8988,7 @@ impl Render for LiveMarkdownView {
         // the flag so call sites stay unchanged.
         let mut first_row_el = true;
         // `render_line` needs lots of context: build rows inline via closure.
-        let cursor_shape = self.cursor_shape;
+        let cursor_shape = self.effective_cursor_shape();
         let mut live_line = |pi: usize,
                              paints: &mut HashMap<usize, RowPaint>,
                              entity: &Entity<Self>,
@@ -10426,7 +11040,7 @@ impl Render for LiveMarkdownView {
                                         cell_caret_h,
                                     )
                                     .with_cell_segs(plan.segs.clone(), content.clone())
-                                    .with_caret_shape(self.cursor_shape)
+                                    .with_caret_shape(self.effective_cursor_shape())
                                     .with_caret_opacity(caret_opacity)
                                     .with_caret_metric_height(caret_metric_height)
                                     .with_cell_key(row_line, col),
@@ -10494,7 +11108,7 @@ impl Render for LiveMarkdownView {
                                         px(0.0),
                                     )
                                     .with_cell_segs(plan.segs.clone(), content.clone())
-                                    .with_caret_shape(self.cursor_shape)
+                                    .with_caret_shape(self.effective_cursor_shape())
                                     .with_cell_key(row_line, col),
                                 );
                             }
@@ -10782,11 +11396,11 @@ impl Render for LiveMarkdownView {
                                 CURSOR_WIDTH,
                                 px(26.),
                             )
-                            .with_caret_shape(self.cursor_shape)
+                            .with_caret_shape(self.effective_cursor_shape())
                             .with_caret_opacity(caret_opacity)
                             .with_caret_metric_height(caret_metric_height)
                             .with_caret_block(
-                                if self.cursor_shape.is_block_like() {
+                                if self.effective_cursor_shape().is_block_like() {
                                     (px(26.) * 0.6).max(CURSOR_WIDTH)
                                 } else {
                                     CURSOR_WIDTH
@@ -10854,6 +11468,12 @@ impl Render for LiveMarkdownView {
         };
 
         let (stat_chars, stat_lines, sel_chars) = self.status_bar_counts();
+        let vim_label = self
+            .vim
+            .as_ref()
+            .map(|vim| vim.mode.indicator())
+            .unwrap_or("Vim");
+        let vim_on = self.vim.is_some();
         let show_outline = self.show_outline;
         let show_source = self.show_source;
         let focus_mode = self.focus_mode;
@@ -10880,6 +11500,31 @@ impl Render for LiveMarkdownView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
+                    .child(
+                        div()
+                            .id("live-vim-chip")
+                            .debug_selector(|| "live-vim-chip".into())
+                            .cursor_pointer()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .when(vim_on, |this| {
+                                this.bg(ui.accent.opacity(0.15)).text_color(ui.accent)
+                            })
+                            .when(!vim_on, |this| {
+                                this.bg(ui.panel_background.opacity(0.4))
+                            })
+                            .hover(|this| this.bg(ui.tab_hover_background))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.toggle_vim(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(vim_label),
+                    )
                     .child(format!("行 {}, 列 {}", cursor.line + 1, cursor.col + 1))
                     .child(format!("共 {stat_chars} 字 · {stat_lines} 行"))
                     .when_some(sel_chars, |this, n| {
@@ -11514,9 +12159,101 @@ impl Render for LiveMarkdownView {
         }
 
         // Preview-parity container: centered 780px column, no editor chrome.
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        key_context.add("LiveMarkdown");
+        if let Some(vim) = self.vim.as_ref() {
+            vim.extend_key_context(&mut key_context);
+        } else {
+            key_context.add(crate::vim::NO_VIM_CONTEXT);
+        }
+        let vim_action_entity = cx.entity();
         div()
             .id("live-markdown")
-            .key_context("LiveMarkdown")
+            .key_context(key_context)
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_change_to_end_of_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_1))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_2))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_3))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_4))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_5))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_6))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_7))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_8))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_count_9))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_delete_char))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_delete_to_end_of_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_down))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_end_of_document))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_end_of_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_first_non_whitespace))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_first_non_whitespace_down))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_half_page_down))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_half_page_up))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_indent))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_after))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_before))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_end_of_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_insert_first_non_whitespace))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_join_lines))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_left))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_matching_bracket))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_next_word_end))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_next_word_start))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_normal_mode))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_object_key_action))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_object_word))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_open_line_above))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_open_line_below))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_outdent))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_page_down))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_page_up))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_paste_after))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_paste_before))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_previous_word_start))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_change))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_delete))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_find_after))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_find_backward))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_find_before))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_find_forward))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_jump_mark))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_jump_mark_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_object_around))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_object_inner))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_register))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_replace))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_set_mark))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_push_yank))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_redo))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_repeat_change))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_repeat_find))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_repeat_find_reversed))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_reselect_visual))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_right))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_search_next))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_search_prev))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_search_word_backward))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_search_word_forward))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_start_of_document))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_start_of_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_substitute_char))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_substitute_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_toggle_case))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_toggle_comment))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_undo))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_up))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_change))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_char))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_delete))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_indent))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_line))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_outdent))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_swap_ends))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_visual_yank))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_window_bottom))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_window_middle))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_window_top))
+            .on_action(window.listener_for(&vim_action_entity, Self::vim_yank_line))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key(event, window, cx);
@@ -19216,5 +19953,234 @@ mod live_reveal_stability_tests {
                 && (f32::from(back.size.height) - f32::from(before.size.height)).abs() < 0.5,
             "工具栏收起不得移动表格：{before:?} → {back:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod vim_markdown_tests {
+    use super::*;
+    use crate::vim::VimMode;
+    use gpui::{Entity, InputEvent as _, KeyDownEvent, Keystroke, Render, TestAppContext, VisualTestContext};
+
+    struct LiveHost {
+        view: Entity<LiveMarkdownView>,
+    }
+
+    impl Render for LiveHost {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> impl IntoElement {
+            div().size_full().child(self.view.clone())
+        }
+    }
+
+    fn live_vim<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> (Entity<LiveMarkdownView>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::settings::SettingsStore::init_for_test(cx);
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::SettingsStore::update_user(cx, |content| {
+                content.vim.enabled = true;
+            });
+            crate::keymap::reload(cx);
+            crate::vim::init(cx);
+            crate::components::input::state::init(cx);
+        });
+        let cell = std::cell::RefCell::new(None);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| LiveMarkdownView::with_text(text, cx));
+            let focus = view.read(cx).focus_handle();
+            window.focus(&focus, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            LiveHost { view }
+        });
+        let _ = host;
+        (cell.into_inner().unwrap(), cx)
+    }
+
+    fn text_of(view: &Entity<LiveMarkdownView>, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |v, _| v.text())
+    }
+
+    fn mode_of(view: &Entity<LiveMarkdownView>, cx: &mut VisualTestContext) -> VimMode {
+        view.read_with(cx, |v, _| {
+            v.vim.as_ref().expect("vim 应已启用").mode
+        })
+    }
+
+    fn cursor_byte(view: &Entity<LiveMarkdownView>, cx: &mut VisualTestContext) -> usize {
+        view.read_with(cx, |v, _| v.vim_cursor_byte())
+    }
+
+    fn press(cx: &mut VisualTestContext, keystroke: &str) {
+        let parsed = Keystroke::parse_with_os(keystroke, crate::keymap::default_operating_system())
+            .expect("击键应可解析")
+            .with_simulated_ime();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke: parsed,
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    fn press_all(cx: &mut VisualTestContext, keys: &str) {
+        for key in keys.split_whitespace() {
+            press(cx, key);
+        }
+    }
+
+    fn type_text(cx: &mut VisualTestContext, text: &str) {
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn live_editor_normal_mode_swallows_text_and_moves(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "hello world\n");
+        assert_eq!(mode_of(&view, cx), VimMode::Normal);
+
+        press(cx, "l");
+        assert_eq!(cursor_byte(&view, cx), 1);
+        press(cx, "h");
+        assert_eq!(cursor_byte(&view, cx), 0);
+
+        press(cx, "z");
+        press(cx, "q");
+        type_text(cx, "zq");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.replace_text_in_range(None, "INSERTED", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(text_of(&view, cx), "hello world\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_insert_escape_and_undo(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "abc\n");
+        press(cx, "shift-a");
+        assert_eq!(mode_of(&view, cx), VimMode::Insert);
+
+        type_text(cx, "XY");
+        assert_eq!(text_of(&view, cx), "abcXY\n");
+
+        press(cx, "escape");
+        assert_eq!(mode_of(&view, cx), VimMode::Normal);
+        assert_eq!(cursor_byte(&view, cx), 4, "Esc 后光标落到最后输入的字符上");
+
+        press(cx, "u");
+        assert_eq!(text_of(&view, cx), "abc\n", "一次 Insert 会话可一步撤销");
+        press(cx, "ctrl-r");
+        assert_eq!(text_of(&view, cx), "abcXY\n", "ctrl-r 重做插入");
+    }
+
+    #[gpui::test]
+    fn live_editor_operator_delete_and_change(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "hello world\n");
+        press_all(cx, "d w");
+        assert_eq!(text_of(&view, cx), "world\n");
+
+        let (view, cx) = live_vim(cx, "hello world\n");
+        press_all(cx, "c w");
+        assert_eq!(mode_of(&view, cx), VimMode::Insert);
+        type_text(cx, "HI");
+        press(cx, "escape");
+        assert_eq!(text_of(&view, cx), "HI world\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_visual_delete_and_text_object(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "hello\n");
+        press_all(cx, "v l d");
+        assert_eq!(text_of(&view, cx), "llo\n");
+        assert_eq!(mode_of(&view, cx), VimMode::Normal);
+
+        let (view, cx) = live_vim(cx, "hello world\n");
+        press_all(cx, "d i w");
+        assert_eq!(text_of(&view, cx), " world\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_dot_repeats_modification(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "abc\n");
+        press(cx, "x");
+        assert_eq!(text_of(&view, cx), "bc\n");
+        press(cx, ".");
+        assert_eq!(text_of(&view, cx), "c\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_find_char_uses_keystroke_interceptor(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "hello\n");
+        press(cx, "f");
+        press(cx, "l");
+        assert_eq!(cursor_byte(&view, cx), 2, "f l 应跳到第一个 l");
+    }
+
+    #[gpui::test]
+    fn live_editor_toggle_comment_line(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "hello\n");
+        press_all(cx, "g c");
+        assert_eq!(text_of(&view, cx), "<!-- hello -->\n");
+        press_all(cx, "g c");
+        assert_eq!(text_of(&view, cx), "hello\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_line_operations_and_paste(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "one\ntwo\n");
+        press_all(cx, "d d");
+        assert_eq!(text_of(&view, cx), "two\n");
+
+        let (view, cx) = live_vim(cx, "one\ntwo\n");
+        press_all(cx, "y y");
+        press(cx, "p");
+        assert_eq!(text_of(&view, cx), "one\none\ntwo\n");
+
+        let (view, cx) = live_vim(cx, "one\ntwo\n");
+        press(cx, "o");
+        assert_eq!(mode_of(&view, cx), VimMode::Insert);
+        type_text(cx, "X");
+        press(cx, "escape");
+        assert_eq!(text_of(&view, cx), "one\nX\ntwo\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_visual_line_indent_and_join(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "one\ntwo\n");
+        press(cx, "shift-v");
+        press(cx, "j");
+        press(cx, ">");
+        assert_eq!(text_of(&view, cx), "    one\n    two\n");
+
+        let (view, cx) = live_vim(cx, "one\ntwo\n");
+        press(cx, "shift-j");
+        assert_eq!(text_of(&view, cx), "one two\n");
+    }
+
+    #[gpui::test]
+    fn live_editor_toggle_vim_updates_view_and_keymap(cx: &mut TestAppContext) {
+        let (view, cx) = live_vim(cx, "abc\n");
+        assert!(view.read_with(cx, |v, _| v.vim.is_some()));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.toggle_vim(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.vim.is_none()), "关闭后应清空 vim 状态");
+        type_text(cx, "Z");
+        assert_eq!(text_of(&view, cx), "Zabc\n", "关闭 vim 后应恢复普通文本输入");
     }
 }

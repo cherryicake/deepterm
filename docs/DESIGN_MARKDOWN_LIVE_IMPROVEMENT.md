@@ -20,7 +20,12 @@
 **非目标（本期不做，保留为独立议题）**
 
 - 源码/预览分栏（只读预览 tab 已按产品决策删除）。
-- 多光标、live 内 Vim 模式（涉及 `EditorModel` 交互内核重写）。
+- 多光标。
+
+> 注：live 内 Vim 模式已按 Winc 架构接入——独立 crate `crates/vim`（`engine.rs`）通过
+> `VimHost` 抽象同时适配代码编辑器（`InputState`）与 Markdown 实时编辑器
+> （`LiveMarkdownView`）复用，二者共用同一套 action、motion/object/operator、
+> 寄存器与 undo 分组逻辑，不再维护第二套实现。
 - 将 `EditorModel` 从行表快照迁移到 rope/增量文本（收益需先有性能数据支撑）。
 - 引入 LaTeX 编译、EPUB 阅读等 Winc 周边能力。
 

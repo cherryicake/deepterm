@@ -224,6 +224,11 @@ impl LiveBuffer {
         )
     }
 
+    /// Break model typing coalescing (vim history group boundary).
+    pub fn break_coalescing(&mut self) {
+        self.model.break_coalescing();
+    }
+
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         self.model.selection()
     }

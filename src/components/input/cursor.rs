@@ -15,20 +15,7 @@ use gpui::{App, Bounds, Hsla, Pixels, Point, ShapedLine, TextAlign, Window, poin
 use super::blink_cursor::CURSOR_WIDTH;
 use crate::components::cursor_animation::{CursorQuad, CursorShape as AnimCursorShape};
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum CursorShape {
-    #[default]
-    Bar,
-    Block,
-    Underline,
-    Hollow,
-}
-
-impl CursorShape {
-    pub fn is_block_like(self) -> bool {
-        matches!(self, CursorShape::Block | CursorShape::Hollow)
-    }
-}
+pub use crate::vim::CursorShape;
 
 impl From<CursorShape> for AnimCursorShape {
     fn from(shape: CursorShape) -> Self {

@@ -1,0 +1,16 @@
+[package]
+name = "vim"
+description = "Vim/Nvim 引擎：模式与待决状态、motion/object/operator、寄存器/标记，以及宿主无关的 VimHost/VimActions 抽象。"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+gpui.workspace = true
+ropey.workspace = true
+schemars.workspace = true
+serde.workspace = true
+sum-tree.workspace = true
+
+[lints]
+workspace = true

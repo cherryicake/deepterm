@@ -88,6 +88,7 @@ use crate::file_manager::filesystem::RemoteFileSystem;
 use crate::file_manager::watcher::{FsChangeEvent, FsChangeKind, WatcherContext};
 use crate::ssh::SshConnectionConfig;
 use crate::theme::ActiveTheme;
+use crate::vim::engine::VimActions as _;
 use crate::workspace::tab_bar::{DraggedTab, TabBar, TabItem};
 
 const EDITOR_DEFAULT_WIDTH: f32 = 680.0;

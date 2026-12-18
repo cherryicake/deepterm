@@ -15,8 +15,22 @@
 //! 这样 `3d2w`、`"ayy`、`ci"` 这类组合是「栈 + 计数」的自然结果，
 //! 而不需要为每种前缀组合新增一个模式。
 
-use crate::components::input::CursorShape;
-use crate::settings::VimContent;
+/// 光标形状（与编辑器 UI 共用同一枚举，由应用层
+/// `components::input::CursorShape` 重导出）。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Bar,
+    Block,
+    Underline,
+    Hollow,
+}
+
+impl CursorShape {
+    pub fn is_block_like(self) -> bool {
+        matches!(self, CursorShape::Block | CursorShape::Hollow)
+    }
+}
 
 /// 编辑语义上的模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,8 +238,13 @@ impl Default for VimState {
 }
 
 impl VimState {
-    pub fn from_settings(settings: &VimContent) -> Self {
-        let mode = match settings.default_mode.as_str() {
+    /// 从应用设置构造初始状态（设置解析留在应用集成层）。
+    pub fn from_config(
+        default_mode: &str,
+        normal_cursor_shape: &str,
+        relative_line_numbers: bool,
+    ) -> Self {
+        let mode = match default_mode {
             "insert" => VimMode::Insert,
             // 未知值回落到 Normal：vim 的默认起点，也是唯一不会让用户
             // 「以为坏了」的选项。
@@ -235,8 +254,8 @@ impl VimState {
         Self {
             mode,
             last_mode: mode,
-            normal_cursor_shape: parse_cursor_shape(&settings.normal_cursor_shape),
-            relative_line_numbers: settings.relative_line_numbers,
+            normal_cursor_shape: parse_cursor_shape(normal_cursor_shape),
+            relative_line_numbers,
             ..Self::default()
         }
     }

@@ -750,6 +750,27 @@ impl EditorModel {
         self.goal_col = None;
     }
 
+    /// Keep the cursor on the last character of a non-empty line when a
+    /// vertical motion lands on a shorter line (vim Normal semantics). Keeps
+    /// `goal_col` intact so subsequent vertical steps still remember the
+    /// original preferred column.
+    pub fn clamp_cursor_to_last_char(&mut self) {
+        let line = self.cursor.line;
+        let Some(text) = self.lines.get(line) else {
+            return;
+        };
+        let len = text.chars().count();
+        if len > 0 && self.cursor.col >= len {
+            self.cursor.col = len - 1;
+        }
+    }
+
+    /// Break single-char typing coalescing so the next insert starts a new
+    /// undo step (vim history grouping hook). Does not record a step itself.
+    pub fn break_coalescing(&mut self) {
+        self.coalescing = false;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

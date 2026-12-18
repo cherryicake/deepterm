@@ -16,6 +16,7 @@ use std::rc::Rc;
 use super::{ExCancel, ExComplete, ExHistoryNext, ExHistoryPrev, ExSubmit};
 use crate::components::input::{EditorInput, InputState, RopeExt as _};
 use crate::theme::ActiveTheme;
+use crate::vim::engine::VimActions as _;
 
 /// 行地址。范围端点可以是当前行、末行、数字、标记或整个缓冲区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

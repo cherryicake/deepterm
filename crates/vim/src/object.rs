@@ -11,7 +11,7 @@
 use ropey::Rope;
 
 use super::state::MotionKind;
-use crate::components::input::RopeExt as _;
+use crate::text::{RopeExt as _, is_word_char, word_range_at};
 
 /// 文本对象种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ fn find_word(
     around: bool,
 ) -> Option<(std::ops::Range<usize>, MotionKind)> {
     // 复用编辑器的词判定：与双击选词、同词高亮同一口径。
-    let word = crate::components::input::word_range_at(text, cursor).or_else(|| {
+    let word = word_range_at(text, cursor).or_else(|| {
         // 光标落在空白/标点上时，`iw` 选中的是那一段非空白字符
         // （vim 里 `diw` 在标点上会删掉该标点）。
         let kind = char_kind(text, cursor);
@@ -151,7 +151,7 @@ fn char_kind(text: &Rope, offset: usize) -> CharKind {
     match text.get_char(offset).ok() {
         None => CharKind::Whitespace,
         Some(ch) if ch.is_whitespace() => CharKind::Whitespace,
-        Some(ch) if crate::components::input::is_word_char(ch) => CharKind::Word,
+        Some(ch) if is_word_char(ch) => CharKind::Word,
         Some(_) => CharKind::Punct,
     }
 }

@@ -6,8 +6,10 @@
 //!
 //! 命名空间固定为 `vim`，与 Zed 一致，便于对照。
 //!
-//! handler 是 `InputState` 上的方法，由 `EditorInput` 渲染时经
-//! `window.listener_for(&state, InputState::vim_xxx)` 接线——与既有的
+//! handler 由共享引擎 [`crate::engine::VimActions`] 提供（通过
+//! [`crate::engine::VimHost`] 适配具体宿主），代码编辑器与 Markdown
+//! 实时编辑器分别经 `EditorInput` / `LiveMarkdownView` 的
+//! `window.listener_for(&entity, Type::vim_xxx)` 接线——与既有
 //! `editor::MoveLeft` 等 action 走同一条路径。
 
 use gpui::actions;
