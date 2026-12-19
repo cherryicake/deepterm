@@ -1060,32 +1060,10 @@ impl AppWindow {
         workspace.update(cx, |_, cx| {
             cx.emit(WorkspaceEvent::TabBarChanged);
         });
-        // 胶囊挂在**当前** workspace 的标签栏上：切换分组后要把入口重新挂到
-        // 新的那一条，否则胶囊还指着上一组的标签栏（点了没反应）。
-        self.rebind_workspace_chip(cx);
+        // 胶囊挂在**当前** workspace 的标签栏上：切换分组后立即把入口、
+        // 菜单项与选中态重新挂到新的那一条，否则胶囊还指着上一组的标签栏。
+        self.sync_sidebar_tab_groups(cx);
         cx.notify();
-    }
-
-    /// 把顶部胶囊（标签页组入口）挂到当前活动 workspace 的标签栏上。
-    ///
-    /// 胶囊的文案来自标签页组名，点击回落到侧边栏的选择器，因此只需要挂一次
-    /// 入口；文案随后由 `sync_sidebar_tab_groups` 每帧刷新。
-    fn rebind_workspace_chip(&self, cx: &mut Context<Self>) {
-        // 切换分组后标签栏是另一条，入口（回调）得重新挂上去；文案由
-        // `sync_sidebar_tab_groups` 的下一帧覆盖，这里先沿用旧的以免闪一下空。
-        let sidebar_for_chip = self.sidebar.clone();
-        let on_chip: crate::workspace::tab_bar::NewTabCallback =
-            std::rc::Rc::new(move |window, cx| {
-                sidebar_for_chip.update(cx, |sidebar, cx| {
-                    sidebar.open_tab_group_select(window, cx);
-                });
-            });
-        self.workspace.update(cx, |workspace, cx| {
-            workspace.tab_bar.update(cx, |bar, cx| {
-                let label = bar.workspace_chip_label().cloned();
-                bar.set_workspace_chip(label, Some(on_chip), cx);
-            });
-        });
     }
 
     fn defer_save_session(&mut self, cx: &mut Context<Self>) {
@@ -1188,8 +1166,14 @@ impl AppWindow {
             crate::workspace::sidebar::SidebarView::Keychain => "Keychain".into(),
             crate::workspace::sidebar::SidebarView::Theme => "主题".into(),
             crate::workspace::sidebar::SidebarView::Font => "字体".into(),
-            _ => tab_selected_label,
+            _ => tab_selected_label.clone(),
         };
+        let selected_group_id = self.active_tab_group_id();
+        // 囊中菜单只列标签页组，不含侧边栏一级菜单。
+        let chip_items: Vec<(SharedString, SharedString)> = items
+            .iter()
+            .map(|(id, label)| (SharedString::from(id.clone()), label.clone()))
+            .collect();
         let mut item_labels: Vec<SharedString> =
             items.into_iter().map(|(_, label)| label).collect();
         let separator_after = item_labels.len().checked_sub(1);
@@ -1204,33 +1188,30 @@ impl AppWindow {
             select.set_selected(selected_label.clone(), cx);
         });
 
-        // 顶部「空间胶囊」：herdr 的 Terminals LAYOUT 用一个胶囊显示当前 space
-        // 并点开选择器；deepterm 的对应概念是标签页组。文案与下拉的选中项同源，
-        // 只有在一级页（文件树）时才给胶囊——二级页（Host / 主题 / 字体…）的
-        // 选中态属于「菜单」，用它当胶囊文案会让人以为自己在某个标签页组里。
-        //
-        // 胶囊挂在**当前活动 workspace** 的标签栏上（不是默认那条）：切了分组
-        // 之后入口要跟着走，否则点它还在说上一组的名字。
-        let chip_label = (!matches!(
-            current_view,
-            crate::workspace::sidebar::SidebarView::Host
-                | crate::workspace::sidebar::SidebarView::Keychain
-                | crate::workspace::sidebar::SidebarView::Theme
-                | crate::workspace::sidebar::SidebarView::Font
-        ))
-        .then(|| selected_label.clone());
-        // 点胶囊 = 展开侧边栏的标签页组选择器（herdr 的 space picker 对应物），
-        // 与侧边栏顶部那个下拉是同一份 items / 同一个选中态。
-        let sidebar_for_chip = self.sidebar.clone();
-        let on_chip: crate::workspace::tab_bar::NewTabCallback =
-            std::rc::Rc::new(move |window, cx| {
-                sidebar_for_chip.update(cx, |sidebar, cx| {
-                    sidebar.open_tab_group_select(window, cx);
-                });
+        // 顶部「空间胶囊」：只在侧边栏关闭（且退出动画结束）时显示；
+        // 侧边栏打开后由侧边栏顶部那个「x个标签页」下拉接管切换标签页组，
+        // 两处入口不同时出现，避免重复。
+        let sidebar_open = self.sidebar.read(cx).is_visible_or_animating_out();
+        let chip_label = (!sidebar_open).then(|| tab_selected_label.clone());
+        // 点胶囊直接在胶囊下方弹出标签页组菜单，不展开侧边栏。
+        let app_window = cx.entity().downgrade();
+        let on_chip_select: crate::workspace::tab_bar::WorkspaceChipSelectCallback =
+            std::rc::Rc::new(move |group_id, window, cx| {
+                if let Some(app_window) = app_window.upgrade() {
+                    app_window.update(cx, |this, cx| {
+                        this.switch_tab_group_workspace(group_id.as_ref(), window, cx);
+                    });
+                }
             });
         self.workspace.update(cx, |workspace, cx| {
             workspace.tab_bar.update(cx, |bar, cx| {
-                bar.set_workspace_chip(chip_label, Some(on_chip.clone()), cx);
+                bar.set_workspace_chip(
+                    chip_label,
+                    chip_items,
+                    Some(SharedString::from(selected_group_id)),
+                    Some(on_chip_select),
+                    cx,
+                );
             });
         });
     }
@@ -1471,6 +1452,8 @@ impl AppWindow {
     /// 切换侧边栏显示/隐藏
     fn toggle_sidebar(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) {
         let needs_hide_task = self.sidebar.update(cx, |s, _cx| s.toggle());
+        // 侧边栏显隐直接决定终端标签栏的空间胶囊该不该出现。
+        self.sync_sidebar_tab_groups(cx);
         if needs_hide_task {
             let sidebar = self.sidebar.clone();
             let app_window = cx.entity();
@@ -1482,7 +1465,10 @@ impl AppWindow {
                     s.finish_animation();
                     cx.notify();
                 });
-                app_window.update(cx, |_, cx| cx.notify());
+                app_window.update(cx, |this, cx| {
+                    this.sync_sidebar_tab_groups(cx);
+                    cx.notify();
+                });
             }));
         } else {
             self._sidebar_hide_task = None;

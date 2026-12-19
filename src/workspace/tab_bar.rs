@@ -1,17 +1,20 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Action, Animation, AnimationExt as _, AnyElement, App, Bounds, Context, Div, ElementId, Entity,
-    FocusHandle, Hsla, IntoElement, MouseButton, Pixels, Point, Render, ScrollHandle, SharedString,
-    Stateful, TextRun, TextStyle, Transformation, Window, actions, div, ease_in_out,
-    ease_out_quint, percentage, px, rgb, svg,
+    Action, Animation, AnimationExt as _, AnyElement, App, Background, Bounds, BoxShadow, Context,
+    DismissEvent, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, IntoElement, MouseButton,
+    Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Subscription, TextRun, TextStyle,
+    Transformation, Window, actions, canvas, div, ease_in_out, ease_out_quint, linear_color_stop,
+    linear_gradient, percentage, point, px, rgb, svg,
 };
 
 use crate::agent::{AgentStatus, CLIAgent};
 use crate::assets::Icon;
-use crate::components::menu::{ContextMenuExt, PopupMenu};
+use crate::components::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use crate::components::tooltip::Tooltip;
 use crate::theme::{ActiveTheme, UiTheme};
 use crate::workspace::panel::DraggedPanel;
 
@@ -31,6 +34,9 @@ type TabCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App) + Send + Sync>
 type OptionalTabCallback = Option<TabCallback>;
 /// 无参数回调（如新建标签页）。
 pub type NewTabCallback = Rc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+/// 标签页组选择回调：参数为被选中的标签页组 ID。
+pub type WorkspaceChipSelectCallback =
+    Rc<dyn Fn(SharedString, &mut Window, &mut App) + Send + Sync>;
 /// Tab 重排回调：参数为被拖拽的 tab 与插入位（before 语义）。
 type TabReorderCallback = Rc<dyn Fn(DraggedTab, usize, &mut App) + Send + Sync>;
 /// Panel 拖放到 TabBar 的回调：参数为被拖放的 panel 与可选的插入位。
@@ -137,8 +143,8 @@ const EDITOR_TAB_LABEL_MAX_PX: f32 = EDITOR_TAB_MAX_WIDTH_PX
     - EDITOR_TAB_CLOSE_GAP_PX
     - EDITOR_TAB_CLOSE_SIZE_PX
     - EDITOR_TAB_PADDING_RIGHT_PX;
-/// 标签之间竖线的高度。
-const EDITOR_TAB_DIVIDER_HEIGHT_PX: f32 = 14.0;
+/// 标签之间竖线的高度（编辑器与终端托盘共用同一规格）。
+const TAB_DIVIDER_HEIGHT_PX: f32 = 14.0;
 /// 未保存改动圆点的直径。
 const EDITOR_TAB_MODIFIED_DOT_PX: f32 = 6.0;
 /// 标签文字大小。
@@ -169,20 +175,62 @@ pub const TRAY_BOTTOM_INSET_PX: f32 =
 // .max(0.0) 截断，总间距就悄悄大于卡片到其他边缘的距离。编译期守住。
 const _: () = assert!(TRAY_BOTTOM_INSET_PX > 0.0);
 const _: () = assert!(TRAY_BOTTOM_INSET_PX <= crate::theme::ISLAND_MARGIN_PX);
-/// 托盘圆角。
-const TRAY_RADIUS_PX: f32 = 16.0;
+/// 托盘圆角：高度 36 配 18，两端是完整半圆的胶囊（Liquid Glass 药丸）。
+const TRAY_RADIUS_PX: f32 = 18.0;
 /// 标签间距。
 const TRAY_GAP_PX: f32 = 3.0;
+/// 终端标签之间竖线的高度：比编辑器那 14px 略高，跟参考图的托盘比例一致。
+const TRAY_TAB_DIVIDER_HEIGHT_PX: f32 = 18.0;
 /// 标签宽度：等宽 + `flex_shrink(1)`，标签条不会随内容抖动。
 pub const TAB_WIDTH_PX: f32 = 260.0;
-/// 标签最小宽度：可被压缩，但不能压到看不见（再多标签也保证图标 + 名字）。
-const TAB_MIN_WIDTH_PX: f32 = 96.0;
-/// 标签圆角（比托盘小一档，形成「槽里嵌胶囊」的层次）。
-const TAB_RADIUS_TRAY_PX: f32 = 13.0;
+/// 托盘标签的内边距、内部间距与关闭槽尺寸。
+///
+/// 抽成常量是为了让最短宽度预算和实际布局共用同一组数字：两边各写一遍，
+/// 调整内边距后就可能出现「最短宽度装不下关闭按钮」或「留出一截空白」。
+const TRAY_TAB_PADDING_LEFT_PX: f32 = 5.0;
+const TRAY_TAB_PADDING_RIGHT_PX: f32 = 12.0;
+const TRAY_TAB_CONTENT_GAP_PX: f32 = 9.0;
+const TRAY_TAB_CLOSE_SIZE_PX: f32 = 16.0;
+const TRAY_TAB_BORDER_PX: f32 = 1.0;
+/// 标签最小宽度：压缩到极限时只保留程序方块与关闭按钮的占位，
+/// 名字 / 目录文字区被压到 0 并由自身裁剪掉。
+///
+/// 极限示例：方块 26 + 关闭槽 16 + 两处内部间距 18 + 左右内边距 17 + 边框 2
+/// = 79px。关闭按钮仍然只在悬停时显形（占位恒定，不引起宽度跳动）。
+const TAB_MIN_WIDTH_PX: f32 = TRAY_TAB_PADDING_LEFT_PX
+    + TILE_SIZE_PX
+    + TRAY_TAB_CONTENT_GAP_PX * 2.0
+    + TRAY_TAB_CLOSE_SIZE_PX
+    + TRAY_TAB_PADDING_RIGHT_PX
+    + TRAY_TAB_BORDER_PX * 2.0;
+/// 标签圆角：30 高的标签配 15，选中态是一枚独立的液态玻璃胶囊。
+const TAB_RADIUS_TRAY_PX: f32 = 15.0;
 /// 标签文字大小。
 const TAB_TEXT_PX: f32 = 13.0;
 /// 标签名字段的最大宽度：超过就省略，保证目录段总有位置。
 const TAB_TITLE_MAX_PX: f32 = 150.0;
+// ── 顶部「空间胶囊」（标签页组入口）尺寸 ─────────────────────────────────
+/// 胶囊高度（保持原来的 30px，不随托盘一起加高）。
+const WORKSPACE_CHIP_HEIGHT_PX: f32 = 30.0;
+const WORKSPACE_CHIP_PADDING_LEFT_PX: f32 = 12.0;
+const WORKSPACE_CHIP_PADDING_RIGHT_PX: f32 = 13.0;
+const WORKSPACE_CHIP_ICON_SIZE_PX: f32 = 15.0;
+const WORKSPACE_CHIP_GAP_PX: f32 = 8.0;
+/// 胶囊文字相对胶囊左缘的缩进：左内边距 + 图标 + 间距。
+const WORKSPACE_CHIP_TEXT_INSET_PX: f32 =
+    WORKSPACE_CHIP_PADDING_LEFT_PX + WORKSPACE_CHIP_ICON_SIZE_PX + WORKSPACE_CHIP_GAP_PX;
+/// PopupMenu 在带勾选/图标槽位时，文字相对弹窗左缘的缩进：
+/// 容器 p(6) + 菜单项 pl(8) + 勾选槽 18 + 槽与文字间距 6。
+const POPUP_MENU_TEXT_INSET_WITH_SLOT_PX: f32 = 38.0;
+/// PopupMenu 没有勾选/图标槽位时的文字缩进：容器 p(6) + 菜单项 pl(8)。
+const POPUP_MENU_TEXT_INSET_PLAIN_PX: f32 = 14.0;
+/// 悬停标签后多久在标签下方弹出完整文本气泡。
+///
+/// 与 gpui 原生 tooltip 的延迟接近：既避免鼠标划过整排标签时气泡乱闪，
+/// 又不会让用户觉得「悬停了却什么都没出现」。
+const TAB_TOOLTIP_DELAY_MS: u64 = 400;
+/// 悬停气泡与标签底边之间的间距。
+const TAB_TOOLTIP_OFFSET_Y_PX: f32 = 8.0;
 /// 程序方块边长。
 const TILE_SIZE_PX: f32 = 26.0;
 /// 叠放最下层相对单方块的比例。
@@ -385,7 +433,7 @@ impl Render for DragPreview {
                         // 就只剩图标和文字浮在桌面上，正是"文字在飘"的来源。
                         // 选中标签会再叠自己的抬起底色，所以两种状态都与原样一致。
                         .rounded(px(TAB_RADIUS_TRAY_PX))
-                        .bg(tray.tray)
+                        .bg(tray.tray_bg())
                         // 阴影给"被拿起来"的那一层浮起感；透明度只轻微下调，
                         // 过低的 opacity 会把同色系的方块和文字一起洗淡。
                         .opacity(0.98)
@@ -439,14 +487,23 @@ fn render_tray_tab_body(
     interactive: bool,
 ) -> Div {
     let is_active = visual.is_active;
-    let title_color = if is_active { tray.text } else { tray.muted };
+    let title_color = if is_active {
+        tray.text
+    } else {
+        tray.inactive_title
+    };
     let cwd_color = tray.dim;
+    let animation_key = &visual.animation_key;
 
     let label = div()
         .flex()
         .flex_row()
         .flex_1()
         .min_w_0()
+        // 文本区自己裁剪：即使子项因布局取整或超长内容算出比分配宽度更宽的
+        // 固有尺寸，也只能在文字区内省略，绝不能画到隔壁标签上。
+        .overflow_hidden()
+        .debug_selector(|| format!("{animation_key}-label"))
         .gap(px(6.0))
         .items_center()
         // 两个语义圆点：灰点 = 未保存改动，红点 = 「需要你看一眼」
@@ -473,34 +530,39 @@ fn render_tray_tab_body(
                     .bg(theme.error),
             )
         })
-        // herdr 把名字设为 `flex_none`、目录设 `truncate`：先保证「这是什么」
-        // 完整，再让「在哪儿」在剩余宽度里省略。名字本身也留一个最大宽度，
-        // 否则一个超长进程名会把目录段整段挤没。
+        // 名字优先、目录吃剩余宽度：名字以 `flex_initial`（basis auto、可收缩）
+        // 占住自己的固有宽度（上限 150），目录从 0 起步只拿剩下的空间。
+        // 标签被压窄时先让目录省略，名字仍放不下才跟着截断——旧的
+        // `flex_none` 让名字拒绝收缩，直接把整段文字溢出到相邻标签上。
         //
         // 这里**没有**任何"正在工作"的动效：herdr 的标签只是一块静态方块
         // 加点，agent 在干活也不让文字闪。动效会把注意力从"我要切到哪个
         // 标签"引开，而状态点已经足够表达"它在忙"。
         .child(
             div()
-                .flex_none()
+                .flex_initial()
                 .max_w(px(TAB_TITLE_MAX_PX))
                 .min_w_0()
+                .debug_selector(|| format!("{animation_key}-title"))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_size(px(TAB_TEXT_PX))
                         .text_color(title_color)
+                        .when(is_active, |this| this.font_weight(gpui::FontWeight::MEDIUM))
                         .child(visual.title.clone()),
                 ),
         )
         .when(!visual.cwd.is_empty(), |this| {
             this.child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(TAB_TEXT_PX))
                     .text_color(cwd_color)
+                    .debug_selector(|| format!("{animation_key}-cwd"))
                     .child(visual.cwd.clone()),
             )
         });
@@ -509,22 +571,26 @@ fn render_tray_tab_body(
         .h_full()
         .w(visual.width)
         .flex_shrink_1()
-        .min_w(px(TAB_MIN_WIDTH_PX))
-        .pl(px(5.0))
-        .pr(px(12.0))
-        .gap(px(9.0))
+        .min_w(TabBar::tray_tab_min_width(&visual.tiles))
+        .pl(px(TRAY_TAB_PADDING_LEFT_PX))
+        .pr(px(TRAY_TAB_PADDING_RIGHT_PX))
+        .gap(px(TRAY_TAB_CONTENT_GAP_PX))
         .flex()
         .flex_row()
         .items_center()
         .rounded(px(TAB_RADIUS_TRAY_PX))
         .border_1()
         .when(is_active, |this| {
-            this.bg(tray.selected).border_color(tray.selected_edge)
+            // 选中胶囊：竖向玻璃渐变 + hairline 描边 + 内侧顶部高光 + 浮起投影
+            this.bg(tray.selected_bg())
+                .border_color(tray.selected_edge)
+                .shadow(tray.selected_shadows(theme))
         })
         .when(!is_active, |this| {
             let this = this.border_color(gpui::transparent_black());
             if interactive {
-                this.hover(move |style| style.bg(tray.hover))
+                // 悬停时浮出一层很轻的玻璃，而不是一块实心色
+                this.hover(move |style| style.bg(tray.hover_bg()).border_color(tray.hover_edge))
             } else {
                 this
             }
@@ -541,7 +607,12 @@ fn render_tray_tab_body(
         Some(close) => body.child(close),
         // 预览里没有关闭按钮，但**留同样的宽度**：两边文字能截断到同样长度，
         // 拖动时标签不会突然变长。
-        None => body.child(div().flex_none().w(px(16.0)).h(px(16.0))),
+        None => body.child(
+            div()
+                .flex_none()
+                .w(px(TRAY_TAB_CLOSE_SIZE_PX))
+                .h(px(TRAY_TAB_CLOSE_SIZE_PX)),
+        ),
     };
     body
 }
@@ -715,6 +786,21 @@ impl TabItem {
                 color: None,
                 tint: true,
             },
+        }
+    }
+
+    /// 悬停气泡里展示的完整文本描述：`名字 目录`（缺省段自动省略）。
+    ///
+    /// 标签变窄后文字会被截断，气泡负责把「完整是什么」补回来；
+    /// 目录与名字之间用单个空格连接，与 `TerminalView::tab_label` 的拼法一致。
+    pub fn full_text_description(&self) -> String {
+        let title = self.label.trim();
+        let cwd = self.cwd_label.trim();
+        match (title.is_empty(), cwd.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => cwd.to_string(),
+            (false, true) => title.to_string(),
+            (false, false) => format!("{title} {cwd}"),
         }
     }
 
@@ -920,6 +1006,13 @@ pub struct TabBar {
     panel_drop_preview: Option<PanelDropPreview>,
     /// 当前悬停的标签 ID
     hovered_tab_id: Option<SharedString>,
+    /// 悬停延迟后准备显示完整文本气泡的标签 ID。
+    ///
+    /// 与 `hovered_tab_id` 分开：关闭按钮在悬停瞬间显形，完整文本气泡则延迟
+    /// 一小段时间再出现，避免鼠标扫过整排标签时一串气泡乱闪。
+    tooltip_tab_id: Option<SharedString>,
+    /// 悬停气泡的延迟任务；切换 / 离开标签时丢弃旧任务即可取消。
+    tooltip_task: Option<gpui::Task<()>>,
     /// 右键菜单的目标标签 ID
     context_menu_tab_id: Option<SharedString>,
     /// 拷贝地址回调
@@ -934,10 +1027,20 @@ pub struct TabBar {
     on_context_menu: Option<ContextMenuCallback>,
     /// 顶部「空间胶囊」的文案（herdr 的 space picker）：标签页组名。
     ///
-    /// `None` = 不显示胶囊（编辑器栏、或调用方没接线）。
+    /// `None` = 不显示胶囊（编辑器栏、或侧边栏已打开时）。
     workspace_chip_label: Option<SharedString>,
-    /// 点击胶囊的回调（打开标签页组选择器）。
-    on_workspace_chip: Option<NewTabCallback>,
+    /// 胶囊下拉菜单里的标签页组列表：`(组 ID, 显示名)`。
+    workspace_chip_items: Vec<(SharedString, SharedString)>,
+    /// 当前激活的标签页组 ID（用于菜单里的勾选态）。
+    workspace_chip_selected_id: Option<SharedString>,
+    /// 选择标签页组后的回调。
+    on_workspace_chip_select: Option<WorkspaceChipSelectCallback>,
+    /// 胶囊的窗口坐标 bounds（由内嵌 canvas 每帧记录），用于把下拉菜单
+    /// 定位在胶囊正下方。
+    workspace_chip_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// 点击胶囊弹出的标签页组菜单。
+    workspace_chip_menu: Option<Entity<PopupMenu>>,
+    workspace_chip_menu_subscription: Option<Subscription>,
 }
 
 impl TabBar {
@@ -957,6 +1060,8 @@ impl TabBar {
             on_tab_reorder: None,
             on_panel_drop: None,
             hovered_tab_id: None,
+            tooltip_tab_id: None,
+            tooltip_task: None,
             focus_handle,
             scroll_handle: ScrollHandle::new(),
             reorder_preview: None,
@@ -970,7 +1075,12 @@ impl TabBar {
             on_tab_reconnect_legacy: None,
             on_context_menu: None,
             workspace_chip_label: None,
-            on_workspace_chip: None,
+            workspace_chip_items: Vec::new(),
+            workspace_chip_selected_id: None,
+            on_workspace_chip_select: None,
+            workspace_chip_bounds: Rc::new(Cell::new(Bounds::default())),
+            workspace_chip_menu: None,
+            workspace_chip_menu_subscription: None,
         }
     }
 
@@ -1023,6 +1133,9 @@ impl TabBar {
         self.tabs.clear();
         self.active_tab_id = None;
         self.context_menu_tab_id = None;
+        self.hovered_tab_id = None;
+        self.tooltip_tab_id = None;
+        self.tooltip_task = None;
         cx.notify();
     }
 
@@ -1045,6 +1158,11 @@ impl TabBar {
         F: Fn(&mut Window, &mut App) + Send + Sync + 'static,
     {
         self.on_new_tab = Some(Rc::new(callback));
+    }
+
+    /// 新建标签回调的只读副本：按钮画在 TitleBar 右侧，需要从 TabBar 取回调。
+    pub fn new_tab_callback(&self) -> Option<NewTabCallback> {
+        self.on_new_tab.clone()
     }
 
     /// 设置重排回调。`insert_slot` 为重排前列表中的插入位（before 语义），
@@ -1104,25 +1222,125 @@ impl TabBar {
         self.on_context_menu = Some(Rc::new(callback));
     }
 
-    /// 设置顶部「空间胶囊」：文案 + 点击回调；`None` 表示不显示。
+    /// 设置顶部「空间胶囊」：文案 + 标签页组列表 + 当前组 + 选择回调；
+    /// `label = None` 表示隐藏胶囊（侧边栏已打开时由侧边栏顶部下拉接管）。
     pub fn set_workspace_chip(
         &mut self,
         label: Option<SharedString>,
-        on_click: Option<NewTabCallback>,
+        items: Vec<(SharedString, SharedString)>,
+        selected_id: Option<SharedString>,
+        on_select: Option<WorkspaceChipSelectCallback>,
         cx: &mut Context<Self>,
     ) {
         let changed = self.workspace_chip_label != label
-            || self.on_workspace_chip.is_some() != on_click.is_some();
-        self.workspace_chip_label = label;
-        self.on_workspace_chip = on_click;
-        if changed {
-            cx.notify();
+            || self.workspace_chip_items != items
+            || self.workspace_chip_selected_id != selected_id
+            || self.on_workspace_chip_select.is_some() != on_select.is_some();
+        if !changed {
+            return;
         }
+        if label.is_none()
+            || self.workspace_chip_items != items
+            || self.workspace_chip_selected_id != selected_id
+        {
+            self.workspace_chip_menu = None;
+            self.workspace_chip_menu_subscription = None;
+        }
+        self.workspace_chip_label = label;
+        self.workspace_chip_items = items;
+        self.workspace_chip_selected_id = selected_id;
+        self.on_workspace_chip_select = on_select;
+        cx.notify();
     }
 
     /// 当前胶囊文案（接线方切换 workspace 时用它保留/改写入口）。
     pub fn workspace_chip_label(&self) -> Option<&SharedString> {
         self.workspace_chip_label.as_ref()
+    }
+
+    /// 点击胶囊：直接弹出标签页组菜单（不展开侧边栏）。菜单已开时再点收起。
+    fn toggle_workspace_chip_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_chip_menu.is_some() {
+            self.close_workspace_chip_menu(cx);
+            return;
+        }
+        let Some(on_select) = self.on_workspace_chip_select.clone() else {
+            return;
+        };
+        if self.workspace_chip_items.is_empty() {
+            return;
+        }
+
+        let items = self.workspace_chip_items.clone();
+        let selected_id = self.workspace_chip_selected_id.clone();
+        let menu = PopupMenu::build(window, cx, move |mut menu, _window, _cx| {
+            for (id, label) in &items {
+                let checked = selected_id.as_deref() == Some(id.as_ref());
+                let id = id.clone();
+                let on_select = on_select.clone();
+                menu = menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(
+                    move |_event, window, cx| {
+                        on_select(id.clone(), window, cx);
+                    },
+                ));
+            }
+            menu
+        });
+        menu.update(cx, |menu, cx| {
+            menu.focus_handle(cx).focus(window, cx);
+        });
+        let subscription = cx.subscribe(&menu, move |this, _, _: &DismissEvent, cx| {
+            this.close_workspace_chip_menu(cx);
+        });
+        self.workspace_chip_menu = Some(menu);
+        self.workspace_chip_menu_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    fn close_workspace_chip_menu(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_chip_menu.is_none() {
+            return;
+        }
+        self.workspace_chip_menu = None;
+        self.workspace_chip_menu_subscription = None;
+        cx.notify();
+    }
+
+    fn render_workspace_chip_menu(&self) -> Option<AnyElement> {
+        let menu = self.workspace_chip_menu.clone()?;
+        let bounds = self.workspace_chip_bounds.get();
+        // 让菜单首项的文字（「x个标签页」）与胶囊文字左对齐：
+        // 菜单左缘 = 胶囊左缘 + 胶囊文字缩进 - 菜单文字缩进。
+        let has_check_slot = self
+            .workspace_chip_selected_id
+            .as_ref()
+            .is_some_and(|selected| {
+                self.workspace_chip_items
+                    .iter()
+                    .any(|(id, _)| id == selected)
+            });
+        let menu_text_inset = if has_check_slot {
+            POPUP_MENU_TEXT_INSET_WITH_SLOT_PX
+        } else {
+            POPUP_MENU_TEXT_INSET_PLAIN_PX
+        };
+        let offset_x = WORKSPACE_CHIP_TEXT_INSET_PX - menu_text_inset;
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .attach(bounds, gpui::Anchor::BottomLeft)
+                    .offset(point(px(offset_x), px(6.0)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "workspace-chip-menu".into())
+                            .child(menu),
+                    ),
+            )
+            .with_priority(101)
+            .into_any_element(),
+        )
     }
 
     /// 获取右键菜单的目标标签 ID
@@ -1133,6 +1351,36 @@ impl TabBar {
     /// 记录本次右键菜单归属的 tab（由菜单构建闭包调用，见 render_tab）。
     pub(crate) fn set_context_menu_tab(&mut self, tab_id: SharedString) {
         self.context_menu_tab_id = Some(tab_id);
+    }
+
+    /// 更新悬停标签，并在悬停一小段时间后弹出完整文本气泡。
+    ///
+    /// 关闭按钮等即时反馈仍由 `hovered_tab_id` 驱动；`tooltip_tab_id` 只在
+    /// 延迟任务确认「此刻还悬停在同一个标签上」后才写入，切到别的标签或
+    /// 移出时立刻清空，旧任务因 `Drop` 被取消。
+    fn set_hovered_tab(&mut self, hovered: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.hovered_tab_id == hovered {
+            return;
+        }
+        self.hovered_tab_id = hovered.clone();
+        self.tooltip_tab_id = None;
+        self.tooltip_task = None;
+
+        if let Some(tab_id) = hovered {
+            let weak = cx.weak_entity();
+            self.tooltip_task = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(TAB_TOOLTIP_DELAY_MS))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.hovered_tab_id.as_ref() == Some(&tab_id) {
+                        this.tooltip_tab_id = Some(tab_id.clone());
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        cx.notify();
     }
 
     pub fn add_tab(&mut self, tab: TabItem, cx: &mut Context<Self>) {
@@ -1166,6 +1414,13 @@ impl TabBar {
         // 右键菜单目标已不存在，避免后续 action 作用到过期 id
         if self.context_menu_tab_id.as_deref() == Some(id) {
             self.context_menu_tab_id = None;
+        }
+        if self.hovered_tab_id.as_deref() == Some(id) {
+            self.hovered_tab_id = None;
+            self.tooltip_task = None;
+        }
+        if self.tooltip_tab_id.as_deref() == Some(id) {
+            self.tooltip_tab_id = None;
         }
         cx.notify();
     }
@@ -1752,11 +2007,9 @@ impl TabBar {
                     div()
                         .absolute()
                         .left(px(-(EDITOR_TAB_GAP_PX / 2.0 + 0.5)))
-                        .top(px(
-                            (EDITOR_TAB_HEIGHT_PX - EDITOR_TAB_DIVIDER_HEIGHT_PX) / 2.0
-                        ))
+                        .top(px((EDITOR_TAB_HEIGHT_PX - TAB_DIVIDER_HEIGHT_PX) / 2.0))
                         .w(px(1.0))
-                        .h(px(EDITOR_TAB_DIVIDER_HEIGHT_PX))
+                        .h(px(TAB_DIVIDER_HEIGHT_PX))
                         .bg(divider_color),
                 )
             })
@@ -2143,7 +2396,7 @@ impl TabBar {
             streaming: false,
             agent_accent_rgb: None,
             // 关键：与普通标签一样**不是选中态**，宽度取**托盘里标签的
-            // 实际宽度**而不是名义 260——多标签时标签会被压缩到 96px 下限，
+            // 实际宽度**而不是名义 260——多标签时标签会被压缩到最短宽度，
             // 预览却按 260 画，插进去之前看到的就是一条比谁都宽的黑洞。
             is_active: false,
             width: tab_width,
@@ -2295,6 +2548,13 @@ impl TabBar {
         let theme = cx.theme().ui;
         let tray = Self::tray_colors(theme);
         let on_panel_drop = self.on_panel_drop.clone();
+        let dragged_id = self
+            .reorder_preview
+            .as_ref()
+            .map(|preview| preview.dragged_tab.tab_id.clone());
+
+        let workspace_chip_bounds = self.workspace_chip_bounds.clone();
+        let workspace_chip_menu = self.render_workspace_chip_menu();
 
         // 插入预览要占「落成后那个标签」的位置与宽度。标签在托盘里会被
         // 压缩（多标签时贴着 `TAB_MIN_WIDTH_PX` 下限），所以取已有标签的
@@ -2321,9 +2581,18 @@ impl TabBar {
                 ));
             }
             if let Some(tab) = self.tabs.get(index) {
-                tabs.push(self.render_tray_tab(tab, index, tray, cx));
+                let show_divider = should_draw_tab_divider(
+                    index,
+                    &self.tabs,
+                    self.active_tab_id.as_ref(),
+                    self.hovered_tab_id.as_ref(),
+                    dragged_id.as_ref(),
+                );
+                tabs.push(self.render_tray_tab(tab, index, tray, show_divider, cx));
             }
         }
+
+        let tooltip_overlay = self.render_tray_tooltip(theme);
 
         div()
             .id(self.id.clone())
@@ -2366,55 +2635,68 @@ impl TabBar {
                 cx,
                 self.on_tab_reconnect_legacy.clone(),
             ))
-            // 左侧「空间胶囊」：herdr 用一个胶囊显示当前 space 并点开选择器。
-            // deepterm 的对应概念是**标签页组**，胶囊显示组名、点开分组选择器。
-            // 没接回调时整块不出现（例如单组场景），保持标签条贴左。
-            .when_some(
-                self.on_workspace_chip
-                    .clone()
-                    .zip(self.workspace_chip_label.clone()),
-                |this, (callback, label)| {
-                    this.child(
-                        div()
-                            .id("workspace-chip")
-                            .flex_none()
-                            .h(px(30.0))
-                            .pl(px(10.0))
-                            .pr(px(12.0))
-                            .gap(px(8.0))
-                            .flex()
-                            .items_center()
-                            .rounded_full()
-                            .bg(tray.chip)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(tray.hover))
-                            .child(
-                                svg()
-                                    .size(px(15.0))
-                                    .text_color(tray.dim)
-                                    .path(Icon::Stack.path()),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(160.0))
-                                    .truncate()
-                                    .text_size(px(13.0))
-                                    .text_color(tray.text)
-                                    .child(label),
-                            )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_event, window, cx| {
-                                cx.stop_propagation();
-                                callback(window, cx);
-                            }),
-                    )
-                },
-            )
+            // 左侧「空间胶囊」：仅在侧边栏关闭时显示；点击直接在胶囊下方
+            // 弹出标签页组菜单（不展开侧边栏）。
+            .when_some(self.workspace_chip_label.clone(), |this, label| {
+                let chip_bounds = workspace_chip_bounds.clone();
+                this.child(
+                    div()
+                        .id("workspace-chip")
+                        .debug_selector(|| "workspace-chip".into())
+                        .relative()
+                        .flex_none()
+                        .h(px(WORKSPACE_CHIP_HEIGHT_PX))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        // 与托盘同一套 Liquid Glass 材质：竖向渐变 +
+                        // hairline 描边 + 内侧顶部高光 + 柔和投影。
+                        .bg(tray.chip_bg())
+                        .shadow(tray.surface_shadows(theme))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(tray.chip_hover_bg()))
+                        .child(
+                            div()
+                                .h_full()
+                                .pl(px(WORKSPACE_CHIP_PADDING_LEFT_PX))
+                                .pr(px(WORKSPACE_CHIP_PADDING_RIGHT_PX))
+                                .gap(px(WORKSPACE_CHIP_GAP_PX))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    svg()
+                                        .size(px(WORKSPACE_CHIP_ICON_SIZE_PX))
+                                        .text_color(tray.muted)
+                                        .path(Icon::Stack.path()),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(160.0))
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .text_color(tray.text)
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            canvas(move |bounds, _, _| chip_bounds.set(bounds), |_, _, _, _| {})
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_workspace_chip_menu(window, cx);
+                        })),
+                )
+            })
             .child(
-                // 托盘：标签列表的底，`p(3)` + `gap(3)` + 圆角 16 —— herdr 的
-                // 「一条胶囊槽里嵌着胶囊标签」。
+                // 托盘：标签列表的底，`p(3)` + `gap(3)` + 圆角 18 ——
+                // Liquid Glass 的一条药丸形玻璃槽里嵌着胶囊标签。
                 div()
                     .id("tab-tray")
                     .flex()
@@ -2431,7 +2713,9 @@ impl TabBar {
                     .gap(px(TRAY_GAP_PX))
                     .flex_nowrap()
                     .rounded(px(TRAY_RADIUS_PX))
-                    .bg(tray.tray)
+                    // Liquid Glass 托盘：轻渐变 + 细描边 + 顶部内侧高光 + 投影
+                    .bg(tray.tray_bg())
+                    .shadow(tray.surface_shadows(theme))
                     // 溢出滚动**挂在托盘自身**：它宽度是内容推出来的（`flex_shrink_1`
                     // + `min_w_0` 才是上限），套一层 `flex_1` 的内层容器会让托盘在
                     // 「内容宽度 ↔ 弹性子项宽度」之间循环求解，实测解出来是 0 宽，
@@ -2483,58 +2767,68 @@ impl TabBar {
             // （TitleBar 的拖拽区在 TabBar 之后，这里只是不让标签条吃掉它）。
             // `min_w_0` 是必须的：否则这块留白会把托盘挤到最小内容宽度以下。
             .child(div().flex_1().min_w_0().h_full())
-            // 右侧「新建标签」图标按钮（herdr 的 iconButton）。
-            //
-            // herdr 在这个位置还有第二个按钮（命令面板 `app.palette`）。
-            // deepterm 没有命令面板，硬凑一个按钮只会多出一个来路不明的
-            // 图标——设置入口本来就在侧边栏，这里不复制一份。
-            .when_some(self.on_new_tab.clone(), |this, callback| {
-                this.child(Self::render_tray_icon_button(
-                    "tm-new",
-                    Icon::Plus,
-                    tray,
-                    callback,
-                ))
-            })
+            .when_some(workspace_chip_menu, |this, menu| this.child(menu))
+            .when_some(tooltip_overlay, |this, overlay| this.child(overlay))
             .into_any_element()
     }
 
-    /// 托盘右侧的图标按钮（herdr 的 `iconButton`）：17px 图形、7px 内边距、
-    /// 8px 圆角，hover 时浮出一块底色。
-    fn render_tray_icon_button(
-        id: &'static str,
-        icon: Icon,
-        tray: TrayColors,
-        on_click: NewTabCallback,
-    ) -> AnyElement {
-        div()
-            .id(id)
-            .flex_none()
-            .p(px(7.0))
-            .rounded(px(8.0))
-            .cursor_pointer()
-            .hover(move |style| style.bg(tray.chip))
-            .child(svg().size(px(17.0)).text_color(tray.dim).path(icon.path()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_event, window, cx| {
-                cx.stop_propagation();
-                on_click(window, cx);
-            })
-            .into_any_element()
+    /// 悬停标签下方的完整文本气泡。
+    ///
+    /// 用 `deferred(anchored().attach(..))` 挂到标签正下方：托盘自身开了横向
+    /// 滚动并参与裁剪，气泡若画在托盘内部会被裁掉；`anchored` 以窗口坐标
+    /// 定位，并在靠近窗口边缘时自动贴边，不会把长路径顶出屏幕。
+    fn render_tray_tooltip(&self, theme: UiTheme) -> Option<AnyElement> {
+        let tooltip_id = self.tooltip_tab_id.as_ref()?;
+        // 悬停状态在标签被移除/切换后可能残留一帧；只有确实还悬停着的
+        // 标签才画气泡，且拖动重排期间不弹（避免挡住落点预览）。
+        if self.hovered_tab_id.as_ref() != Some(tooltip_id) {
+            return None;
+        }
+        if self.reorder_preview.is_some() || self.panel_drop_preview.is_some() {
+            return None;
+        }
+        let index = self.tabs.iter().position(|tab| &tab.id == tooltip_id)?;
+        let tab = self.tabs.get(index)?;
+        let text = tab.full_text_description();
+        if text.is_empty() {
+            return None;
+        }
+        let content_bounds = *self.current_tab_bounds().get(index)?;
+        // `ScrollHandle` 记录的是未滚动的窗口坐标，实际绘制位置还要加上
+        // 横向滚动偏移（向右滚动时偏移为负）。
+        let scroll_offset = self.scroll_handle.offset();
+        let target = Bounds {
+            origin: content_bounds.origin + scroll_offset,
+            size: content_bounds.size,
+        };
+
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopCenter)
+                    .attach(target, gpui::Anchor::BottomCenter)
+                    .offset(gpui::point(px(0.0), px(TAB_TOOLTIP_OFFSET_Y_PX)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        Tooltip::bubble(text, theme).debug_selector(|| "tab-tray-tooltip".into()),
+                    ),
+            )
+            .with_priority(100)
+            .into_any_element(),
+        )
     }
 
     /// 托盘里的单个标签（herdr `terminals-bar` 的 `tab()`）。
     ///
-    /// 布局：`[程序方块] [名字 (flex_none)] [目录 (truncate)]`，右侧 hover 时
-    /// 让方块变成关闭按钮——与 herdr「图标位置显示关闭」的取舍一致：不额外
-    /// 占宽，标签等宽也不抖。
+    /// 布局：`[程序方块] [名字 (优先收缩)] [目录 (truncate)] [关闭槽]`，
+    /// 关闭槽常驻占位、hover 才显形；空间不够时先省目录再截名字，极限时
+    /// 文字区收成 0，只保留方块与关闭槽。
     fn render_tray_tab(
         &self,
         tab: &TabItem,
         index: usize,
         tray: TrayColors,
+        show_divider: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().ui;
@@ -2551,8 +2845,8 @@ impl TabBar {
 
         // 标签本体**永远按名义宽度参与布局**（`TAB_WIDTH_PX` + `flex_shrink`），
         // 由托盘去压缩它。绝不能拿"上一帧量到的宽度"回填给自己：
-        // 那是个自我固化的反馈环——一旦某帧被压到 96px，之后每帧都按
-        // 96px 起算，`flex_shrink` 再也压不回 260，标签就永远窄着。
+        // 那是个自我固化的反馈环——一旦某帧被压到最短宽度，之后每帧都按
+        // 最短宽度起算，`flex_shrink` 再也压不回 260，标签就永远窄着。
         // （曾经这么写过，表现是插入/删除标签后整排宽度再也回不去。）
         let visual = self.tray_tab_visual(tab, px(TAB_WIDTH_PX));
 
@@ -2580,16 +2874,39 @@ impl TabBar {
             cx,
         );
 
+        let divider_key = tab_id.clone();
         let tab_inner = render_tray_tab_body(&visual, tray, theme, Some(close), true)
             .id(tab_id.clone())
+            .relative()
+            // 标签之间的短竖线：与编辑器标签栏同款、同显隐规则，画在
+            // `TRAY_GAP_PX` 间距正中；绝对定位，不参与 flex 布局。
+            .when(show_divider, move |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        // 绝对定位以 padding box 为基准，标签有 1px 描边，
+                        // 所以偏移里要扣掉描边宽度，线才能落在间距正中 / 标签正中。
+                        .left(px(-(TRAY_GAP_PX / 2.0 + 0.5 + TRAY_TAB_BORDER_PX)))
+                        .top(px((TRAY_TAB_HEIGHT_PX - TRAY_TAB_DIVIDER_HEIGHT_PX) / 2.0
+                            - TRAY_TAB_BORDER_PX))
+                        .w(px(1.0))
+                        .h(px(TRAY_TAB_DIVIDER_HEIGHT_PX))
+                        .rounded(px(0.5))
+                        .bg(tray.divider)
+                        .debug_selector(|| format!("tray-divider-{divider_key}")),
+                )
+            })
             .cursor_pointer()
             .on_hover(cx.listener({
                 let tab_id = tab_id.clone();
                 move |this, hovered: &bool, _window, cx| {
-                    let next = hovered.then(|| tab_id.clone());
-                    if this.hovered_tab_id != next {
-                        this.hovered_tab_id = next;
-                        cx.notify();
+                    if *hovered {
+                        this.set_hovered_tab(Some(tab_id.clone()), cx);
+                    } else if this.hovered_tab_id.as_ref() == Some(&tab_id) {
+                        // 只清自己的悬停：鼠标直接滑到相邻标签时，GPUI 可能
+                        // 先派发新标签的 true、再派发旧标签的 false；无条件
+                        // 清空会把新标签的悬停与气泡一起抹掉。
+                        this.set_hovered_tab(None, cx);
                     }
                 }
             }))
@@ -2715,12 +3032,16 @@ impl TabBar {
         on_tab_close: OptionalTabCallback,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // 圆形底按前景色做低透明度叠加：浅色主题下是浅灰圆底 + 深色 X，
+        // 暗色主题下是半透明浅色圆底 + 浅色 X；不再用被文字色染黑的
+        // 实心圆图标，避免浅色标签上出现一块突兀的黑圆。
+        let (close_bg, close_bg_hover) = Self::tray_close_backgrounds(tray);
         div()
             .id(format!("tab-close-{}", tab_id))
             .flex_none()
-            .w(px(16.0))
-            .h(px(16.0))
-            .rounded(px(4.0))
+            .w(px(TRAY_TAB_CLOSE_SIZE_PX))
+            .h(px(TRAY_TAB_CLOSE_SIZE_PX))
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
@@ -2728,12 +3049,13 @@ impl TabBar {
             // 常驻占位、hover 才显形：占位恒定，标签不会因为「鼠标移上来」
             // 改变宽度（那会让整排标签左右跳）。
             .opacity(if is_hovered { 1.0 } else { 0.0 })
-            .hover(move |style| style.bg(tray.hover))
+            .bg(close_bg)
+            .hover(move |style| style.bg(close_bg_hover))
             .child(
                 svg()
-                    .size(px(12.0))
+                    .size(px(11.0))
                     .text_color(if is_active { tray.text } else { tray.muted })
-                    .path(Icon::XmarkCircleFill.path()),
+                    .path(Icon::WindowClose.path()),
             )
             // 在 mouse_down 上直接关闭并停冒泡：标签挂了 `.on_drag`，按下后
             // 指针轻微抖动就会升级成拖拽并取消 click，导致关闭按钮偶发失灵。
@@ -2749,62 +3071,158 @@ impl TabBar {
             .into_any_element()
     }
 
-    /// herdr terminals-bar 的托盘颜色：标签条自己是一张 island 卡片，
-    /// 选中的标签从这张卡片上「浮」出来。
+    /// 关闭按钮的圆形底色（常态 / 悬停）。
     ///
-    /// island 布局下标题栏底色是 `island_frame_background()`（从卡片色往
-    /// 纯黑派生、对比度有保证），托盘因此直接取卡片色 `app_background`——
-    /// 与终端 / 编辑器 Panel 同一套「卡片叠在 frame 上」的关系，不会再
-    /// 出现「托盘压深一档后与 frame 几乎同色」的问题。
+    /// 用前景色叠低透明度而不是写死某一档灰：浅色主题下是浅灰圆底，
+    /// 暗色主题下是半透明浅色圆底，图标始终用 `tray.text` / `tray.muted`。
+    fn tray_close_backgrounds(tray: TrayColors) -> (Hsla, Hsla) {
+        (
+            Self::edge_with_contrast(tray.selected, tray.text, 1.15, 0.10),
+            Self::edge_with_contrast(tray.selected, tray.text, 1.30, 0.16),
+        )
+    }
+
+    /// 托盘与标签的 Liquid Glass 材质配色。
     ///
-    /// 五档颜色全部从主题令牌推导，不写死 herdr 的 `#1d1f22` / `#34373c`
-    /// 那套 hex：deepterm 有 31 个明暗主题，写死会在一半主题上糊掉。
-    /// 托盘的四个层次：**同色相、只动明度**的渐变阶梯。
+    /// 没有窗口级背景模糊可用时，用四层主题派生色模拟原生玻璃：
+    /// 1. 极轻的竖向明度渐变（顶部受光、底部略沉）；
+    /// 2. 细 hairline 描边（暗色是亮边反光，亮色是深色轮廓）；
+    /// 3. 内侧顶部高光（inset shadow）；
+    /// 4. 柔和投影，让胶囊浮在标题栏上。
     ///
-    /// 这是这块配色的核心约束。曾经的做法是各层取不同用途的主题令牌
-    /// （托盘 = `app_background` 压深、选中 = `elevated_background`、
-    /// 悬停 = 另一套半透明覆盖），结果四层的**色相并不一致**：
-    /// monokai 的应用背景是 `#272822`（H70 暖褐绿）、`elevated_background`
-    /// 是 `#48483e`（H60），rose-pine-dawn 更是差 22°。于是「黑褐色的底上
-    /// 浮出一块黑绿色的标签」，看着像两套配色拼在一起。
-    ///
-    /// 令牌是按各自用途调的（`elevated_background` 表示「抬起一档」、
-    /// `tab_active_background` 是旧标签栏的选中态），拿来拼托盘必然跑色。
-    /// 所以这里改成只从 `app_background` 取色相与饱和度，明度按
-    /// 「应用背景 → 托盘 → 悬停 → 选中」单向递增，层级靠亮度而非换色建立。
+    /// 色相与饱和度一律从 `app_background` 派生（只动明度），保证 31 个内置
+    /// 主题下不会出现「黑褐色底浮出黑绿色标签」的跨色系拼贴感；曾经的教训
+    /// 是各层分别取 `elevated_background` / `tab_active_background` 等不同
+    /// 用途的令牌，色相相差 10–22°，看起来像两套配色拼在一起。
+    /// 明度按「应用背景 → 托盘 → 悬停 → 选中」朝高光方向单向递增，
+    /// 层级靠亮度而非换色建立。
     fn tray_colors(theme: UiTheme) -> TrayColors {
         let dark = theme.text.l > 0.5;
         let app = theme.app_background;
 
-        // 托盘底 = 卡片色。标题栏已是更深的 frame 色（由
-        // `island_frame_background` 保证对比度），托盘不再需要自己压深；
-        // 它与终端 / 编辑器 Panel 一样，靠「卡片色 vs frame」获得层次。
-        let tray = app;
+        // 暗色主题直接取卡片色；亮色主题按需把托盘压暗，让选中标签能
+        // 像参考图那样向白色「浮起来」，同时不能压到和标题栏 frame 融为一体。
+        // 不同浅色主题（奶白 / 冷白）对「白」的余量不同，所以在保持
+        // 选中胶囊与托盘有足够层级的前提下，只压到刚好够用。
+        let tray = if dark {
+            app
+        } else {
+            Self::shift_lightness(app, -0.015)
+        };
 
-        // 悬停与选中：都在托盘之上继续同向提亮，形成两级台阶。
-        // 台阶高度不同（选中比悬停更亮），所以「悬停」和「已选中」不会混淆。
-        let hover = Self::step_lightness(tray, tray, 1.06, dark, 0.026);
-        let selected = Self::step_lightness(tray, tray, 1.13, dark, 0.055);
+        // 悬停与选中都是两级可辨台阶：
+        // - 暗色主题：向高光方向提亮（深色底上的磨砂玻璃浮起）；
+        // - 亮色主题：向阴影方向压暗（浅色底上不能用近乎纯白的胶囊，
+        //   否则和白色背景糊在一起；略微压暗的磨砂玻璃更有层次）。
+        let (hover, selected) = if dark {
+            (
+                Self::step_lightness(tray, tray, 1.045, 0.006),
+                Self::step_lightness(tray, tray, 1.13, 0.008),
+            )
+        } else {
+            (
+                Self::step_darkness(tray, tray, 1.05, 0.008),
+                Self::step_darkness(tray, tray, 1.12, 0.012),
+            )
+        };
+        // 暗色下空间胶囊比托盘亮一档；亮色下托盘已接近白，胶囊与托盘
+        // 取同一底色，层级改由竖向渐变与描边/投影表达，避免顶到纯白后
+        // 没有提亮余量。
+        let chip = if dark {
+            Self::shift_lightness(tray, 0.030)
+        } else {
+            tray
+        };
+
+        // 渐变不写死明度增量（近黑 / 近白主题上同样增量带来的对比度
+        // 会相差好几倍）：一律按「相对底色达到目标对比度」求停靠点，
+        // 保证 31 个主题的受光坡度观感一致。
+        let tray_top = Self::step_lightness(tray, tray, if dark { 1.10 } else { 1.055 }, 0.008);
+        let tray_bottom = Self::step_darkness(tray, tray, if dark { 1.05 } else { 1.035 }, 0.006);
+        let selected_top =
+            Self::step_lightness(selected, selected, if dark { 1.16 } else { 1.05 }, 0.006);
+        let selected_bottom =
+            Self::step_darkness(selected, selected, if dark { 1.10 } else { 1.065 }, 0.006);
+        let hover_top = Self::step_lightness(hover, hover, if dark { 1.10 } else { 1.04 }, 0.006);
+        let hover_bottom = Self::step_darkness(hover, hover, if dark { 1.05 } else { 1.06 }, 0.006);
+        let chip_top = Self::step_lightness(chip, chip, if dark { 1.12 } else { 1.06 }, 0.008);
+        let chip_bottom = Self::step_darkness(chip, chip, if dark { 1.05 } else { 1.04 }, 0.006);
+
+        // 所有边框都用「叠到实际表面后的对比度」反推透明度：
+        // 低对比主题（solarized / ayu / one）不会糊成看不见，同时保持细线。
+        // 原生液态玻璃没有明显亮边：描边压到几乎不可见的细线，层级主要靠
+        // 渐变、内侧暗边和投影来塑造。
+        let glass_edge =
+            Self::edge_with_contrast(tray, theme.text, if dark { 1.06 } else { 1.04 }, 0.04);
+        let selected_edge =
+            Self::edge_with_contrast(selected, theme.text, if dark { 1.10 } else { 1.08 }, 0.05);
+        let hover_edge = Self::edge_with_contrast(tray, theme.text, 1.04, 0.03);
+
+        // 文字色统一做可读性兜底：不只对着托盘底，还要在最亮 / 最暗的
+        // 标签表面（选中 / 悬停 / 空间胶囊）上都站得住，避免 solarized-dark、
+        // ayu-light 等低对比主题出现「选中后字变糊」。
+        let ink_toward: Hsla = if dark {
+            rgb(0xffffff).into()
+        } else {
+            rgb(0x000000).into()
+        };
+        let text = Self::ensure_readable(theme.text, ink_toward, selected, 4.5);
+        let text = Self::ensure_readable(text, ink_toward, tray, 4.5);
+        let text = Self::ensure_readable(text, ink_toward, chip, 4.5);
+        let muted = Self::ensure_readable(theme.text_muted, ink_toward, tray, 3.0);
+        let muted = Self::ensure_readable(muted, ink_toward, hover, 3.0);
+        let muted = Self::ensure_readable(muted, ink_toward, chip, 3.0);
+        let inactive_title = muted.blend(text.opacity(if dark { 0.38 } else { 0.30 }));
+        let inactive_title = Self::ensure_readable(inactive_title, ink_toward, tray, 4.0);
+        let inactive_title = Self::ensure_readable(inactive_title, ink_toward, hover, 4.0);
+        let inactive_title = Self::ensure_readable(inactive_title, ink_toward, selected, 4.0);
+        let dim = Self::ensure_readable(theme.icon_muted, ink_toward, tray, 2.4);
+        let dim = Self::ensure_readable(dim, ink_toward, selected, 2.4);
+        let dim = Self::ensure_readable(dim, ink_toward, hover, 2.4);
+        let divider = Self::edge_with_contrast(tray, theme.text, 1.30, 0.14);
 
         TrayColors {
+            is_dark: dark,
             tray,
+            tray_top,
+            tray_bottom,
             selected,
-            // 描边：从边框色微调，只用于选中标签的 1px 边缘高光。
-            selected_edge: if dark {
-                theme.border.blend(gpui::rgba(0xffffff14).into())
-            } else {
-                theme.border.blend(gpui::rgba(0x00000014).into())
-            },
+            selected_top,
+            selected_bottom,
+            selected_edge,
             hover,
-            // 胶囊（左侧分组按钮）与右侧图标按钮的底：比托盘再亮一点，
-            // 与悬停同档——它们和「悬停中的标签」在视觉上是同一层。
-            chip: Self::step_lightness(tray, tray, 1.10, dark, 0.045),
-            text: theme.text,
-            muted: theme.text_muted,
-            // 目录段：比标题淡，但不能淡到看不见（macos26-light 的
-            // `icon_muted` 对托盘底只有 1.33，目录名基本消失）。
-            dim: Self::ensure_readable(theme.icon_muted, theme.text, tray, 2.4),
+            hover_top,
+            hover_bottom,
+            hover_edge,
+            chip,
+            chip_top,
+            chip_bottom,
+            glass_edge,
+            text,
+            muted,
+            inactive_title,
+            dim,
+            divider,
         }
+    }
+
+    /// 边框色：把 `ink` 按 alpha 叠到 `surface` 上，直到对比度达标。
+    ///
+    /// 比写死透明度稳：不同主题的 text 与表面亮度差很多，同样 16% 的
+    /// 描边在 solarized-dark 上几乎看不见、在 macos26-dark 上又太亮。
+    fn edge_with_contrast(surface: Hsla, ink: Hsla, min_ratio: f32, start: f32) -> Hsla {
+        let mut alpha = start.clamp(0.0, 1.0);
+        for _ in 0..40 {
+            let edge = ink.opacity(alpha);
+            if Self::contrast_ratio(surface.blend(edge), surface) >= min_ratio {
+                return edge;
+            }
+            alpha = (alpha + 0.02).min(1.0);
+            if alpha >= 1.0 {
+                return ink;
+            }
+        }
+        ink
     }
 
     /// 只改明度、保持色相与饱和度。`delta` 为正提亮、为负压暗。
@@ -2819,22 +3237,37 @@ impl TabBar {
         }
     }
 
-    /// 沿「与托盘相反的方向」逐档提亮，直到对比度达标。
+    /// 朝高光方向（更亮）逐档提纯，直到与 `against` 的对比度达标。
     ///
-    /// 暗色主题往亮推、亮色主题往暗推——这样层级永远是「离背景更远」，
-    /// 且不影响色相。
-    fn step_lightness(color: Hsla, against: Hsla, min_ratio: f32, dark: bool, start: f32) -> Hsla {
-        let direction = if dark { 1.0 } else { -1.0 };
+    /// 暗色与亮色都往上提：暗色里是「浮起的高光」，亮色里是压暗的托盘上
+    /// 「向白色浮起的玻璃」，与参考图一致；只动 L，不引入色相漂移。
+    fn step_lightness(color: Hsla, against: Hsla, min_ratio: f32, start: f32) -> Hsla {
         let mut delta = start;
-        // 最多 20 档（≈0.24 明度差）：足够覆盖纯黑/纯白背景，又不会跑满。
-        for _ in 0..20 {
-            let candidate = Self::shift_lightness(color, direction * delta);
+        // 最多 36 档（≈0.22 明度差）：步长 0.006 足够细腻，又覆盖纯黑/纯白。
+        for _ in 0..36 {
+            let candidate = Self::shift_lightness(color, delta);
             if Self::contrast_ratio(candidate, against) >= min_ratio {
                 return candidate;
             }
-            delta += 0.012;
+            delta += 0.006;
         }
-        Self::shift_lightness(color, direction * delta)
+        Self::shift_lightness(color, delta)
+    }
+
+    /// 朝阴影方向逐档压暗，直到与 `against` 的对比度达标。
+    ///
+    /// 亮色主题的悬停 / 选中胶囊用它：只压明度、保持主题色相，避免
+    /// 选中标签接近纯白后与浅色背景融在一起。
+    fn step_darkness(color: Hsla, against: Hsla, min_ratio: f32, start: f32) -> Hsla {
+        let mut delta = start;
+        for _ in 0..36 {
+            let candidate = Self::shift_lightness(color, -delta);
+            if Self::contrast_ratio(candidate, against) >= min_ratio {
+                return candidate;
+            }
+            delta += 0.006;
+        }
+        Self::shift_lightness(color, -delta)
     }
 
     /// 文字色可读性兜底：不够对比时朝 `toward` 靠拢（通常传正文色）。
@@ -2970,6 +3403,30 @@ impl TabBar {
         stack.into_any_element()
     }
 
+    /// 程序方块（含叠放）在标签左侧占的宽度。
+    ///
+    /// 单独抽出来给「最短标签宽度」预算用：叠放层数越多，方块区越宽，
+    /// 最短宽度也得跟着放宽，否则极限压缩时关闭按钮会被挤出胶囊。
+    fn program_tiles_width(tiles: &[TileProgram]) -> f32 {
+        let visible = tiles.len().min(TILE_STACK_MAX);
+        if visible <= 1 {
+            return TILE_SIZE_PX;
+        }
+        let top_px =
+            TILE_SIZE_PX * (TILE_STACK_SCALE + TILE_STACK_SCALE_STEP * (visible as f32 - 1.0));
+        top_px + TILE_STACK_STEP_PX * (visible as f32 - 1.0)
+    }
+
+    /// 单个标签在托盘里可被压缩到的最短宽度。
+    ///
+    /// 固定内容 = 左右内边距 + 程序方块区 + 两处内部间距 + 关闭槽 + 左右描边，
+    /// 文字区不占最短宽度（会被压到 0 并裁剪）。单方块时恰好等于
+    /// [`TAB_MIN_WIDTH_PX`]：最短只看到图标与关闭按钮占位。
+    fn tray_tab_min_width(tiles: &[TileProgram]) -> Pixels {
+        let extra = Self::program_tiles_width(tiles) - TILE_SIZE_PX;
+        px(TAB_MIN_WIDTH_PX + extra)
+    }
+
     fn render_program_tiles(
         tiles: &[TileProgram],
         status: Option<AgentStatus>,
@@ -2992,11 +3449,9 @@ impl TabBar {
         }
 
         let step = px(TILE_STACK_STEP_PX);
-        // 最高的一层（最上层）最大。
-        let top_px =
-            TILE_SIZE_PX * (TILE_STACK_SCALE + TILE_STACK_SCALE_STEP * (visible as f32 - 1.0));
         // 整叠宽度：最后一层完整、前面每层各让出 `step`。
-        let width = px(top_px) + step * (visible as f32 - 1.0);
+        // 与最短宽度预算共用同一份计算，避免两处各算各的。
+        let width = px(Self::program_tiles_width(shown));
         // 高度取满尺寸的槽位：叠放的方块比单个略小，但**占位高度不变**，
         // 否则标签里的文字基线会随 panel 数量上下跳。
         let slot = px(TILE_SIZE_PX);
@@ -3158,14 +3613,168 @@ impl TabBar {
 /// 托盘样式的颜色集合（见 [`TabBar::tray_colors`]）。
 #[derive(Clone, Copy)]
 struct TrayColors {
+    is_dark: bool,
     tray: Hsla,
+    tray_top: Hsla,
+    tray_bottom: Hsla,
     selected: Hsla,
+    selected_top: Hsla,
+    selected_bottom: Hsla,
     selected_edge: Hsla,
     hover: Hsla,
+    hover_top: Hsla,
+    hover_bottom: Hsla,
+    hover_edge: Hsla,
     chip: Hsla,
+    chip_top: Hsla,
+    chip_bottom: Hsla,
+    glass_edge: Hsla,
     text: Hsla,
     muted: Hsla,
+    inactive_title: Hsla,
     dim: Hsla,
+    divider: Hsla,
+}
+
+impl TrayColors {
+    fn glass_gradient(top: Hsla, bottom: Hsla) -> Background {
+        linear_gradient(
+            180.0,
+            linear_color_stop(top, 0.0),
+            linear_color_stop(bottom, 1.0),
+        )
+    }
+
+    fn tray_bg(self) -> Background {
+        Self::glass_gradient(self.tray_top, self.tray_bottom)
+    }
+
+    fn chip_bg(self) -> Background {
+        Self::glass_gradient(self.chip_top, self.chip_bottom)
+    }
+
+    fn chip_hover_bg(self) -> Background {
+        Self::glass_gradient(
+            TabBar::shift_lightness(self.chip_top, 0.022),
+            TabBar::shift_lightness(self.chip_bottom, 0.012),
+        )
+    }
+
+    fn hover_bg(self) -> Background {
+        Self::glass_gradient(self.hover_top, self.hover_bottom)
+    }
+
+    fn selected_bg(self) -> Background {
+        Self::glass_gradient(self.selected_top, self.selected_bottom)
+    }
+
+    /// 外层玻璃表面（托盘 / 空间胶囊）的投影 + 细描边 + 顶部内侧反光。
+    ///
+    /// 描边用 `inset shadow` 而不是 `border`：后者会占掉内容区 1.5px，
+    /// 把托盘里的标签高度从 30 压到 28.5；inset 光环不参与布局，
+    /// 能保持标签宽度 / 高度预算完全不变。
+    fn surface_shadows(self, theme: UiTheme) -> Vec<BoxShadow> {
+        let white: Hsla = rgb(0xffffff).into();
+        let black: Hsla = rgb(0x000000).into();
+        vec![
+            // 近影收紧轮廓
+            BoxShadow {
+                color: theme.shadow.opacity(if self.is_dark { 0.44 } else { 0.22 }),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            // 远影柔和悬空
+            BoxShadow {
+                color: theme.shadow.opacity(if self.is_dark { 0.26 } else { 0.10 }),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            },
+            // 顶部极轻的受光：不做明显高亮边
+            BoxShadow {
+                color: white.opacity(if self.is_dark { 0.04 } else { 0.16 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // 顶部柔化薄雾
+            BoxShadow {
+                color: white.opacity(if self.is_dark { 0.02 } else { 0.08 }),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // 底部内侧暗边：制造玻璃厚度
+            BoxShadow {
+                color: black.opacity(if self.is_dark { 0.20 } else { 0.05 }),
+                offset: point(px(0.0), px(-1.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // hairline 外轮廓（不占布局）
+            BoxShadow {
+                color: self.glass_edge,
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.75),
+                inset: true,
+            },
+        ]
+    }
+
+    /// 选中标签胶囊的投影 + 内侧高光：比外层更强一档，形成「浮起」层次。
+    fn selected_shadows(self, theme: UiTheme) -> Vec<BoxShadow> {
+        let white: Hsla = rgb(0xffffff).into();
+        let black: Hsla = rgb(0x000000).into();
+        vec![
+            // 近影
+            BoxShadow {
+                color: theme.shadow.opacity(if self.is_dark { 0.38 } else { 0.13 }),
+                offset: point(px(0.0), px(1.5)),
+                blur_radius: px(4.0),
+                spread_radius: px(-0.5),
+                inset: false,
+            },
+            // 柔化环境影
+            BoxShadow {
+                color: theme.shadow.opacity(if self.is_dark { 0.18 } else { 0.05 }),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(10.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            // 顶部极轻受光：不再画明显的 1px 镜面亮线
+            BoxShadow {
+                color: white.opacity(if self.is_dark { 0.05 } else { 0.16 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // 顶部柔光
+            BoxShadow {
+                color: white.opacity(if self.is_dark { 0.03 } else { 0.10 }),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // 底部内侧暗边
+            BoxShadow {
+                color: black.opacity(if self.is_dark { 0.16 } else { 0.05 }),
+                offset: point(px(0.0), px(-1.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ]
+    }
 }
 
 impl Render for TabBar {
@@ -3388,9 +3997,11 @@ mod tests {
         );
         // 26 的标签放进 30 高的标签栏，上下各留 2（见 `render_compact`）。
         assert_eq!(EDITOR_TAB_HEIGHT_PX + 2.0 * 2.0, 30.0);
-        // 胶囊与终端标签同款圆角；26 高配 13，两端正好是完整半圆。
-        assert_eq!(EDITOR_TAB_RADIUS_PX, TAB_RADIUS_TRAY_PX);
+        // 编辑器标签保持 26 高配 13 的完整半圆；终端托盘标签是独立胶囊，
+        // 30 高配 15，同样是完整半圆。
         assert_eq!(EDITOR_TAB_RADIUS_PX, EDITOR_TAB_HEIGHT_PX / 2.0);
+        assert_eq!(TAB_RADIUS_TRAY_PX, TRAY_TAB_HEIGHT_PX / 2.0);
+        assert_eq!(TRAY_RADIUS_PX, TRAY_HEIGHT_PX / 2.0);
     }
 
     #[test]
@@ -3630,6 +4241,376 @@ mod tests {
         assert_eq!(order, ["t1", "t2"]);
     }
 
+    /// 模拟顶部标题栏里的横向容器：宽度跟窗口走，高度固定 44。
+    struct TitleBarStripHost {
+        bar: Entity<TabBar>,
+    }
+
+    impl Render for TitleBarStripHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w_full().h(px(44.0)).child(self.bar.clone())
+        }
+    }
+
+    /// 给胶囊留出真实标题栏里交通灯 / 左边距的空间，避免菜单被窗口边缘的
+    /// 8px snap 边距推回来。
+    struct PaddedTitleBarHost {
+        bar: Entity<TabBar>,
+    }
+
+    impl Render for PaddedTitleBarHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w_full()
+                .h(px(44.0))
+                .pl(px(100.0))
+                .child(self.bar.clone())
+        }
+    }
+
+    /// 托盘变窄时标签应压在最短宽度上并保持间距，不能互相重叠；
+    /// 最短宽度只够放程序方块 + 关闭槽（文字区为 0）。
+    #[gpui::test]
+    fn narrow_tray_clamps_tabs_to_min_width_without_overlap(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let tabs: Vec<TabItem> = (0..3)
+            .map(|i| {
+                let mut tab = TabItem::new(format!("t{i}"), "lingsi-ubuntu");
+                tab.cwd_label = "~/Documents/workspace/deepterm".into();
+                tab
+            })
+            .collect();
+        let bar = cx.update(|cx| TabBar::new_with_tabs("narrow-tray", cx, tabs));
+        let window = cx.open_window(size(px(220.), px(44.)), {
+            let bar = bar.clone();
+            move |_, _| TitleBarStripHost { bar: bar.clone() }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let items = bar.read_with(&visual, |bar, _| bar.current_tab_bounds());
+        assert_eq!(items.len(), 3, "三个标签都必须参与布局");
+        for (index, bounds) in items.iter().enumerate() {
+            assert_eq!(
+                bounds.size.width,
+                px(TAB_MIN_WIDTH_PX),
+                "窗口压到极限时第 {index} 个标签应停在最短宽度"
+            );
+        }
+        for pair in items.windows(2) {
+            let gap = pair[1].left() - pair[0].right();
+            assert_eq!(
+                gap,
+                px(TRAY_GAP_PX),
+                "压缩后的标签之间只能保留托盘间距，不能互相覆盖"
+            );
+        }
+
+        // 最短宽度下文字区必须完全收起：名字 / 目录不能溢出到胶囊外或
+        // 压在相邻标签的程序方块上（截屏里那团重叠文字的根因）。
+        for index in 0..3 {
+            let tab = items[index];
+            let label_sel: &'static str =
+                Box::leak(format!("tray-t{index}-label").into_boxed_str());
+            let title_sel: &'static str =
+                Box::leak(format!("tray-t{index}-title").into_boxed_str());
+            let cwd_sel: &'static str = Box::leak(format!("tray-t{index}-cwd").into_boxed_str());
+            let label = visual.debug_bounds(label_sel).expect("文字区应有布局");
+            let title = visual.debug_bounds(title_sel).expect("标题应有布局");
+            let cwd = visual.debug_bounds(cwd_sel).expect("目录应有布局");
+            assert!(
+                label.size.width <= px(1.0),
+                "最短标签里文字区应被压到 0：{label:?}"
+            );
+            for child in [title, cwd] {
+                assert!(
+                    child.left() >= tab.left() - px(0.5) && child.right() <= tab.right() + px(0.5),
+                    "文字必须限制在自己的胶囊内：tab={tab:?}, child={child:?}"
+                );
+            }
+        }
+
+        // 中等宽度（标签被压缩但仍给文字留空间）时，标题必须收缩在文字区
+        // 内并由目录先让位，不能把文字画到下一枚标签上。
+        visual.simulate_resize(size(px(400.), px(44.)));
+        visual.run_until_parked();
+        let items = bar.read_with(&visual, |bar, _| bar.current_tab_bounds());
+        let tab = items[0];
+        let label_sel: &'static str = Box::leak("tray-t0-label".to_string().into_boxed_str());
+        let title_sel: &'static str = Box::leak("tray-t0-title".to_string().into_boxed_str());
+        let cwd_sel: &'static str = Box::leak("tray-t0-cwd".to_string().into_boxed_str());
+        let label = visual.debug_bounds(label_sel).expect("文字区应有布局");
+        let title = visual.debug_bounds(title_sel).expect("标题应有布局");
+        let cwd = visual.debug_bounds(cwd_sel).expect("目录应有布局");
+        assert!(
+            label.left() >= tab.left() && label.right() <= tab.right(),
+            "文字区不能超出标签：tab={tab:?}, label={label:?}"
+        );
+        assert!(
+            title.left() >= label.left() && title.right() <= label.right() + px(0.5),
+            "标题必须被限制在文字区内并截断：label={label:?}, title={title:?}"
+        );
+        assert!(
+            cwd.left() >= label.left() && cwd.right() <= label.right() + px(0.5),
+            "目录必须被限制在文字区内：label={label:?}, cwd={cwd:?}"
+        );
+        assert_eq!(
+            TabBar::tray_tab_min_width(&[]),
+            px(TAB_MIN_WIDTH_PX),
+            "单方块标签的最短宽度就是只留图标与关闭槽的预算"
+        );
+        let stacked = vec![
+            TabItem::new("x", "x").tile_program(),
+            TabItem::new("x", "x").tile_program(),
+            TabItem::new("x", "x").tile_program(),
+        ];
+        assert!(
+            TabBar::tray_tab_min_width(&stacked) > px(TAB_MIN_WIDTH_PX),
+            "叠放多个程序方块的标签，最短宽度要跟着方块区放宽"
+        );
+    }
+
+    /// 终端托盘的标签间分割线：复用编辑器同一套显隐规则，落在标签间距正中。
+    #[gpui::test]
+    fn tray_dividers_follow_editor_visibility_rules(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let tabs: Vec<TabItem> = (0..5)
+            .map(|i| TabItem::new(format!("t{i}"), format!("tab {i}")))
+            .collect();
+        let bar = cx.update(|cx| TabBar::new_with_tabs("divider-tray", cx, tabs));
+        bar.update(cx, |bar, cx| bar.set_active_tab("t4", cx));
+        let window = cx.open_window(size(px(600.), px(44.)), {
+            let bar = bar.clone();
+            move |_, _| TitleBarStripHost { bar: bar.clone() }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let divider = |visual: &mut gpui::VisualTestContext, id: &str| {
+            let selector: &'static str = Box::leak(format!("tray-divider-{id}").into_boxed_str());
+            visual.debug_bounds(selector)
+        };
+
+        // t4 是当前标签：t1/t2/t3 的分割线可见，t0 无邻居、t4 紧邻当前标签。
+        assert!(
+            divider(&mut visual, "t0").is_none(),
+            "首个标签左侧没有分割线"
+        );
+        assert!(divider(&mut visual, "t1").is_some());
+        assert!(divider(&mut visual, "t2").is_some());
+        assert!(divider(&mut visual, "t3").is_some());
+        assert!(
+            divider(&mut visual, "t4").is_none(),
+            "当前标签两侧不画分割线"
+        );
+
+        let items = bar.read_with(&visual, |bar, _| bar.current_tab_bounds());
+        let line = divider(&mut visual, "t1").expect("t1 左侧应有分割线");
+        assert_eq!(line.size.width, px(1.0));
+        assert_eq!(line.size.height, px(TRAY_TAB_DIVIDER_HEIGHT_PX));
+        let gap_center = (items[0].right() + items[1].left()) / 2.0;
+        let line_center = line.left() + line.size.width / 2.0;
+        assert!(
+            (gap_center - line_center).abs() <= px(0.5),
+            "分割线应位于两标签间距正中：gap={gap_center:?}, line={line:?}"
+        );
+        let tab_center_y = items[1].top() + items[1].size.height / 2.0;
+        let line_center_y = line.top() + line.size.height / 2.0;
+        assert!(
+            (tab_center_y - line_center_y).abs() <= px(0.5),
+            "分割线应与标签垂直居中：tab_y={tab_center_y:?}, line={line:?}"
+        );
+
+        // 悬停 t2：它自己两侧（t2/t3 左侧）的分割线隐藏，t1 左侧保留。
+        let hover_point = point(
+            items[2].left() + items[2].size.width / 2.0,
+            items[2].top() + items[2].size.height / 2.0,
+        );
+        visual.simulate_mouse_move(hover_point, None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(divider(&mut visual, "t1").is_some());
+        assert!(divider(&mut visual, "t2").is_none(), "悬停标签左侧不画");
+        assert!(divider(&mut visual, "t3").is_none(), "悬停标签右侧不画");
+        assert!(divider(&mut visual, "t4").is_none());
+
+        // 移出标签，收起悬停延迟任务。
+        visual.simulate_mouse_move(point(px(10.0), px(40.0)), None, gpui::Modifiers::none());
+        visual.run_until_parked();
+    }
+
+    /// 关闭按钮在浅色主题下用半透明圆底，并保证图标在圆底上可读。
+    #[test]
+    fn light_theme_close_button_adapts_to_translucent_circle() {
+        let themes = crate::theme::load_builtin_themes_for_tests();
+        let mut light_theme_count = 0;
+        for app in &themes {
+            let theme = app.ui;
+            if theme.text.l > 0.5 {
+                continue; // 只看浅色主题
+            }
+            light_theme_count += 1;
+            let tray = TabBar::tray_colors(theme);
+            let (close_bg, close_hover) = TabBar::tray_close_backgrounds(tray);
+
+            // 关闭按钮圆形底必须是低透明度叠加：与选中标签有细微层次，
+            // 但不会像纯黑实心圆那样抢眼；图标文字保持可读。
+            for bg in [close_bg, close_hover] {
+                let composited = tray.selected.blend(bg);
+                let step = TabBar::contrast_ratio(composited, tray.selected);
+                assert!(
+                    step > 1.01 && step < 1.6,
+                    "{}: 关闭按钮圆底对选中标签对比度应轻微可辨，实际 {step:.2}",
+                    app.id
+                );
+                let glyph = TabBar::contrast_ratio(tray.text, composited);
+                assert!(
+                    glyph >= 3.0,
+                    "{}: 关闭按钮图标对圆底对比度不足：{glyph:.2}",
+                    app.id
+                );
+            }
+        }
+        assert!(light_theme_count >= 5, "内置浅色主题数量异常");
+    }
+
+    /// 点击终端标签栏前面的「x个标签页」胶囊：直接在胶囊下方弹出标签页组
+    /// 菜单；胶囊隐藏时菜单必须一起收起。
+    #[gpui::test]
+    fn workspace_chip_click_opens_group_menu_below_chip(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let bar = cx.update(|cx| {
+            let bar = TabBar::new_with_tabs(
+                "workspace-chip-menu-bar",
+                cx,
+                vec![TabItem::new("t1", "zsh"), TabItem::new("t2", "vim")],
+            );
+            bar.update(cx, |bar, cx| {
+                bar.set_workspace_chip(
+                    Some("2个标签页".into()),
+                    vec![
+                        ("default".into(), "2个标签页".into()),
+                        ("group-1".into(), "工作区".into()),
+                    ],
+                    Some("default".into()),
+                    Some(Rc::new(|_group_id, _window, _cx| {})),
+                    cx,
+                );
+            });
+            bar
+        });
+        let window = cx.open_window(size(px(500.), px(300.)), {
+            let bar = bar.clone();
+            move |_, _| PaddedTitleBarHost { bar: bar.clone() }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let chip = visual
+            .debug_bounds("workspace-chip")
+            .expect("关闭侧边栏时胶囊应显示");
+        assert_eq!(chip.size.height, px(30.0), "胶囊高度保持 30px");
+        assert!(visual.debug_bounds("workspace-chip-menu").is_none());
+
+        let center = point(
+            chip.left() + chip.size.width / 2.0,
+            chip.top() + chip.size.height / 2.0,
+        );
+        visual.simulate_click(center, gpui::Modifiers::none());
+        visual.run_until_parked();
+
+        let menu = bar
+            .read_with(&visual, |bar, _| bar.workspace_chip_menu.clone())
+            .expect("点击胶囊应弹出标签页组菜单");
+        assert_eq!(
+            menu.read_with(&visual, |menu, _| menu.menu_items.len()),
+            2,
+            "菜单应列出全部标签页组"
+        );
+        let menu_bounds = visual
+            .debug_bounds("workspace-chip-menu")
+            .expect("胶囊菜单应完成布局");
+        assert!(
+            menu_bounds.top() >= chip.bottom(),
+            "菜单应弹在胶囊下方：chip={chip:?}, menu={menu_bounds:?}"
+        );
+        let expected_left =
+            chip.left() + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+        assert!(
+            (menu_bounds.left() - expected_left).abs() <= px(1.0),
+            "菜单首项文字应与胶囊文字左对齐：chip={chip:?}, menu={menu_bounds:?}"
+        );
+
+        // 侧边栏打开 → 胶囊与菜单同时隐藏。
+        bar.update(cx, |bar, cx| {
+            bar.set_workspace_chip(None, Vec::new(), None, None, cx);
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("workspace-chip").is_none());
+        assert!(
+            visual.debug_bounds("workspace-chip-menu").is_none(),
+            "胶囊隐藏后菜单必须一起关闭"
+        );
+        assert!(
+            bar.read_with(&visual, |bar, _| bar.workspace_chip_menu.is_none()),
+            "隐藏胶囊时应释放菜单实体"
+        );
+    }
+
+    /// 悬停标签一小段时间后，在标签正下方弹出完整文本气泡；移出后消失。
+    #[gpui::test]
+    fn hovering_tray_tab_shows_full_text_tooltip_below_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let mut tab = TabItem::new("t1", "zsh");
+        tab.cwd_label = "~/Documents/workspace/deepterm".into();
+        assert_eq!(
+            tab.full_text_description(),
+            "zsh ~/Documents/workspace/deepterm",
+            "气泡文本必须是名字 + 目录的完整描述"
+        );
+
+        let bar = cx.update(|cx| TabBar::new_with_tabs("tooltip-tray", cx, vec![tab]));
+        let window = cx.open_window(size(px(500.), px(300.)), {
+            let bar = bar.clone();
+            move |_, _| TitleBarStripHost { bar: bar.clone() }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let tab_bounds = bar.read_with(&visual, |bar, _| bar.current_tab_bounds()[0]);
+        visual.simulate_mouse_move(point(px(60.0), px(22.0)), None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("tab-tray-tooltip").is_none(),
+            "刚悬停时不应立刻弹气泡（延迟后再显示）"
+        );
+
+        visual
+            .executor()
+            .advance_clock(Duration::from_millis(TAB_TOOLTIP_DELAY_MS + 10));
+        visual.run_until_parked();
+        let tooltip = visual
+            .debug_bounds("tab-tray-tooltip")
+            .expect("悬停延迟后必须出现完整文本气泡");
+        assert!(
+            tooltip.top() >= tab_bounds.bottom(),
+            "气泡必须出现在标签下方：tab={tab_bounds:?}, tooltip={tooltip:?}"
+        );
+        let tab_center_x = tab_bounds.left() + tab_bounds.size.width / 2.0;
+        let tooltip_center_x = tooltip.left() + tooltip.size.width / 2.0;
+        assert!(
+            (tab_center_x - tooltip_center_x).abs() <= px(1.0),
+            "气泡应与悬停标签水平居中对齐：tab={tab_bounds:?}, tooltip={tooltip:?}"
+        );
+
+        // 移到标签外：气泡立即收起，避免残留在终端内容上。
+        visual.simulate_mouse_move(point(px(480.0), px(22.0)), None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("tab-tray-tooltip").is_none(),
+            "鼠标离开标签后气泡必须消失"
+        );
+    }
+
     /// 编辑器标签的布局契约：高度锁 26，宽度贴合文件名且停在 80–180 之间。
     ///
     /// 这不是像素洁癖：宽度如果跟着 hover / 关闭按钮出现而变化，切 tab 时
@@ -3844,8 +4825,8 @@ mod tests {
 
     /// 标签本体必须按**名义宽度**参与布局，不能把"上一帧量到的宽度"回填给自己。
     ///
-    /// 那是个自我固化的反馈环：某帧被 `flex_shrink` 压到 96px 以后，下一帧
-    /// 以 96px 为基准重新布局，`flex_shrink` 再没有余量把它撑回 260——标签
+    /// 那是个自我固化的反馈环：某帧被 `flex_shrink` 压到最短宽度以后，下一帧
+    /// 以最短宽度为基准重新布局，`flex_shrink` 再没有余量把它撑回 260——标签
     /// 就永远窄着，插入/删除标签后整排宽度再也回不去。
     ///
     /// 拖拽预览是另一回事：它脱离托盘、没有 flex 容器帮它收缩，必须自己
@@ -3876,7 +4857,7 @@ mod tests {
     }
 
     /// 插入预览必须和落成后的标签**同宽同高同圆角**，且宽度跟随托盘的
-    /// 实际标签宽度——多标签时标签会被压缩到 96px，预览却按 260 画的话，
+    /// 实际标签宽度——多标签时标签会被压缩到最短宽度，预览却按 260 画的话，
     /// 插进去之前看到的就是一条比谁都宽的黑洞。
     ///
     /// 这里钉住三条不变量（都是上一版真实踩过的）：
@@ -3897,9 +4878,11 @@ mod tests {
         // 不是"没有改动"：真正变的是圆角、方块、两段文字与底色。
         assert_eq!(TRAY_TAB_HEIGHT_PX, TRAY_HEIGHT_PX - TRAY_PADDING_PX * 2.0);
         assert_eq!(
-            TAB_RADIUS_TRAY_PX, EDITOR_TAB_RADIUS_PX,
-            "编辑器当前标签与终端标签共用同款胶囊圆角"
+            TAB_RADIUS_TRAY_PX,
+            TRAY_TAB_HEIGHT_PX / 2.0,
+            "终端选中标签是完整半圆的液态玻璃胶囊"
         );
+        assert_eq!(TRAY_RADIUS_PX, TRAY_HEIGHT_PX / 2.0);
 
         // 预览保留程序方块：插进标签栏后显示什么，拖动中就显示什么。
         assert_eq!(preview.program.name, program.name);
@@ -4050,6 +5033,211 @@ mod tests {
         assert!(
             failures.is_empty(),
             "托盘配色问题：\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Liquid Glass 材质必须具备四层结构：竖向渐变、顶部内侧高光、细描边、
+    /// 投影；且选中胶囊始终比托盘与悬停更亮（向高光方向浮起）。
+    #[test]
+    fn tray_glass_material_layers_follow_theme() {
+        let themes = crate::theme::load_builtin_themes_for_tests();
+        for app in &themes {
+            let tray = TabBar::tray_colors(app.ui);
+            for (name, top, bottom) in [
+                ("托盘", tray.tray_top, tray.tray_bottom),
+                ("空间胶囊", tray.chip_top, tray.chip_bottom),
+                ("悬停", tray.hover_top, tray.hover_bottom),
+                ("选中", tray.selected_top, tray.selected_bottom),
+            ] {
+                assert!(
+                    top.l > bottom.l,
+                    "{}: {name}材质应顶部受光、底部略沉（{} vs {}）",
+                    app.id,
+                    top.l,
+                    bottom.l
+                );
+            }
+
+            let tray_l = TabBar::relative_luminance(tray.tray);
+            let hover_l = TabBar::relative_luminance(tray.hover);
+            let selected_l = TabBar::relative_luminance(tray.selected);
+            let hover_step = TabBar::contrast_ratio(tray.hover, tray.tray);
+            let selected_step = TabBar::contrast_ratio(tray.selected, tray.tray);
+            assert!(
+                selected_step > hover_step && hover_step > 1.0,
+                "{}: 选中 / 悬停 / 托盘必须形成递增的对比台阶",
+                app.id
+            );
+            if tray.is_dark {
+                assert!(
+                    selected_l > hover_l && hover_l > tray_l,
+                    "{}: 暗色主题应朝高光方向浮起",
+                    app.id
+                );
+            } else {
+                assert!(
+                    selected_l < hover_l && hover_l < tray_l,
+                    "{}: 亮色主题应朝阴影方向压暗，不能把选中标签做成近乎纯白",
+                    app.id
+                );
+            }
+
+            let surface = tray.surface_shadows(app.ui);
+            assert!(
+                surface.iter().any(|shadow| !shadow.inset),
+                "{}: 外层玻璃需要投影",
+                app.id
+            );
+            assert!(
+                surface
+                    .iter()
+                    .any(|shadow| shadow.inset && shadow.spread_radius == px(0.75)),
+                "{}: 外层玻璃需要不占布局的 hairline 描边",
+                app.id
+            );
+            assert!(
+                surface
+                    .iter()
+                    .any(|shadow| shadow.inset && shadow.blur_radius > px(0.0)),
+                "{}: 外层玻璃需要顶部内侧高光",
+                app.id
+            );
+
+            let selected = tray.selected_shadows(app.ui);
+            assert!(
+                selected.iter().any(|shadow| !shadow.inset),
+                "{}: 选中胶囊需要浮起投影",
+                app.id
+            );
+            assert!(
+                selected.iter().any(|shadow| shadow.inset),
+                "{}: 选中胶囊需要内侧高光",
+                app.id
+            );
+        }
+    }
+
+    /// 逐个主题审计 Liquid Glass 配色：渐变坡度、边框可见度、文字对比度、
+    /// 分隔线、关闭按钮圆底都在所有 31 个内置主题下达标，避免某个主题下
+    /// 出现看不见的边框 / 糊掉的文字 / 过曝的渐变。
+    #[test]
+    fn every_theme_glass_palette_passes_contrast_audit() {
+        let themes = crate::theme::load_builtin_themes_for_tests();
+        assert!(themes.len() >= 30, "内置主题数量异常：{}", themes.len());
+
+        let mut failures = Vec::new();
+        for app in &themes {
+            let tray = TabBar::tray_colors(app.ui);
+            let mut fail = |msg: String| failures.push(format!("{}: {msg}", app.id));
+
+            // 文字层级
+            let text_on_selected = TabBar::contrast_ratio(tray.text, tray.selected);
+            if text_on_selected < 4.45 {
+                fail(format!("选中标题对比度 {text_on_selected:.2} 不足"));
+            }
+            let text_on_chip = TabBar::contrast_ratio(tray.text, tray.chip);
+            if text_on_chip < 4.45 {
+                fail(format!("空间胶囊文字对比度 {text_on_chip:.2} 不足"));
+            }
+            for (surface_name, surface) in [
+                ("托盘", tray.tray),
+                ("悬停", tray.hover),
+                ("选中", tray.selected),
+            ] {
+                let inactive = TabBar::contrast_ratio(tray.inactive_title, surface);
+                if inactive < 3.95 {
+                    fail(format!("非选中标题对{surface_name}仅 {inactive:.2}"));
+                }
+                let cwd = TabBar::contrast_ratio(tray.dim, surface);
+                if cwd < 2.35 {
+                    fail(format!("目录段对{surface_name}仅 {cwd:.2}"));
+                }
+            }
+            for (surface_name, surface) in [
+                ("托盘", tray.tray),
+                ("悬停", tray.hover),
+                ("胶囊", tray.chip),
+            ] {
+                let muted = TabBar::contrast_ratio(tray.muted, surface);
+                if muted < 2.95 {
+                    fail(format!("弱化图标色对{surface_name}仅 {muted:.2}"));
+                }
+            }
+
+            // 描边可见度
+            let glass_edge_step =
+                TabBar::contrast_ratio(tray.tray.blend(tray.glass_edge), tray.tray);
+            // 原生液态玻璃不靠明显亮边：描边必须「存在但不刺眼」。
+            if glass_edge_step < 1.02 || glass_edge_step > 1.22 {
+                fail(format!("外层玻璃描边对比度异常：{glass_edge_step:.2}"));
+            }
+            let selected_edge_step =
+                TabBar::contrast_ratio(tray.selected.blend(tray.selected_edge), tray.selected);
+            if selected_edge_step < 1.04 || selected_edge_step > 1.25 {
+                fail(format!("选中胶囊描边对比度异常：{selected_edge_step:.2}"));
+            }
+            let divider_step = TabBar::contrast_ratio(tray.tray.blend(tray.divider), tray.tray);
+            if divider_step < 1.27 {
+                fail(format!("标签分割线仅 {divider_step:.2}"));
+            }
+
+            // 关闭按钮圆底 + 图标
+            let (close_bg, close_hover) = TabBar::tray_close_backgrounds(tray);
+            let close_step = TabBar::contrast_ratio(tray.selected.blend(close_bg), tray.selected);
+            if close_step < 1.14 || close_step > 1.6 {
+                fail(format!("关闭按钮圆底对比度异常：{close_step:.2}"));
+            }
+            let close_hover_step =
+                TabBar::contrast_ratio(tray.selected.blend(close_hover), tray.selected);
+            if close_hover_step <= close_step || close_hover_step > 1.7 {
+                fail(format!("关闭按钮悬停圆底异常：{close_hover_step:.2}"));
+            }
+            let close_glyph = TabBar::contrast_ratio(tray.text, tray.selected.blend(close_bg));
+            if close_glyph < 3.0 {
+                fail(format!("关闭按钮图标对比度仅 {close_glyph:.2}"));
+            }
+
+            // 渐变坡度：不能糊成一片，也不能在近黑 / 近白主题上过曝
+            let (top_min, top_max) = if tray.is_dark {
+                (1.06, 1.26)
+            } else {
+                (1.02, 1.14)
+            };
+            let (bottom_min, bottom_max) = if tray.is_dark {
+                (1.02, 1.16)
+            } else {
+                (1.02, 1.12)
+            };
+            for (name, base, top, bottom) in [
+                ("托盘", tray.tray, tray.tray_top, tray.tray_bottom),
+                ("空间胶囊", tray.chip, tray.chip_top, tray.chip_bottom),
+                ("悬停", tray.hover, tray.hover_top, tray.hover_bottom),
+                (
+                    "选中",
+                    tray.selected,
+                    tray.selected_top,
+                    tray.selected_bottom,
+                ),
+            ] {
+                let top_step = TabBar::contrast_ratio(top, base);
+                let bottom_step = TabBar::contrast_ratio(bottom, base);
+                if top_step < top_min || top_step > top_max {
+                    fail(format!("{name}顶部受光对比度 {top_step:.2} 超出范围"));
+                }
+                if bottom_step < bottom_min || bottom_step > bottom_max {
+                    fail(format!("{name}底部暗边对比度 {bottom_step:.2} 超出范围"));
+                }
+                let gradient_step = TabBar::contrast_ratio(top, bottom);
+                if gradient_step < 1.03 {
+                    fail(format!("{name}渐变坡度过弱：{gradient_step:.2}"));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "主题配色审计失败：\n{}",
             failures.join("\n")
         );
     }

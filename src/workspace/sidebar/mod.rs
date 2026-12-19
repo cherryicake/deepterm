@@ -573,6 +573,14 @@ impl MacosSidebar {
         self.visible
     }
 
+    /// 侧边栏是否「占着顶栏」：包括正在播放退出动画的阶段。
+    ///
+    /// 终端标签栏的空间胶囊要等退出动画彻底结束、侧边栏真的收起来后再出现，
+    /// 否则会在动画中途凭空多出一枚胶囊。
+    pub fn is_visible_or_animating_out(&self) -> bool {
+        self.visible || self.animating_out
+    }
+
     /// 顶部「空间胶囊」被点击：把侧边栏拉出来，并让标签页组选择器展开。
     ///
     /// herdr 的 Terminals LAYOUT 里，胶囊点开的是 space picker；deepterm 没有

@@ -49,7 +49,14 @@ impl Tooltip {
 
 impl Render for Tooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().ui;
+        Self::bubble(self.label.clone(), cx.theme().ui)
+    }
+}
+
+impl Tooltip {
+    /// 气泡本体：既供 gpui 原生 `.tooltip()` 使用，也供需要自定义锚定位置
+    /// （例如标签栏在标签下方弹出完整文本）的调用方复用同一套外观。
+    pub fn bubble(label: impl Into<SharedString>, theme: crate::theme::UiTheme) -> gpui::Div {
         div()
             .max_w(px(320.0))
             .px_2()
@@ -68,6 +75,6 @@ impl Render for Tooltip {
             .text_size(px(12.0))
             .text_color(theme.text)
             .line_height(relative(1.3))
-            .child(self.label.clone())
+            .child(label.into())
     }
 }

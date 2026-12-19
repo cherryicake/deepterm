@@ -17,9 +17,11 @@ use gpui::{
     px,
 };
 
-use super::tab_bar::TabBar;
+use super::tab_bar::{NewTabCallback, TabBar};
 use super::workspace::Workspace;
-use crate::theme::ActiveTheme;
+use crate::assets::Icon;
+use crate::components::tooltip::Tooltip;
+use crate::theme::{ActiveTheme, UiTheme};
 
 /// 标题栏高度（逻辑像素值，供托盘底部间距运算）。
 pub const TITLE_BAR_HEIGHT_PX: f32 = 44.0;
@@ -91,6 +93,46 @@ impl TitleBar {
         cx.notify();
     }
 
+    /// 标题栏右侧固定的「新建标签」圆形按钮。
+    ///
+    /// 按钮放在 TabBar 之外：标签再多、托盘再窄或横向滚动，它都贴在
+    /// 标题栏右侧；窗口控制按钮（Windows/Linux）仍在它右边。
+    fn render_new_tab_button(theme: UiTheme, on_new_tab: NewTabCallback) -> gpui::AnyElement {
+        let tooltip = if cfg!(target_os = "macos") {
+            "新建标签页 ⌘T"
+        } else {
+            "新建标签页 Ctrl+T"
+        };
+        let right_margin = if cfg!(target_os = "macos") { 8.0 } else { 6.0 };
+        div()
+            .id("tm-new")
+            .debug_selector(|| "titlebar-new-tab".into())
+            .flex_none()
+            .size(px(32.0))
+            .mr(px(right_margin))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.title_bar_hover))
+            .tooltip(Tooltip::text(tooltip))
+            .child(
+                gpui::svg()
+                    .size(px(16.0))
+                    .text_color(theme.text)
+                    .path(Icon::Plus.path()),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_event, window, cx| {
+                cx.stop_propagation();
+                on_new_tab(window, cx);
+            })
+            .into_any_element()
+    }
+
     /// Returns the default title bar options for compatible with the [`TitleBar`].
     pub fn title_bar_options() -> TitlebarOptions {
         TitlebarOptions {
@@ -154,6 +196,10 @@ impl Render for TitleBar {
         let is_linux = cfg!(target_os = "linux");
         let is_macos = cfg!(target_os = "macos");
         let theme = cx.theme().ui;
+        let new_tab = self
+            .tab_bar
+            .as_ref()
+            .and_then(|bar| bar.read(cx).new_tab_callback());
 
         // TabBar 自行管理标签溢出滚动（overflow_x_scroll + ScrollHandle），
         // 外部无需感知可用宽度或溢出状态
@@ -252,6 +298,10 @@ impl Render for TitleBar {
             )
             // trailing 插槽：业务视图（如传输任务铃铛）
             .when_some(self.trailing.clone(), |this, trailing| this.child(trailing))
+            // 固定右侧的新建标签按钮：在窗口控制按钮之前，macOS 下位于最右端
+            .when_some(new_tab, |this, callback| {
+                this.child(Self::render_new_tab_button(theme, callback))
+            })
             // 窗口控制按钮组 (仅 Windows/Linux)
             .when(!is_macos && !is_web, |this| {
                 this.child(
@@ -332,5 +382,95 @@ impl Render for TitleBar {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::tab_bar::TabItem;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TitleBarHost {
+        title_bar: Entity<TitleBar>,
+    }
+
+    impl Render for TitleBarHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.title_bar.clone())
+        }
+    }
+
+    /// `+` 按钮固定在标题栏右侧：无论窗口变窄、标签增多，右缘始终贴住
+    /// 标题栏右侧留白；点击仍触发新建标签回调。
+    #[gpui::test]
+    fn new_tab_button_stays_right_and_fires(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let clicked = Arc::new(AtomicUsize::new(0));
+        let bar = cx.update(|cx| {
+            TabBar::new_with_tabs("titlebar-new-tab-bar", cx, vec![TabItem::new("t1", "zsh")])
+        });
+        bar.update(cx, |bar, _| {
+            let clicked = clicked.clone();
+            bar.on_new_tab(move |_window, _cx| {
+                clicked.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        let title_bar = cx.update(|cx| {
+            cx.new(|_| TitleBar::new("titlebar-new-tab-test").with_tab_bar(bar.clone()))
+        });
+        let window = cx.open_window(gpui::size(px(600.0), px(44.0)), {
+            let title_bar = title_bar.clone();
+            move |_, _| TitleBarHost {
+                title_bar: title_bar.clone(),
+            }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let margin = if cfg!(target_os = "macos") { 8.0 } else { 6.0 };
+        let bounds = visual
+            .debug_bounds("titlebar-new-tab")
+            .expect("新建标签按钮应渲染在标题栏里");
+        assert_eq!(bounds.size.width, px(32.0));
+        assert_eq!(bounds.size.height, px(32.0));
+        let right_gap = px(600.0) - bounds.right();
+        assert!(
+            (right_gap - px(margin)).abs() <= px(1.0),
+            "按钮应贴近标题栏右缘：bounds={bounds:?}, gap={right_gap:?}"
+        );
+
+        let center = gpui::point(
+            bounds.left() + bounds.size.width / 2.0,
+            bounds.top() + bounds.size.height / 2.0,
+        );
+        visual.simulate_click(center, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(
+            clicked.load(Ordering::SeqCst),
+            1,
+            "点击标题栏 + 按钮必须触发新建标签回调"
+        );
+
+        // 标签变多、窗口变窄后，按钮仍在标题栏右侧而不是跟着标签走。
+        for index in 0..5 {
+            let tab = TabItem::new(format!("extra-{index}"), "long-tab-title");
+            bar.update(cx, |bar, cx| bar.add_tab(tab, cx));
+        }
+        visual.simulate_resize(gpui::size(px(280.0), px(44.0)));
+        visual.run_until_parked();
+        let bounds = visual
+            .debug_bounds("titlebar-new-tab")
+            .expect("窄窗口下按钮仍应渲染");
+        let right_gap = px(280.0) - bounds.right();
+        assert!(
+            (right_gap - px(margin)).abs() <= px(1.0),
+            "窄窗口下按钮仍须固定在右缘：bounds={bounds:?}, gap={right_gap:?}"
+        );
     }
 }
