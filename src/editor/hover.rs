@@ -1036,10 +1036,12 @@ pub fn render_hover_card(
     let card = card
         .flex()
         .flex_col()
-        .rounded(px(8.0))
-        .bg(theme.panel_background)
+        // 外观与补全浮窗（列表与文档窗）保持一致：同一套菜单背景/描边色、
+        // 圆角与阴影，避免同类 LSP 浮层看起来像两套组件。
+        .rounded(px(10.0))
+        .bg(theme.menu_background)
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.menu_border)
         .shadow_lg()
         .text_size(px(12.0))
         .text_color(theme.text)
