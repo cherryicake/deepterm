@@ -126,6 +126,7 @@ impl RenamePanel {
 impl gpui::Render for RenamePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let panel_bg = cx.theme().editor_surface(1.10);
 
         div()
             .id("lsp-rename-panel")
@@ -141,7 +142,7 @@ impl gpui::Render for RenamePanel {
             .px(px(12.0))
             .py(px(5.0))
             .rounded(px(14.0))
-            .bg(theme.panel_background.opacity(0.88))
+            .bg(panel_bg.opacity(0.92))
             .border_1()
             .border_color(theme.border)
             .shadow_lg()

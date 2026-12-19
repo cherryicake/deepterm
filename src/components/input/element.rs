@@ -3847,16 +3847,10 @@ impl TextElement {
                 .filter(|d| !d.is_empty())
                 .cloned();
 
-            window.paint_quad(fill(
-                Bounds {
-                    origin: input_bounds.origin,
-                    size: size(
-                        prepaint.last_layout.line_number_width - LINE_NUMBER_RIGHT_MARGIN,
-                        input_bounds.size.height,
-                    ),
-                },
-                cx.theme().editor_background(),
-            ));
+            // 行号栏不单独铺底色：编辑器 Panel 根背景已经统一成
+            // editor_background，行号栏与正文共用同一张玻璃表面，避免
+            // 某些主题（editor.background 与 panel/app_background 不同）
+            // 在行号栏切出一条异色竖带。
 
             // Each item is the normal lines.
             for (i, (lines, &buffer_line)) in line_numbers

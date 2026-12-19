@@ -77,9 +77,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, App, BoxShadow, ClickEvent, Context, CursorStyle, Element, ElementId,
-    Entity, GlobalElementId, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
-    Subscription, WeakEntity, Window, actions, div, point, px, svg,
+    Animation, AnimationExt, App, ClickEvent, Context, CursorStyle, Element, ElementId, Entity,
+    GlobalElementId, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
+    Subscription, WeakEntity, Window, actions, div, px, svg,
 };
 
 use crate::assets::Icon;
@@ -5987,6 +5987,8 @@ impl Editor {
         use crate::components::input::RopeExt;
 
         let theme = cx.theme().ui;
+        let chip_bg = cx.theme().editor_surface(1.05);
+        let chip_hover = cx.theme().editor_surface(1.08);
         let state = file.editor_state.read(cx);
         let position = state.cursor_position(); // 0 基
         let selected_len = state.selected_range.len();
@@ -6061,10 +6063,8 @@ impl Editor {
                             .when_some(state.vim.as_ref(), |this, _| {
                                 this.bg(theme.accent.opacity(0.15)).text_color(theme.accent)
                             })
-                            .when(state.vim.is_none(), |this| {
-                                this.bg(theme.panel_background.opacity(0.4))
-                            })
-                            .hover(|this| this.bg(theme.tab_hover_background))
+                            .when(state.vim.is_none(), |this| this.bg(chip_bg.opacity(0.4)))
+                            .hover(|this| this.bg(chip_hover))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
@@ -6103,7 +6103,7 @@ impl Editor {
                                 .id("lsp-status-chip-hit")
                                 .cursor_pointer()
                                 .rounded(px(6.0))
-                                .hover(|this| this.bg(theme.tab_hover_background))
+                                .hover(|this| this.bg(chip_hover))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(
@@ -6142,7 +6142,7 @@ impl Editor {
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(6.0))
-                            .hover(|this| this.bg(theme.tab_hover_background))
+                            .hover(|this| this.bg(chip_hover))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(
@@ -6208,9 +6208,18 @@ impl Editor {
     }
 
     pub fn notify_app_window(&self, cx: &mut App) {
-        if let Some(aw) = &self.app_window {
+        let Some(aw) = &self.app_window else {
+            return;
+        };
+        let aw = aw.clone();
+        // 必须延后到当前 effect cycle 结束时再会签 AppWindow：编辑器状态恢复
+        // 由 `AppWindow::update` 里的 `on_file_tree_switched` 发起，此时 AppWindow
+        // 仍处于 update lease 中。恢复路径会把文件切换交给 `switch_to_file`，
+        // 收起状态下它会 `expand_editor` 并走到这里；同步 `update` AppWindow
+        // 会触发 gpui 的 double-lease panic（切标签页组直接崩溃）。
+        cx.defer(move |cx| {
             aw.update(cx, |_, cx| cx.notify()).ok();
-        }
+        });
     }
 
     pub fn show_notification(
@@ -9772,33 +9781,21 @@ impl Render for Editor {
             )
             .into_any_element()
         } else {
-            // island 卡片（侧边栏玻璃同款）：不随焦点画高亮边框——光标
-            // 进入编辑器时卡片外观不变。悬浮感由背景色差 + hairline 细边
-            // （暗色 = text 13% 的亮边反光）+ 双层阴影承担。
+            // island 卡片（侧边栏 / 标签栏同款 Liquid Glass）：不随焦点画
+            // 高亮边框——光标进入编辑器时卡片外观不变。底色必须与编辑区
+            // 同色（editor_background），标签栏透明、行号栏不再单独铺底，
+            // 整张面板才是一体的；玻璃层次由双层柔和投影 + 内侧顶部受光 +
+            // 底部暗边承担，不再用 hairline 亮边。
+            let editor_bg = cx.theme().editor_background();
             let glass_panel: gpui::AnyElement = div()
                 .relative()
                 .h_full()
                 .w_full()
                 .rounded(crate::theme::ISLAND_RADIUS)
-                .bg(theme.app_background)
+                .bg(editor_bg)
                 .border(px(if is_dark { 0.5 } else { 0.75 }))
-                .border_color(theme.hairline_color(is_dark))
-                .shadow(vec![
-                    BoxShadow {
-                        color: theme.shadow.opacity(if is_dark { 0.45 } else { 0.22 }),
-                        offset: point(px(0.0), px(2.0)),
-                        blur_radius: px(8.0),
-                        spread_radius: px(-1.0),
-                        inset: false,
-                    },
-                    BoxShadow {
-                        color: theme.shadow.opacity(if is_dark { 0.34 } else { 0.14 }),
-                        offset: point(px(0.0), px(14.0)),
-                        blur_radius: px(36.0),
-                        spread_radius: px(-10.0),
-                        inset: false,
-                    },
-                ])
+                .border_color(gpui::transparent_black())
+                .shadow(theme.liquid_glass_shadows(is_dark, true))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -10511,8 +10508,8 @@ pub(crate) fn guess_language_from_extension(path: &Path) -> String {
             // 也当 python 文档处理）。
             "py" | "pyi" => "python",
             "go" => "go",
-            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp"
-            | "tpp" | "ixx" | "cppm" | "ino" | "C" => "cpp",
+            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp" | "tpp"
+            | "ixx" | "cppm" | "ino" | "C" => "cpp",
             "cu" | "cuh" | "CU" | "CUH" => "cuda",
             "c" | "h" => "c",
             "asm" | "s" | "S" | "nasm" => "asm",

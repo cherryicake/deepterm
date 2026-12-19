@@ -1199,6 +1199,9 @@ impl DiffView {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let editor_bg = cx.theme().editor_background();
+        let editor_control_bg = cx.theme().editor_surface(1.08);
+        let editor_chip_bg = cx.theme().editor_surface(1.05);
         let is_worktree = self.target == DiffTarget::Worktree;
 
         let hunk_total = self.diff.hunk_count();
@@ -1254,7 +1257,7 @@ impl DiffView {
                 .cursor_pointer()
                 .text_size(px(11.0))
                 .when(selected, |this| {
-                    this.bg(theme.elevated_background).text_color(theme.text)
+                    this.bg(editor_control_bg).text_color(theme.text)
                 })
                 .when(!selected, |this| {
                     this.text_color(theme.text_muted)
@@ -1280,7 +1283,7 @@ impl DiffView {
             .gap(px(4.0))
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.panel_background)
+            .bg(editor_bg)
             .text_size(px(12.0))
             .child(
                 div()
@@ -1299,7 +1302,7 @@ impl DiffView {
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
-                        .bg(theme.elevated_background)
+                        .bg(editor_chip_bg)
                         .text_size(px(11.0))
                         .text_color(theme.text_subtle)
                         .child("已暂存"),
@@ -1544,7 +1547,7 @@ impl DiffView {
             .h(px(HEADER_H))
             .flex()
             .items_center()
-            .bg(theme.panel_background)
+            .bg(cx.theme().editor_background())
             .border_b_1()
             .border_color(theme.border)
             .child(inner)

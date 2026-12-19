@@ -15,6 +15,11 @@ const THUMB_CORNER_RADIUS: Pixels = px(4.);
 
 /// Compute scrollbar thumb Y offset and size from terminal metrics.
 /// Returns `None` when no scrollbar is needed (content fits in viewport).
+///
+/// `thumb_size` is the visible fraction of the **track height** (not of the
+/// grid's floored pixel height): the track usually equals the viewport height,
+/// but may include up to one line of remainder. `display_offset = 0` means
+/// the newest content (bottom), `max_scroll_lines` means the oldest (top).
 pub(crate) fn calculate_thumb_metrics(
     total_lines: usize,
     viewport_lines: usize,
@@ -22,30 +27,24 @@ pub(crate) fn calculate_thumb_metrics(
     line_height: Pixels,
     viewport_height: Pixels,
 ) -> Option<(Pixels, Pixels)> {
-    if total_lines <= viewport_lines {
+    if total_lines == 0 || viewport_lines == 0 || total_lines <= viewport_lines {
+        return None;
+    }
+    if line_height <= px(0.0) || viewport_height <= px(0.0) {
         return None;
     }
 
-    let content_size = px(total_lines as f32 * line_height.as_f32());
-    let viewport_px = px(viewport_lines as f32 * line_height.as_f32());
-    let max_offset = content_size - viewport_px;
-    let visible_percentage = viewport_px / content_size;
-    let thumb_size = MINIMUM_THUMB_SIZE.max(viewport_px * visible_percentage);
-
-    if thumb_size >= viewport_px {
+    let max_scroll_lines = total_lines - viewport_lines;
+    let visible_fraction = (viewport_lines as f32 / total_lines as f32).clamp(0.0, 1.0);
+    let thumb_size = MINIMUM_THUMB_SIZE.max(px(viewport_height.as_f32() * visible_fraction));
+    if thumb_size >= viewport_height {
         return None;
     }
 
-    let max_scroll_lines = total_lines.saturating_sub(viewport_lines);
-    let scroll_offset = max_scroll_lines.saturating_sub(display_offset);
-    let current_offset = px(scroll_offset as f32 * line_height.as_f32());
-
-    let thumb_y = if max_offset.as_f32() > 0.0 {
-        px((current_offset.as_f32() / max_offset.as_f32())
-            * (viewport_height - thumb_size).as_f32())
-    } else {
-        px(0.0)
-    };
+    let clamped_offset = display_offset.min(max_scroll_lines);
+    let scroll_offset = max_scroll_lines - clamped_offset;
+    let track_range = (viewport_height - thumb_size).as_f32();
+    let thumb_y = px((scroll_offset as f32 / max_scroll_lines as f32) * track_range);
 
     Some((thumb_y, thumb_size))
 }
@@ -64,22 +63,11 @@ fn scrollbar_thumb_color() -> Hsla {
 /// Terminal scrollbar component
 pub struct TerminalScrollbar {
     terminal: Entity<Terminal>,
-    /// Optional override for the thumb's Y offset within the track.
-    /// When `Some`, the thumb is positioned at this exact pixel offset
-    /// instead of being derived from `display_offset`.
-    thumb_y_override: Option<Pixels>,
 }
 
 impl TerminalScrollbar {
-    pub fn new(
-        terminal: Entity<Terminal>,
-        thumb_y_override: Option<Pixels>,
-        _cx: &mut App,
-    ) -> Self {
-        Self {
-            terminal,
-            thumb_y_override,
-        }
+    pub fn new(terminal: Entity<Terminal>, _cx: &mut App) -> Self {
+        Self { terminal }
     }
 }
 
@@ -89,7 +77,6 @@ impl IntoElement for TerminalScrollbar {
     fn into_element(self) -> Self::Element {
         ScrollbarElement {
             terminal: self.terminal,
-            thumb_y_override: self.thumb_y_override,
         }
     }
 }
@@ -97,7 +84,6 @@ impl IntoElement for TerminalScrollbar {
 /// Scrollbar element
 pub struct ScrollbarElement {
     terminal: Entity<Terminal>,
-    thumb_y_override: Option<Pixels>,
 }
 
 impl gpui::Element for ScrollbarElement {
@@ -151,12 +137,12 @@ impl gpui::Element for ScrollbarElement {
             return;
         }
 
-        // Get terminal metrics
+        // Get terminal metrics from the live grid, not `last_content` snapshot:
+        // the snapshot lags until the next render/prepaint, which makes the thumb
+        // trail behind wheel/drag updates by a frame or more.
         let term = self.terminal.read(cx);
         let line_height = term.terminal_bounds.line_height;
-        let total_lines = term.total_lines();
-        let viewport_lines = term.viewport_lines();
-        let display_offset = term.last_content().display_offset;
+        let (total_lines, viewport_lines, display_offset, _) = term.scrollbar_metrics();
 
         // Only show scrollbar when there's scrollable content
         // (when total_lines > viewport_lines)
@@ -172,14 +158,6 @@ impl gpui::Element for ScrollbarElement {
             viewport_size,
         ) else {
             return; // No scrollbar needed
-        };
-
-        let max_scroll_lines = total_lines.saturating_sub(viewport_lines);
-
-        let start_offset = if let Some(override_y) = self.thumb_y_override {
-            override_y
-        } else {
-            start_offset
         };
 
         // Thumb fills the track width (no padding) for a cleaner look
@@ -211,7 +189,6 @@ impl gpui::Element for ScrollbarElement {
         let terminal_for_down = terminal.clone();
         let thumb_bounds_for_down = thumb_bounds;
         let track_bounds_for_move = track_bounds;
-        let thumb_size_for_move = thumb_size;
 
         // Mouse down handler - start dragging (thumb) or page-scroll (track).
         //
@@ -239,16 +216,17 @@ impl gpui::Element for ScrollbarElement {
                     thumb_offset.set(Some(offset));
                 } else if event.position.y < thumb_bounds_for_down.origin.y {
                     // Track above the thumb: page up (towards older scrollback).
-                    let target = display_offset
-                        .saturating_add(viewport_lines)
-                        .min(max_scroll_lines);
                     terminal_for_down.update(cx, |t, cx| {
+                        let (_, viewport_lines, current, max_scroll_lines) =
+                            t.scrollbar_metrics();
+                        let target = current.saturating_add(viewport_lines).min(max_scroll_lines);
                         t.set_display_offset(target, cx);
                     });
                 } else {
                     // Track below the thumb: page down (towards newest content).
-                    let target = display_offset.saturating_sub(viewport_lines);
                     terminal_for_down.update(cx, |t, cx| {
+                        let (_, viewport_lines, current, _) = t.scrollbar_metrics();
+                        let target = current.saturating_sub(viewport_lines);
                         t.set_display_offset(target, cx);
                     });
                 }
@@ -270,31 +248,45 @@ impl gpui::Element for ScrollbarElement {
                 };
 
                 if !event.dragging() {
+                    // The matching mouse-up was missed (e.g. released outside the
+                    // window): drop the stale drag state instead of locking future
+                    // moves to the scrollbar.
+                    thumb_offset.set(None);
                     return;
                 }
 
                 let viewport_size = track_bounds_for_move.size.height;
-
-                // Compute new thumb position based on mouse position minus the initial offset
-                let thumb_start = (event.position.y - track_bounds_for_move.origin.y - offset)
-                    .clamp(px(0.0), viewport_size - thumb_size_for_move);
-
-                // Calculate scroll percentage (0.0 = top, 1.0 = bottom)
-                let percentage = if viewport_size > thumb_size_for_move {
-                    thumb_start.as_f32() / (viewport_size - thumb_size_for_move).as_f32()
-                } else {
-                    0.0
-                };
-
-                // Convert percentage to display_offset
-                // percentage 0.0 -> display_offset = max_scroll_lines (at top)
-                // percentage 1.0 -> display_offset = 0 (at bottom)
-                let new_display_offset =
-                    ((1.0 - percentage) * max_scroll_lines as f32).round() as usize;
-                let clamped_offset = new_display_offset.min(max_scroll_lines);
+                let mouse_y = event.position.y - track_bounds_for_move.origin.y;
 
                 terminal.update(cx, |t, cx| {
-                    t.set_display_offset(clamped_offset, cx);
+                    let line_height = t.terminal_bounds.line_height;
+                    let (total_lines, viewport_lines, _, max_scroll_lines) =
+                        t.scrollbar_metrics();
+                    let Some((_, thumb_size)) = calculate_thumb_metrics(
+                        total_lines,
+                        viewport_lines,
+                        0,
+                        line_height,
+                        viewport_size,
+                    ) else {
+                        return;
+                    };
+                    if viewport_size <= thumb_size {
+                        return;
+                    }
+
+                    // Keep the pointer's initial grab offset inside the thumb so
+                    // the thumb tracks the cursor 1:1 instead of snapping its top.
+                    let thumb_start = (mouse_y - offset)
+                        .clamp(px(0.0), viewport_size - thumb_size);
+                    let percentage =
+                        thumb_start.as_f32() / (viewport_size - thumb_size).as_f32();
+
+                    // percentage 0.0 = top (oldest) -> display_offset = max_scroll_lines
+                    // percentage 1.0 = bottom (newest) -> display_offset = 0
+                    let new_display_offset =
+                        ((1.0 - percentage) * max_scroll_lines as f32).round() as usize;
+                    t.set_display_offset(new_display_offset.min(max_scroll_lines), cx);
                 });
                 cx.stop_propagation();
             }
@@ -310,5 +302,44 @@ impl gpui::Element for ScrollbarElement {
                 thumb_offset.set(None);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumb_metrics_map_scroll_range_to_track_accurately() {
+        // 100 行内容、20 行视口、200px 轨道：thumb = 20/100 * 200 = 40px。
+        let (bottom_y, thumb) = calculate_thumb_metrics(100, 20, 0, px(10.0), px(200.0)).unwrap();
+        assert_eq!(thumb, px(40.0));
+        assert_eq!(bottom_y, px(160.0));
+
+        // 滚到一半：y = 80。
+        let (mid_y, _) = calculate_thumb_metrics(100, 20, 40, px(10.0), px(200.0)).unwrap();
+        assert_eq!(mid_y, px(80.0));
+
+        // 滚到最顶：y = 0。
+        let (top_y, _) = calculate_thumb_metrics(100, 20, 80, px(10.0), px(200.0)).unwrap();
+        assert_eq!(top_y, px(0.0));
+
+        // 越界 offset 也clamp 在顶/底，不产生负值或越界 thumb。
+        let (clamped_top, _) = calculate_thumb_metrics(100, 20, 999, px(10.0), px(200.0)).unwrap();
+        assert_eq!(clamped_top, px(0.0));
+    }
+
+    #[test]
+    fn thumb_size_uses_track_height_not_floored_viewport_px() {
+        // 轨道高 380px，视口 24/100 可见：thumb = 380 * 0.24 = 91.2px。
+        let (_, thumb) = calculate_thumb_metrics(100, 24, 0, px(15.0), px(380.0)).unwrap();
+        assert!((thumb.as_f32() - 91.2).abs() < 0.01, "thumb = {thumb:?}");
+    }
+
+    #[test]
+    fn thumb_hidden_when_content_fits_or_track_too_small() {
+        assert!(calculate_thumb_metrics(20, 20, 0, px(10.0), px(200.0)).is_none());
+        assert!(calculate_thumb_metrics(100, 20, 0, px(10.0), px(20.0)).is_none());
+        assert!(calculate_thumb_metrics(100, 20, 0, px(0.0), px(200.0)).is_none());
     }
 }

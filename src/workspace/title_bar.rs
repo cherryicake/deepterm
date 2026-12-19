@@ -119,7 +119,7 @@ impl TitleBar {
             .tooltip(Tooltip::text(tooltip))
             .child(
                 gpui::svg()
-                    .size(px(16.0))
+                    .size(px(14.0))
                     .text_color(theme.text)
                     .path(Icon::Plus.path()),
             )

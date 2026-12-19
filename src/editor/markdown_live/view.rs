@@ -4916,6 +4916,7 @@ impl LiveMarkdownView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let ui = cx.theme().ui;
+        let card_bg = cx.theme().editor_surface(1.06);
         let mut card = div()
             .id(("live-toc", toc_line))
             .w_full()
@@ -4926,7 +4927,7 @@ impl LiveMarkdownView {
             .rounded(px(8.))
             .border_1()
             .border_color(ui.border.opacity(0.5))
-            .bg(ui.panel_background)
+            .bg(card_bg)
             .px(px(14.))
             .py(px(10.))
             .text_size(px(13.5))
@@ -5320,7 +5321,7 @@ impl LiveMarkdownView {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(cx.theme().ui.border.opacity(0.6))
-                        .bg(cx.theme().ui.panel_background)
+                        .bg(cx.theme().editor_surface(1.06))
                         .overflow_hidden();
                     let sid = *next_id;
                     *next_id += 1;
@@ -8446,6 +8447,10 @@ impl Render for LiveMarkdownView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme_shared();
         let ui = theme.ui;
+        let editor_bg = cx.theme().editor_background();
+        let editor_surface = cx.theme().editor_surface(1.06);
+        let editor_hover = cx.theme().editor_surface(1.08);
+        let editor_float = cx.theme().editor_surface(1.10);
         let is_dark = theme.appearance.is_dark();
         let style = MarkdownStyle::themed(window, cx);
         let colors = LiveColors::resolve(&style, &theme);
@@ -10206,7 +10211,7 @@ impl Render for LiveMarkdownView {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(ui.border.opacity(0.55))
-                            .bg(ui.panel_background)
+                            .bg(editor_surface)
                             .px(px(14.))
                             .py(px(10.))
                             .text_size(px(13.5))
@@ -10959,7 +10964,7 @@ impl Render for LiveMarkdownView {
                     // Stage: gripless table body in its scroll viewport (if
                     // overflowing), Winc edge fades, reserved scrollbar room,
                     // and the floating toolbar above the table.
-                    let bg = ui.app_background;
+                    let bg = editor_bg;
                     let mut table_area = div().relative().w_full().flex_shrink_0();
                     if overflow {
                         let scroll = div()
@@ -11212,8 +11217,8 @@ impl Render for LiveMarkdownView {
                             .when(vim_on, |this| {
                                 this.bg(ui.accent.opacity(0.15)).text_color(ui.accent)
                             })
-                            .when(!vim_on, |this| this.bg(ui.panel_background.opacity(0.4)))
-                            .hover(|this| this.bg(ui.tab_hover_background))
+                            .when(!vim_on, |this| this.bg(editor_surface.opacity(0.4)))
+                            .hover(|this| this.bg(editor_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _e, window, cx| {
@@ -11394,7 +11399,7 @@ impl Render for LiveMarkdownView {
                 .flex_shrink_0()
                 .border_l_1()
                 .border_color(ui.border.opacity(0.5))
-                .bg(ui.panel_background)
+                .bg(editor_surface)
                 .flex()
                 .flex_col()
                 .py_4()
@@ -11471,7 +11476,7 @@ impl Render for LiveMarkdownView {
                     .mt(px(6.))
                     .p(px(4.))
                     .rounded(px(8.))
-                    .bg(ui.panel_background)
+                    .bg(editor_surface)
                     .border_1()
                     .border_color(ui.border.opacity(0.5));
                 if grid {
@@ -11537,7 +11542,7 @@ impl Render for LiveMarkdownView {
                     .mt(px(6.))
                     .p(px(4.))
                     .rounded(px(8.))
-                    .bg(ui.panel_background)
+                    .bg(editor_surface)
                     .border_1()
                     .border_color(ui.border.opacity(0.5));
                 for (i, item) in items.iter().cloned().enumerate() {
@@ -11647,7 +11652,7 @@ impl Render for LiveMarkdownView {
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(ui.border.opacity(0.65))
-                .bg(ui.panel_background)
+                .bg(editor_float)
                 .child(mk_fmt("B", "bold", "**"))
                 .child(mk_fmt("I", "italic", "*"))
                 .child(mk_fmt("S", "strike", "~~"))
@@ -11768,7 +11773,7 @@ impl Render for LiveMarkdownView {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(ui.border.opacity(0.5))
-                    .bg(ui.panel_background)
+                    .bg(editor_surface)
                     .px(px(14.))
                     .py(px(10.))
                     .text_size(px(13.5))
@@ -11972,7 +11977,7 @@ impl Render for LiveMarkdownView {
             .justify_center()
             .size_full()
             .overflow_hidden()
-            .bg(ui.app_background)
+            .bg(editor_bg)
             .child(
                 div()
                     .flex()

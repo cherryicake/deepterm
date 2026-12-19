@@ -1,7 +1,6 @@
 //! Terminal view component - Full featured
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -9,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent, SharedString, Subscription, Task,
+    MouseUpEvent, Pixels, Point, Render, ScrollEvent, SharedString, Subscription, Task,
     UTF16Selection, Window, actions, div, point, px,
 };
 use gpui::{KeyBinding, prelude::*};
@@ -159,14 +158,26 @@ const SELECTION_AUTOSCROLL_EDGE_LINES: f32 = 1.5;
 /// 边缘自动滚动周期。过快会在高频终端上产生过多重绘，过慢则滚动不连贯。
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
-// Scroll velocity tracking constants
-const SCROLL_VELOCITY_WINDOW_SIZE: usize = 3;
-const SCROLL_MULTIPLIER_BASE: f32 = 3.0;
-const SCROLL_MULTIPLIER_MAX: f32 = 8.0;
-const SCROLL_VELOCITY_SCALE: f32 = 2000.0;
+/// 非精确滚轮（鼠标滚轮按格）每格滚动的行数；触摸板精确像素滚动保持
+/// 1:1 像素映射，不再按速度放大。
+const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
 
-// Scrollbar thumb animation duration (seconds)
-const SCROLLBAR_ANIMATION_DURATION: f32 = 0.15;
+/// 计算一次滚轮事件的滚动倍率。
+///
+/// - 精确滚动（触摸板/高精度滚轮，`ScrollDelta::Pixels`）：倍率 1.0，
+///   手指移动的像素与终端滚动像素一一对应；
+/// - 非精确滚轮（`ScrollDelta::Lines`）：每格 3 行，符合桌面终端习惯；
+/// - 程序接管滚轮（鼠标模式 / 备用屏）时恒为 1.0，避免把一次滚轮放大成
+///   多条鼠标报告或方向键导致 TUI 重绘风暴。
+fn wheel_scroll_multiplier(precise_delta: bool, program_owns_wheel: bool) -> f32 {
+    if program_owns_wheel {
+        1.0
+    } else if precise_delta {
+        1.0
+    } else {
+        WHEEL_LINES_PER_NOTCH
+    }
+}
 
 /// 输出驱动的重绘合并间隔。
 ///
@@ -698,26 +709,10 @@ pub struct TerminalView {
     /// 与行缓存 / Kitty 缓存同处视图上：元素是每帧新建的临时对象，
     /// 弹簧必须跨帧存活才有意义。元素在 prepaint 里借它推进一帧。
     pub cursor_animator: crate::components::cursor_animation::CursorAnimator,
-    // ── Scrollbar thumb animation ───────────────────────────────────────────
-    /// Current animated thumb Y offset (relative to track top).
-    pub scrollbar_thumb_y: Pixels,
-    /// Target thumb Y offset for the ongoing animation.
-    scrollbar_target_y: Pixels,
-    /// Thumb Y offset at animation start.
-    scrollbar_anim_from_y: Pixels,
-    /// Animation start instant.
-    scrollbar_anim_start: Instant,
-    /// Whether a thumb-position animation is currently running.
-    scrollbar_animating: bool,
     /// 上一次因输出而请求重绘的时刻（见 `OUTPUT_REPAINT_INTERVAL`）。
     pending_output_repaint_at: Option<Instant>,
     /// 为"被合并掉的那一帧"排的补帧任务。
     output_repaint_task: Option<gpui::Task<()>>,
-    // ── Scroll velocity tracking ────────────────────────────────────────────
-    /// Instant of the last scroll-wheel event (for velocity calculation).
-    last_scroll_instant: Instant,
-    /// Sliding window of recent scroll velocities (pixels / second).
-    recent_scroll_velocities: VecDeque<f32>,
     /// Last scroll direction: -1 = up, 1 = down, 0 = none.
     last_scroll_direction: i32,
     // ── Toast notification ─────────────────────────────────────────────────
@@ -1426,15 +1421,8 @@ impl TerminalView {
             kitty_prune_generation: 0,
             kitty_animation_clock: crate::terminal::kitty::AnimationClock::new(),
             cursor_animator: crate::components::cursor_animation::CursorAnimator::new(),
-            scrollbar_thumb_y: px(0.0),
-            scrollbar_target_y: px(0.0),
-            scrollbar_anim_from_y: px(0.0),
-            scrollbar_anim_start: Instant::now(),
-            scrollbar_animating: false,
             pending_output_repaint_at: None,
             output_repaint_task: None,
-            last_scroll_instant: Instant::now(),
-            recent_scroll_velocities: VecDeque::with_capacity(SCROLL_VELOCITY_WINDOW_SIZE),
             last_scroll_direction: 0,
             toast_message: None,
             toast_hide_task: None,
@@ -1859,15 +1847,8 @@ impl TerminalView {
                 kitty_prune_generation: 0,
                 kitty_animation_clock: crate::terminal::kitty::AnimationClock::new(),
                 cursor_animator: crate::components::cursor_animation::CursorAnimator::new(),
-                scrollbar_thumb_y: px(0.0),
-                scrollbar_target_y: px(0.0),
-                scrollbar_anim_from_y: px(0.0),
-                scrollbar_anim_start: Instant::now(),
-                scrollbar_animating: false,
                 pending_output_repaint_at: None,
                 output_repaint_task: None,
-                last_scroll_instant: Instant::now(),
-                recent_scroll_velocities: VecDeque::with_capacity(SCROLL_VELOCITY_WINDOW_SIZE),
                 last_scroll_direction: 0,
                 toast_message: None,
                 toast_hide_task: None,
@@ -4386,32 +4367,6 @@ impl TerminalView {
         }
     }
 
-    /// Calculate the scrollbar thumb Y offset (relative to track top) from
-    /// the current terminal `display_offset`.
-    fn calculate_scrollbar_thumb_y(&self, cx: &App) -> Pixels {
-        let term = self.terminal.read(cx);
-        let content = term.last_content();
-        let line_height = term.terminal_bounds.line_height;
-
-        crate::terminal_view::terminal_scrollbar::calculate_thumb_metrics(
-            content.total_lines,
-            content.viewport_lines,
-            content.display_offset,
-            line_height,
-            term.terminal_bounds.bounds.size.height,
-        )
-        .map(|(y, _)| y)
-        .unwrap_or(px(0.0))
-    }
-
-    /// Kick off a short ease-out animation of the scrollbar thumb to `target_y`.
-    fn animate_scrollbar(&mut self, target_y: Pixels) {
-        self.scrollbar_anim_from_y = self.scrollbar_thumb_y;
-        self.scrollbar_target_y = target_y;
-        self.scrollbar_anim_start = Instant::now();
-        self.scrollbar_animating = true;
-    }
-
     /// 停止拖拽选择的边缘自动滚动（取消周期任务并清除方向）。
     fn stop_selection_autoscroll(&mut self) {
         self.selection_autoscroll_task = None;
@@ -6609,36 +6564,7 @@ impl Render for TerminalView {
         self.tick_cursor_animations(window, cx);
 
         // Pre-read terminal state needed below to avoid redundant entity locks.
-        let (scrollbar_drag_offset, last_scroll_time) = {
-            let term = self.terminal.read(cx);
-            (
-                term.scrollbar_drag_offset.get(),
-                term.last_scroll_time.get(),
-            )
-        };
-
-        // ── Scrollbar thumb position ─────────────────────────────────────────
-        // While dragging, snap to the exact position and kill any animation.
-        let scrollbar_thumb_y = if scrollbar_drag_offset.is_some() {
-            self.scrollbar_animating = false;
-            self.scrollbar_thumb_y = self.calculate_scrollbar_thumb_y(cx);
-            self.scrollbar_thumb_y
-        } else if self.scrollbar_animating {
-            let elapsed = self.scrollbar_anim_start.elapsed().as_secs_f32();
-            let duration = SCROLLBAR_ANIMATION_DURATION;
-            let t = (elapsed / duration).min(1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            self.scrollbar_thumb_y = px(self.scrollbar_anim_from_y.as_f32()
-                + (self.scrollbar_target_y.as_f32() - self.scrollbar_anim_from_y.as_f32()) * ease);
-            if t < 1.0 {
-                cx.notify();
-            } else {
-                self.scrollbar_animating = false;
-            }
-            self.scrollbar_thumb_y
-        } else {
-            self.scrollbar_thumb_y
-        };
+        let last_scroll_time = self.terminal.read(cx).last_scroll_time.get();
 
         // Schedule a single refresh when the scrollbar should actually hide.
         // Polling every 100ms keeps repainting even when terminal content is unchanged.
@@ -6886,45 +6812,15 @@ impl Render for TerminalView {
                     cx.notify();
                 }
             }))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
-                let now = Instant::now();
-                let elapsed = this.last_scroll_instant.elapsed().as_secs_f32();
-                this.last_scroll_instant = now;
-
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let line_height = this.terminal.read(cx).terminal_bounds.line_height;
 
-                // Compute instantaneous velocity (pixels / second).
-                let delta_px = event.delta.pixel_delta(line_height).y.as_f32().abs();
-                let velocity = if elapsed > 0.001 {
-                    delta_px / elapsed
-                } else {
-                    0.0
-                };
-
-                // Maintain a sliding window of recent velocities.
-                this.recent_scroll_velocities.push_back(velocity);
-                if this.recent_scroll_velocities.len() > SCROLL_VELOCITY_WINDOW_SIZE {
-                    this.recent_scroll_velocities.pop_front();
-                }
-                let avg_velocity: f32 = this.recent_scroll_velocities.iter().sum::<f32>()
-                    / this.recent_scroll_velocities.len().max(1) as f32;
-
-                // 倍率只对"本地滚动"有意义，对转发给程序的滚轮必须关掉。
-                //
-                // 全屏程序（nvim / htop / less）会把每一次滚轮报告变成一次
-                // 重绘：`scroll_report` 是按 `scroll_lines` 逐条生成的，
-                // 乘 3~8 倍就是一次滚轮打出 3~8 条报告 → 程序重绘 3~8 次
-                // → 输出暴涨。用户滚动时的感受就是"卡死"。
-                //
-                // herdr 完全不乘（`terminal.rs::scroll`：严格按像素折算行数），
-                // 这里对齐：程序接管滚轮时倍率恒为 1。
+                // 精确滚动（触摸板）保持 1:1 像素映射；普通滚轮每格 3 行；
+                // 程序接管滚轮时倍率恒为 1。不要再按事件速度放大——速度
+                // 追踪会把一次触摸板滑动放大 3~8 倍，导致滚过头且摩擦感重。
                 let program_owns_wheel = this.terminal.read(cx).program_owns_scroll();
-                let dynamic_multiplier = if program_owns_wheel {
-                    1.0
-                } else {
-                    (SCROLL_MULTIPLIER_BASE + avg_velocity / SCROLL_VELOCITY_SCALE)
-                        .min(SCROLL_MULTIPLIER_MAX)
-                };
+                let scroll_multiplier =
+                    wheel_scroll_multiplier(event.delta.precise(), program_owns_wheel);
 
                 // Detect direction change and tell Terminal to reset accumulator.
                 let current_direction = event.delta.pixel_delta(line_height).y.signum() as i32;
@@ -6946,28 +6842,9 @@ impl Render for TerminalView {
                     this.terminal.read(cx).wheel_is_forwarded_only(event.shift);
 
                 this.terminal.update(cx, |terminal, _cx| {
-                    terminal.scroll_wheel(event, dynamic_multiplier);
+                    terminal.scroll_wheel(event, scroll_multiplier);
                 });
 
-                // 滚动条动画只在**滚动条真的可见**时才启动。
-                //
-                // 全屏程序（opencode / nvim / htop）里滚动条根本不显示
-                // （`should_show_scrollbar` 对备用屏直接返回 false），但旧
-                // 代码仍会无条件启动一个 0.15 秒的缓动：动画期间 render 每帧
-                // 都 `cx.notify()`，而 TUI 滚动本来就已经是"一次滚轮换一整
-                // 屏"。两件事叠起来就是明显的掉帧。
-                //
-                // 判据用 `in_alternate_screen` 而不是完整走一遍
-                // `should_show_scrollbar`：后者还要读 last_content 的
-                // total_lines/viewport_lines，在滚轮热路径上没必要。
-                let scrollbar_visible = !this.terminal.read(cx).in_alternate_screen();
-                if scrollbar_visible {
-                    let target_y = this.calculate_scrollbar_thumb_y(cx);
-                    this.animate_scrollbar(target_y);
-                } else {
-                    // 画面已经不在主屏：确保没有遗留动画在继续唤醒渲染。
-                    this.scrollbar_animating = false;
-                }
                 cx.stop_propagation();
                 // 程序接管滚轮时，本地画面**一个像素都没变**：`scroll_wheel`
                 // 只是把 N 条鼠标报告写给程序，内容要等程序自己重绘后经
@@ -7032,11 +6909,7 @@ impl Render for TerminalView {
                                 // BAR_THICKNESS`）。终端这条独立绘制，不共用
                                 // 常量，改宽度时两处要一起改。
                                 .w(px(6.0))
-                                .child(TerminalScrollbar::new(
-                                    terminal,
-                                    Some(scrollbar_thumb_y),
-                                    cx,
-                                )),
+                                .child(TerminalScrollbar::new(terminal, cx)),
                         )
                     })
                     .when(
@@ -8457,5 +8330,14 @@ mod tests {
             assert!(!view.legacy_ssh, "默认远端路径不能降级成旧 SSH");
             assert_eq!(view.session_state(cx).daemon_address(), address.as_deref());
         });
+    }
+
+    /// 滚轮倍率：触摸板精确像素 1:1，普通滚轮每格 3 行，程序接管恒为 1。
+    #[test]
+    fn wheel_scroll_multiplier_matches_input_precision() {
+        assert_eq!(wheel_scroll_multiplier(true, false), 1.0);
+        assert_eq!(wheel_scroll_multiplier(false, false), WHEEL_LINES_PER_NOTCH);
+        assert_eq!(wheel_scroll_multiplier(true, true), 1.0);
+        assert_eq!(wheel_scroll_multiplier(false, true), 1.0);
     }
 }

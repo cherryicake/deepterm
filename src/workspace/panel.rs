@@ -1,9 +1,11 @@
 use gpui::prelude::*;
 use gpui::{
-    App, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Render, SharedString, Styled, Window, div, point, px, svg,
+    Animation, AnimationExt as _, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, Render, SharedString, Styled, Window, div, ease_out_quint,
+    px, svg,
 };
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::agent::{AgentStatus, CLIAgent};
 use crate::assets::Icon;
@@ -1308,11 +1310,9 @@ impl Panel {
             .items_center()
             .justify_between()
             .cursor_move()
-            // 标题条是卡片的一部分，与卡片底色一致（island 卡片无独立条带色）。
-            .bg(match &self.content {
-                PanelContent::Terminal(_) => cx.theme().terminal.background,
-                PanelContent::Text(_) => theme.panel_background,
-            })
+            // 标题条是卡片的一部分：透明让卡片底色直接透上来，与终端内容区
+            // 使用完全相同的背景色，不再单独铺一条横带。
+            .bg(gpui::transparent_black())
             .child(
                 // 标题栏左侧主区域都可拖拽（排除右侧控制按钮区域）
                 div()
@@ -1679,40 +1679,39 @@ impl Render for Panel {
         let theme = cx.theme().ui;
         let is_solo = self.is_solo;
         let is_selected = self.is_selected;
+        let visually_selected = is_selected || is_solo;
 
-        // island 卡片底：终端面板与终端背景同色，内边距才不会露出一圈异色。
-        // 终端背景必须保持主题原色（TUI 程序颜色正确性），卡片与窗口的色差
-        // 由 `island_frame_background` 在窗口底色一侧派生。
+        // island 卡片的基底：终端面板取终端背景色，文本面板取面板背景色。
+        // 整张卡片必须与内容区同色：TerminalElement 会铺主题原始终端背景
+        // （TUI 颜色正确性要求不能把它染色/加渐变），标题栏与 4px 内边距
+        // 若另铺玻璃渐变就会露出一圈/一条异色带。因此卡片根也用纯色，
+        // 「Liquid Glass」由投影 + 内侧受光边 + 底部内侧暗边来体现。
+        let is_terminal = matches!(&self.content, PanelContent::Terminal(_));
         let card_bg = match &self.content {
             PanelContent::Terminal(_) => cx.theme().terminal.background,
             PanelContent::Text(_) => theme.panel_background,
         };
+        let is_dark = cx.theme().appearance.is_dark();
+        // 未选中的终端面板盖一层很轻的遮罩压暗/弱化：不靠边框区分选中态。
+        // 透明度按主题底色自适应；悬停时淡到一半，提示「可点击选中」。
+        // 覆盖层是纯 div（无 listener/hitbox），不会拦截终端鼠标输入。
+        let unselected_mask = (is_terminal && !visually_selected)
+            .then(|| cx.theme().unselected_panel_mask(card_bg));
+        let mask_hovered = self.is_hovered;
+        let mask_animation_key = format!("panel-mask-{}-{}", self.panel_id, mask_hovered);
+        let (mask_start, mask_end) = if mask_hovered { (1.0, 0.5) } else { (0.5, 1.0) };
 
         div()
             .id(format!("panel-{}", self.panel_id))
+            .relative()
             .size_full()
             .bg(card_bg)
-            // island 卡片（IDEA 式）：未选中时不画可见边框，悬浮感由卡片
-            // 背景与 frame 的色差 + 阴影承担；选中时才给高亮边框。
-            // 未选中保留 1px 透明边框：选中切换不会改变内容区尺寸。
+            // 保留 1px 透明边框占位：选中 / 未选中切换不会改变内容区尺寸；
+            // 不再画任何高亮边框，层次全部交给阴影与内侧受光。
             .border_1()
-            .border_color(if is_selected {
-                theme.border_strong
-            } else {
-                gpui::transparent_black()
-            })
-            // 阴影 - 复刻 Hosts 卡片风格
-            .shadow(vec![BoxShadow {
-                color: theme.shadow.opacity(if cx.theme().appearance.is_dark() {
-                    0.32
-                } else {
-                    0.18
-                }),
-                offset: point(px(2.), px(4.)),
-                blur_radius: px(20.),
-                spread_radius: px(-4.),
-                inset: false,
-            }])
+            .border_color(gpui::transparent_black())
+            // Liquid Glass 投影 + 顶部内侧受光 + 底部内侧暗边
+            .shadow(theme.liquid_glass_shadows(is_dark, visually_selected))
             .rounded(crate::theme::ISLAND_RADIUS)
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 if *hovered != this.is_hovered {
@@ -1737,6 +1736,25 @@ impl Render for Panel {
             .when(!is_solo, |this| this.child(self.render_title_bar(cx)))
             // 内容区域
             .child(self.render_content())
+            // 未选中的终端面板：全卡片轻遮罩（标题栏与内容一起压暗），
+            // 选中态保持主题原始终端背景色。
+            .when_some(unselected_mask, |this, mask| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(crate::theme::ISLAND_RADIUS)
+                        .bg(mask)
+                        .with_animation(
+                            mask_animation_key,
+                            Animation::new(Duration::from_millis(110))
+                                .with_easing(ease_out_quint()),
+                            move |this, delta| {
+                                this.opacity(mask_start + (mask_end - mask_start) * delta)
+                            },
+                        ),
+                )
+            })
             // 渲染拖拽预览层
             .when(self.drag_preview.is_some(), |this| {
                 if let Some(preview) = self.render_drag_preview(cx) {

@@ -115,14 +115,14 @@ impl DiffTheme {
             muted: ui.text_muted,
             faint: ui.text_subtle,
             border: ui.border,
-            header_bg: ui.panel_background,
+            header_bg: editor_bg,
             hover: ui.tab_hover_background,
             add: tints(ui.status_added, line_t, gutter_t, word_t),
             del: tints(ui.status_deleted, line_t, gutter_t, word_t),
-            gap_bg: ui.elevated_background,
-            empty_bg: ui
-                .elevated_background
-                .opacity(if dark { 0.35 } else { 0.5 }),
+            gap_bg: theme.editor_surface(1.04),
+            empty_bg: theme
+                .editor_surface(1.03)
+                .opacity(if dark { 0.55 } else { 0.7 }),
             selected: tint(bg, ui.accent, if dark { 0.22 } else { 0.16 }),
             selected_gutter: tint(bg, ui.accent, if dark { 0.32 } else { 0.26 }),
             selection: ui.selection,

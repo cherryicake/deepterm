@@ -1060,9 +1060,21 @@ impl AppWindow {
         workspace.update(cx, |_, cx| {
             cx.emit(WorkspaceEvent::TabBarChanged);
         });
-        // 胶囊挂在**当前** workspace 的标签栏上：切换分组后立即把入口、
-        // 菜单项与选中态重新挂到新的那一条，否则胶囊还指着上一组的标签栏。
-        self.sync_sidebar_tab_groups(cx);
+        // 胶囊挂在**当前** workspace 的标签栏上：切换分组后把入口、菜单项与
+        // 选中态重新挂到新的那一条，否则胶囊还指着上一组的标签栏。
+        //
+        // 必须延后执行：切换分组可能由侧边栏标签点击、侧边栏顶部 MacosSelect
+        // 下拉或标签栏胶囊菜单的回调触发，回调所在实体仍在 update lease 中。
+        // `sync_workspace_chip` 要读 sidebar、写 workspace.tab_bar，同步执行
+        // 会撞上 double-lease panic（`cannot read MacosSidebar while it is
+        // already being updated`）；完整侧边栏同步由 `TabBarChanged` 的
+        // deferred 路径继续负责。
+        let app_window = cx.entity().downgrade();
+        window.defer(cx, move |_window, cx| {
+            app_window
+                .update(cx, |this, cx| this.sync_workspace_chip(cx))
+                .ok();
+        });
         cx.notify();
     }
 
@@ -1150,15 +1162,17 @@ impl AppWindow {
 
         let default_tab_count = self.default_workspace.read(cx).tab_bar.read(cx).tabs.len();
         let default_label = format!("{}个标签页", default_tab_count);
-        let (items, tab_selected_label) = self.sidebar.update(cx, |sidebar, _cx| {
+        let active_group_id = self.active_tab_group_id();
+        let (items, tab_selected_label) = {
+            let sidebar = self.sidebar.read(cx);
             let items = sidebar.tab_group_select_items(default_label.clone());
             let selected_label = items
                 .iter()
-                .find(|(id, _)| id == &self.active_tab_group_id())
+                .find(|(id, _)| id == &active_group_id)
                 .map(|(_, label)| label.clone())
                 .unwrap_or_else(|| default_label.clone().into());
             (items, selected_label)
-        });
+        };
         // 根据侧边栏当前视图决定下拉的选中态：二级页时高亮对应一级菜单
         let current_view = self.sidebar.read(cx).current_view().clone();
         let selected_label: SharedString = match current_view {
@@ -1166,14 +1180,8 @@ impl AppWindow {
             crate::workspace::sidebar::SidebarView::Keychain => "Keychain".into(),
             crate::workspace::sidebar::SidebarView::Theme => "主题".into(),
             crate::workspace::sidebar::SidebarView::Font => "字体".into(),
-            _ => tab_selected_label.clone(),
+            _ => tab_selected_label,
         };
-        let selected_group_id = self.active_tab_group_id();
-        // 囊中菜单只列标签页组，不含侧边栏一级菜单。
-        let chip_items: Vec<(SharedString, SharedString)> = items
-            .iter()
-            .map(|(id, label)| (SharedString::from(id.clone()), label.clone()))
-            .collect();
         let mut item_labels: Vec<SharedString> =
             items.into_iter().map(|(_, label)| label).collect();
         let separator_after = item_labels.len().checked_sub(1);
@@ -1188,11 +1196,36 @@ impl AppWindow {
             select.set_selected(selected_label.clone(), cx);
         });
 
-        // 顶部「空间胶囊」：只在侧边栏关闭（且退出动画结束）时显示；
-        // 侧边栏打开后由侧边栏顶部那个「x个标签页」下拉接管切换标签页组，
-        // 两处入口不同时出现，避免重复。
+        // 顶部「空间胶囊」只在侧边栏关闭（且退出动画结束）时显示。
+        self.sync_workspace_chip(cx);
+    }
+
+    /// 只同步终端标签栏上的「x个标签页」胶囊（显隐 / 文案 / 菜单项 / 选中态），
+    /// 不碰侧边栏顶部的 MacosSelect。
+    ///
+    /// 切换标签页组路径上的调用方必须延后到这里执行（见 `bind_active_workspace`）：
+    /// 回调所在实体可能仍被 update lease 占着，读取 sidebar 或更新
+    /// MacosSelect 都会触发 GPUI 的 double-lease panic。
+    fn sync_workspace_chip(&self, cx: &mut Context<Self>) {
+        let default_tab_count = self.default_workspace.read(cx).tab_bar.read(cx).tabs.len();
+        let default_label = format!("{}个标签页", default_tab_count);
+        let active_group_id = self.active_tab_group_id();
+        let (chip_items, tab_selected_label) = {
+            let sidebar = self.sidebar.read(cx);
+            let items = sidebar.tab_group_select_items(default_label.clone());
+            let selected_label = items
+                .iter()
+                .find(|(id, _)| id == &active_group_id)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| default_label.clone().into());
+            let chip_items = items
+                .iter()
+                .map(|(id, label)| (SharedString::from(id.clone()), label.clone()))
+                .collect();
+            (chip_items, selected_label)
+        };
         let sidebar_open = self.sidebar.read(cx).is_visible_or_animating_out();
-        let chip_label = (!sidebar_open).then(|| tab_selected_label.clone());
+        let chip_label = (!sidebar_open).then_some(tab_selected_label);
         // 点胶囊直接在胶囊下方弹出标签页组菜单，不展开侧边栏。
         let app_window = cx.entity().downgrade();
         let on_chip_select: crate::workspace::tab_bar::WorkspaceChipSelectCallback =
@@ -1208,7 +1241,7 @@ impl AppWindow {
                 bar.set_workspace_chip(
                     chip_label,
                     chip_items,
-                    Some(SharedString::from(selected_group_id)),
+                    Some(SharedString::from(active_group_id)),
                     Some(on_chip_select),
                     cx,
                 );

@@ -138,7 +138,7 @@ impl Render for ImageViewer {
             .key_context("ImageViewer")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(cx.theme().ui.app_background)
+            .bg(cx.theme().editor_background())
             .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -250,7 +250,7 @@ impl Element for ImageContentElement {
                     .h(scaled_height)
                     .when(image.is_some(), |this| {
                         this.bg(checkerboard(
-                            cx.theme().ui.panel_background,
+                            cx.theme().editor_surface(1.04),
                             BASE_SQUARE_SIZE * zoom_level,
                         ))
                     })

@@ -447,6 +447,44 @@ impl AppTheme {
             .unwrap_or(self.ui.panel_background)
     }
 
+    /// 编辑器内部表面色（卡片 / 侧栏 / 浮层）：从 `editor_background` 派生，
+    /// 不混用 `panel_background`——在 7 个内置主题里两者不同，直接取
+    /// `panel_background` 会在编辑区里切出异色块。
+    ///
+    /// `contrast` 是相对 `editor_background` 的目标对比度（>1.0）：
+    /// 暗色主题略提亮、亮色主题略压暗，保持同一色相。
+    pub fn editor_surface(&self, contrast: f32) -> Hsla {
+        let base = self.editor_background();
+        let direction = if self.appearance.is_dark() {
+            1.0
+        } else {
+            -1.0
+        };
+        step_surface_lightness(base, base, contrast.max(1.001), 0.004, direction)
+    }
+
+    /// 未选中终端面板的轻遮罩色。
+    ///
+    /// 用二分求出「把当前终端底色压暗到目标对比度」所需的黑色 alpha，
+    /// 再夹在很窄的区间内：近黑主题需要更高透明度才能看得出遮罩，但
+    /// 上限避免把终端文字一起压得太暗；亮色主题则只要很轻的一层。
+    pub fn unselected_panel_mask(&self, base: Hsla) -> Hsla {
+        let is_dark = self.appearance.is_dark();
+        let target = if is_dark { 1.06 } else { 1.055 };
+        let (min_alpha, max_alpha) = if is_dark { (0.10, 0.16) } else { (0.028, 0.05) };
+        let black = gpui::black();
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if contrast_ratio(base.blend(black.opacity(mid)), base) >= target {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        black.opacity(hi.clamp(min_alpha, max_alpha))
+    }
+
     /// island 布局的窗口底色：终端、编辑器卡片四周与之间的留白，以及标题栏。
     /// 卡片本身的颜色一律不动。
     ///
@@ -517,6 +555,117 @@ fn relative_luminance(color: Hsla) -> f32 {
 fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     let (x, y) = (relative_luminance(a), relative_luminance(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// 按目标对比度调整明度，用于生成各主题一致的 Liquid Glass 受光梯度。
+fn step_surface_lightness(
+    color: Hsla,
+    against: Hsla,
+    min_ratio: f32,
+    start: f32,
+    direction: f32,
+) -> Hsla {
+    let mut delta = start;
+    for _ in 0..40 {
+        let candidate = Hsla {
+            l: (color.l + direction * delta).clamp(0.0, 1.0),
+            ..color
+        };
+        if contrast_ratio(candidate, against) >= min_ratio {
+            return candidate;
+        }
+        delta += 0.004;
+    }
+    Hsla {
+        l: (color.l + direction * delta).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+impl UiTheme {
+    /// 面板级 Liquid Glass 表面：基于卡片底色做轻微竖向受光渐变。
+    ///
+    /// 与标签栏的小胶囊不同，面板面积很大；顶部只提亮一档、底部略沉，
+    /// 避免大面积渐变产生色带或抢走编辑器 / 终端内容的注意力。
+    pub fn liquid_glass_surface(&self, base: Hsla, is_dark: bool) -> gpui::Background {
+        let (top_target, bottom_target) = if is_dark {
+            (1.045, 1.035)
+        } else {
+            (1.020, 1.018)
+        };
+        let top = step_surface_lightness(base, base, top_target, 0.004, 1.0);
+        let bottom = step_surface_lightness(base, base, bottom_target, 0.004, -1.0);
+        gpui::linear_gradient(
+            180.0,
+            gpui::linear_color_stop(top, 0.0),
+            gpui::linear_color_stop(bottom, 1.0),
+        )
+    }
+
+    /// 面板级 Liquid Glass 的投影 + 顶部内侧受光 + 底部内侧暗边。
+    ///
+    /// `selected` 为真时投影更沉一档，让当前面板从分屏卡片里浮出来；
+    /// 描边由调用方按需要单独设置（避免和内容区边框宽度耦合）。
+    pub fn liquid_glass_shadows(&self, is_dark: bool, selected: bool) -> Vec<gpui::BoxShadow> {
+        let white: Hsla = gpui::rgb(0xffffff).into();
+        let black: Hsla = gpui::rgb(0x000000).into();
+        let shadow = self.shadow;
+        let near_alpha = match (is_dark, selected) {
+            (true, true) => 0.42,
+            (true, false) => 0.24,
+            (false, true) => 0.20,
+            (false, false) => 0.10,
+        };
+        let far_alpha = match (is_dark, selected) {
+            (true, true) => 0.26,
+            (true, false) => 0.14,
+            (false, true) => 0.11,
+            (false, false) => 0.055,
+        };
+        vec![
+            // 近影收紧卡片轮廓
+            gpui::BoxShadow {
+                color: shadow.opacity(near_alpha),
+                offset: gpui::point(px(0.0), px(2.0)),
+                blur_radius: px(10.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            // 远影柔和悬空
+            gpui::BoxShadow {
+                color: shadow.opacity(far_alpha),
+                offset: gpui::point(px(0.0), px(12.0)),
+                blur_radius: px(30.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            },
+            // 顶部极轻受光边：亮色主题不能压成白亮描边，否则又变成
+            // 「高亮边框」。只保留几乎不可察的玻璃边缘反光。
+            gpui::BoxShadow {
+                color: white.opacity(if is_dark { 0.05 } else { 0.14 }),
+                offset: gpui::point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // 顶部柔化薄雾
+            gpui::BoxShadow {
+                color: white.opacity(if is_dark { 0.02 } else { 0.06 }),
+                offset: gpui::point(px(0.0), px(2.0)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            // 底部内侧暗边：制造玻璃厚度
+            gpui::BoxShadow {
+                color: black.opacity(if is_dark { 0.20 } else { 0.055 }),
+                offset: gpui::point(px(0.0), px(-1.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ]
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1091,6 +1240,114 @@ mod tests {
         let black = gpui::black();
         let frame = mix_until_contrast(black, gpui::black(), ISLAND_FRAME_MIN_CONTRAST_DARK);
         assert_eq!(contrast_ratio(frame, black), 1.0);
+    }
+
+    #[test]
+    fn editor_surfaces_and_panel_mask_adapt_to_all_builtin_themes() {
+        let themes = load_builtin_themes_for_tests();
+        assert!(themes.len() >= 30);
+        for theme in &themes {
+            let base = theme.editor_background();
+            for contrast in [1.04, 1.06, 1.08, 1.10] {
+                let surface = theme.editor_surface(contrast);
+                let actual = contrast_ratio(surface, base);
+                // 亮色/暗色极端底色上允许接近纯黑/纯白后略欠一点。
+                assert!(
+                    actual >= contrast - 0.02,
+                    "{}: editor_surface({contrast}) 实际对比度 {actual:.3}",
+                    theme.id
+                );
+            }
+            // 终端遮罩必须始终是半透明黑色且透明度受限，不能盖住文字。
+            let term_bg = theme.terminal.background;
+            let mask = theme.unselected_panel_mask(term_bg);
+            assert!(
+                mask.a >= 0.028 && mask.a <= 0.16,
+                "{}: 未选中遮罩 alpha 超出范围 {:.3}",
+                theme.id,
+                mask.a
+            );
+            let masked = term_bg.blend(mask);
+            assert!(
+                contrast_ratio(masked, term_bg) > 1.01,
+                "{}: 未选中遮罩对终端底色不可见",
+                theme.id
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_themes_keep_muted_text_readable() {
+        let themes = load_builtin_themes_for_tests();
+        for app in &themes {
+            let surfaces = [
+                app.ui.app_background,
+                app.ui.panel_background,
+                app.editor_background(),
+                app.editor_surface(1.06),
+            ];
+            for surface in surfaces {
+                let ratio = contrast_ratio(app.ui.text_muted, surface);
+                assert!(
+                    ratio >= 4.45,
+                    "{}: text_muted 对底色的对比度仅 {ratio:.2}（期望 ≥ 4.5）",
+                    app.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn liquid_glass_surface_and_shadows_adapt_to_all_themes() {
+        let themes = load_builtin_themes_for_tests();
+        assert!(themes.len() >= 30);
+        for app in &themes {
+            let is_dark = app.appearance.is_dark();
+            let white = gpui::white();
+            let black = gpui::black();
+            for base in [
+                app.ui.app_background,
+                app.ui.panel_background,
+                app.terminal.background,
+            ] {
+                let (top_target, bottom_target) = if is_dark {
+                    (1.045, 1.035)
+                } else {
+                    (1.020, 1.018)
+                };
+                let top = step_surface_lightness(base, base, top_target, 0.004, 1.0);
+                let bottom = step_surface_lightness(base, base, bottom_target, 0.004, -1.0);
+                assert!(
+                    top.l > bottom.l,
+                    "{}: Liquid Glass 表面应顶部比底部亮",
+                    app.id
+                );
+                // 亮色主题顶部可能撞到纯白；剩余情况必须达到目标对比度。
+                if top != white || contrast_ratio(white, base) >= top_target {
+                    assert!(
+                        contrast_ratio(top, base) >= top_target - 1e-3,
+                        "{}: 顶部受光不足",
+                        app.id
+                    );
+                }
+                if bottom != black || contrast_ratio(black, base) >= bottom_target {
+                    assert!(
+                        contrast_ratio(bottom, base) >= bottom_target - 1e-3,
+                        "{}: 底部暗边不足",
+                        app.id
+                    );
+                }
+            }
+            let selected = app.ui.liquid_glass_shadows(is_dark, true);
+            let normal = app.ui.liquid_glass_shadows(is_dark, false);
+            assert!(selected.iter().any(|s| s.inset));
+            assert!(selected.iter().any(|s| !s.inset));
+            assert!(
+                selected[0].color.a > normal[0].color.a,
+                "{}: 选中面板投影应略重于未选中",
+                app.id
+            );
+        }
     }
 
     #[test]

@@ -1239,10 +1239,10 @@ impl TabBar {
         if !changed {
             return;
         }
-        if label.is_none()
-            || self.workspace_chip_items != items
-            || self.workspace_chip_selected_id != selected_id
-        {
+        // 菜单的收起交给 PopupMenu 自己的 DismissEvent（点击条目确认后由它
+        // 发出）：这里若同步 drop 菜单实体，会发生在 PopupMenu 正在处理点击的
+        // update 栈里。只有胶囊被隐藏（侧边栏打开）时才强制清理。
+        if label.is_none() {
             self.workspace_chip_menu = None;
             self.workspace_chip_menu_subscription = None;
         }
@@ -1829,9 +1829,9 @@ impl TabBar {
         let on_panel_drop = self.on_panel_drop.clone();
         let panel_drop_preview = self.panel_drop_preview.clone();
         let theme = cx.theme().ui;
-        // 当前标签的胶囊底色直接取终端标签那一套（`tray.selected`，悬停用
-        // `tray.hover`）：两处标签栏因此永远是同一块颜色，不靠两套主题令牌
-        // 各自漂移。
+        // 编辑器标签页叠在编辑器 Panel 的玻璃底色上：按 Panel 底色推导
+        // 选中 / 悬停胶囊，保证各主题下都有足够区分度。
+        let editor_tabs = Self::editor_tab_colors(theme, cx.theme().editor_background());
         let tray = Self::tray_colors(theme);
         let dragged_id = self
             .reorder_preview
@@ -1847,7 +1847,7 @@ impl TabBar {
             {
                 children.push(Self::render_panel_drop_preview(
                     theme,
-                    Self::tray_colors(theme),
+                    tray,
                     preview,
                     px(TAB_WIDTH_PX),
                 ));
@@ -1860,7 +1860,7 @@ impl TabBar {
                     self.hovered_tab_id.as_ref(),
                     dragged_id.as_ref(),
                 );
-                children.push(self.render_tab(tab, index, tray, show_divider, cx));
+                children.push(self.render_tab(tab, index, editor_tabs, show_divider, cx));
             }
         }
 
@@ -1956,7 +1956,7 @@ impl TabBar {
         &self,
         tab: &TabItem,
         index: usize,
-        tray: TrayColors,
+        editor_tabs: EditorTabColors,
         show_divider: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1973,7 +1973,7 @@ impl TabBar {
             self.tab_opacity_for_preview(self.previous_reorder_preview.as_ref(), index);
         let end_opacity = self.tab_opacity_for_preview(self.reorder_preview.as_ref(), index);
 
-        let divider_color = theme.text_subtle.opacity(0.5);
+        let divider_color = editor_tabs.divider;
         let debug_selector_id = tab_id.clone();
         let tab_inner = div()
             .id(tab_id.clone())
@@ -1989,18 +1989,21 @@ impl TabBar {
             .items_center()
             .rounded(px(EDITOR_TAB_RADIUS_PX))
             .border_1()
-            // 编辑器选中标签不画高亮描边，只靠底色浮起来；保留 1px 透明
-            // 边框占位，悬停 / 选中切换时内容不会横向跳 1px。
+            // 编辑器选中标签不画高亮描边，靠底色 + 轻微渐变浮起来；保留
+            // 1px 透明边框占位，悬停 / 选中切换时内容不会横向跳 1px。
             .border_color(gpui::transparent_black())
             .bg(if is_active {
-                tray.selected
+                editor_tabs.selected_bg()
             } else {
-                gpui::transparent_black()
+                gpui::transparent_black().into()
+            })
+            .when(is_active, move |this| {
+                // 选中标签像一块薄玻璃浮起：柔和投影 + 极轻内侧受光，
+                // 不画高亮描边；文字/图标仍清晰压在胶囊之上。
+                this.shadow(editor_tabs.selected_shadows(theme))
             })
             .when(!is_active, move |this| {
-                // 悬停与当前标签共用终端那一套颜色：`tray.hover` /
-                // `tray.selected`。两处标签栏的交互反馈因此完全一致。
-                this.hover(move |style| style.bg(tray.hover))
+                this.hover(move |style| style.bg(editor_tabs.hover_bg()))
             })
             .when(show_divider, move |this| {
                 this.child(
@@ -2037,14 +2040,14 @@ impl TabBar {
                     }
                 },
             )
-            .child(self.render_tab_icon_slot(tab, is_active, cx))
-            .child(Self::render_tab_label(tab, is_active, theme))
+            .child(self.render_tab_icon_slot(tab, is_active, editor_tabs))
+            .child(Self::render_tab_label(tab, is_active, editor_tabs))
             .child(Self::render_tab_close_slot(
                 tab,
                 is_active,
                 is_hovered,
                 theme,
-                tray,
+                editor_tabs,
                 self.on_tab_close.clone(),
                 cx,
             ))
@@ -2128,14 +2131,13 @@ impl TabBar {
         &self,
         tab: &TabItem,
         is_active: bool,
-        cx: &mut Context<Self>,
+        editor_tabs: EditorTabColors,
     ) -> AnyElement {
-        let theme = cx.theme().ui;
         let icon = tab.icon;
         let icon_color = if is_active {
-            theme.text
+            editor_tabs.active_label
         } else {
-            theme.text_muted
+            editor_tabs.inactive_label
         };
 
         let content = if tab.is_loading {
@@ -2167,9 +2169,9 @@ impl TabBar {
             // 这里保留通用处理只是为了 TabBar 的两种渲染路径共用同一套图标
             // 语义，不表示编辑器标签会出现 agent。
             let surface = if is_active {
-                theme.tab_active_background
+                editor_tabs.selected
             } else {
-                theme.tab_bar_background
+                editor_tabs.panel
             };
             Self::render_agent_icon_slot(
                 path,
@@ -2177,7 +2179,7 @@ impl TabBar {
                 accent_rgb,
                 tab.agent_status,
                 surface,
-                theme.border,
+                editor_tabs.divider,
             )
         } else if let Some(icon) = icon {
             svg()
@@ -2263,7 +2265,7 @@ impl TabBar {
     /// 不再在文字前画未保存圆点：圆点和关闭按钮共用右端槽位（见
     /// [`Self::render_tab_close_slot`]），这是 Winc 顶栏的做法——文件名
     /// 从图标右侧一个固定位置开始，切换标签时文字不会左右跳。
-    fn render_tab_label(tab: &TabItem, is_active: bool, theme: UiTheme) -> Div {
+    fn render_tab_label(tab: &TabItem, is_active: bool, editor_tabs: EditorTabColors) -> Div {
         div()
             .ml(px(EDITOR_TAB_ICON_GAP_PX))
             .min_w_0()
@@ -2271,9 +2273,9 @@ impl TabBar {
             .truncate()
             .text_size(px(EDITOR_TAB_TEXT_PX))
             .text_color(if is_active {
-                theme.text
+                editor_tabs.active_label
             } else {
-                theme.text_muted
+                editor_tabs.inactive_label
             })
             .child(tab.label.clone())
     }
@@ -2290,7 +2292,7 @@ impl TabBar {
         is_active: bool,
         is_hovered: bool,
         theme: UiTheme,
-        tray: TrayColors,
+        editor_tabs: EditorTabColors,
         on_tab_close: OptionalTabCallback,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2312,9 +2314,9 @@ impl TabBar {
                 .flex_none()
                 .rounded_full()
                 .bg(if is_active {
-                    theme.text
+                    editor_tabs.active_label
                 } else {
-                    theme.text_muted.opacity(0.7)
+                    editor_tabs.inactive_label.opacity(0.7)
                 })
                 .into_any_element()
         } else if show_close {
@@ -2328,14 +2330,14 @@ impl TabBar {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(move |style| style.bg(tray.hover))
+                .hover(move |style| style.bg(editor_tabs.close_hover))
                 .child(
                     svg()
                         .size(px(EDITOR_TAB_CLOSE_GLYPH_PX))
                         .text_color(if is_active {
-                            theme.text
+                            editor_tabs.active_label
                         } else {
-                            theme.text_muted
+                            editor_tabs.inactive_label
                         })
                         .path(Icon::WindowClose.path()),
                 )
@@ -3082,6 +3084,65 @@ impl TabBar {
         )
     }
 
+    /// 编辑器标签页配色：以编辑器 Panel 底色（`editor_background`）为基准。
+    ///
+    /// 不能直接复用终端托盘的 `tray.selected`：终端托盘以 `app_background`
+    /// 为基准，而部分主题的 `editor_background` 与 `app_background` 不同，
+    /// 会让编辑器当前标签在面板上区分度很低。这里同样按对比度计算：
+    /// 暗色主题把选中胶囊提亮、亮色主题略微压暗，悬停低一档，并保证
+    /// 活跃 / 非活跃文件名在各自底色上都清晰可读。
+    fn editor_tab_colors(theme: UiTheme, panel: Hsla) -> EditorTabColors {
+        let dark = theme.text.l > 0.5;
+        // 与编辑器 Panel 底色（editor_background）拉出明确台阶：
+        // 选中 ≈ 1.34/1.26，悬停 ≈ 1.13/1.11；选中必须明显强于悬停。
+        // 之前用 1.20/1.16 且在 app_background 上渲染，部分主题（如
+        // catppuccin-mocha）几乎看不出选中标签的底色。
+        let (selected, hover) = if dark {
+            (
+                Self::step_lightness(panel, panel, 1.34, 0.008),
+                Self::step_lightness(panel, panel, 1.13, 0.006),
+            )
+        } else {
+            (
+                Self::step_darkness(panel, panel, 1.26, 0.010),
+                Self::step_darkness(panel, panel, 1.11, 0.006),
+            )
+        };
+        let selected_top =
+            Self::step_lightness(selected, selected, if dark { 1.06 } else { 1.03 }, 0.004);
+        let selected_bottom =
+            Self::step_darkness(selected, selected, if dark { 1.05 } else { 1.05 }, 0.004);
+        let hover_top = Self::step_lightness(hover, hover, if dark { 1.035 } else { 1.02 }, 0.004);
+        let hover_bottom = Self::step_darkness(hover, hover, 1.035, 0.004);
+        let ink_toward: Hsla = if dark {
+            rgb(0xffffff).into()
+        } else {
+            rgb(0x000000).into()
+        };
+        let active_label = Self::ensure_readable(theme.text, ink_toward, selected, 4.5);
+        let active_label = Self::ensure_readable(active_label, ink_toward, selected_top, 4.5);
+        let active_label = Self::ensure_readable(active_label, ink_toward, selected_bottom, 4.5);
+        // 12px 文件名为小字：未选中态也要保住 4.5:1 可读性，避免低对比
+        // 主题里文件名在未选中时淡得看不清。
+        let inactive_label = Self::ensure_readable(theme.text_muted, ink_toward, panel, 4.5);
+        let inactive_label = Self::ensure_readable(inactive_label, ink_toward, hover_top, 4.5);
+        let inactive_label = Self::ensure_readable(inactive_label, ink_toward, hover_bottom, 4.5);
+        let close_hover = theme.text.opacity(if dark { 0.14 } else { 0.10 });
+        let divider = Self::edge_with_contrast(panel, theme.text, 1.25, 0.12);
+        EditorTabColors {
+            panel,
+            selected,
+            selected_top,
+            selected_bottom,
+            hover_top,
+            hover_bottom,
+            active_label,
+            inactive_label,
+            close_hover,
+            divider,
+        }
+    }
+
     /// 托盘与标签的 Liquid Glass 材质配色。
     ///
     /// 没有窗口级背景模糊可用时，用四层主题派生色模拟原生玻璃：
@@ -3243,8 +3304,9 @@ impl TabBar {
     /// 「向白色浮起的玻璃」，与参考图一致；只动 L，不引入色相漂移。
     fn step_lightness(color: Hsla, against: Hsla, min_ratio: f32, start: f32) -> Hsla {
         let mut delta = start;
-        // 最多 36 档（≈0.22 明度差）：步长 0.006 足够细腻，又覆盖纯黑/纯白。
-        for _ in 0..36 {
+        // 步长 0.006 足够细腻；上限给到 64 档（≈0.38 明度差），高饱和
+        // 浅色/暗色主题（如 flexoki-light 的饱和黄白）也能压出目标对比度。
+        for _ in 0..64 {
             let candidate = Self::shift_lightness(color, delta);
             if Self::contrast_ratio(candidate, against) >= min_ratio {
                 return candidate;
@@ -3260,7 +3322,7 @@ impl TabBar {
     /// 选中标签接近纯白后与浅色背景融在一起。
     fn step_darkness(color: Hsla, against: Hsla, min_ratio: f32, start: f32) -> Hsla {
         let mut delta = start;
-        for _ in 0..36 {
+        for _ in 0..64 {
             let candidate = Self::shift_lightness(color, -delta);
             if Self::contrast_ratio(candidate, against) >= min_ratio {
                 return candidate;
@@ -3770,6 +3832,66 @@ impl TrayColors {
                 color: black.opacity(if self.is_dark { 0.16 } else { 0.05 }),
                 offset: point(px(0.0), px(-1.5)),
                 blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ]
+    }
+}
+
+/// 编辑器标签页（紧凑模式）的配色快照。
+///
+/// 与终端托盘不同，编辑器标签页直接叠在编辑器 Panel 的玻璃表面上：
+/// 选中 / 悬停胶囊必须相对 **Panel 底色** 有足够区分度，而不能只相对
+/// 应用背景推导（某些主题的 editor_background 与 app_background 不同）。
+#[derive(Clone, Copy)]
+struct EditorTabColors {
+    panel: Hsla,
+    selected: Hsla,
+    selected_top: Hsla,
+    selected_bottom: Hsla,
+    hover_top: Hsla,
+    hover_bottom: Hsla,
+    active_label: Hsla,
+    inactive_label: Hsla,
+    close_hover: Hsla,
+    divider: Hsla,
+}
+
+impl EditorTabColors {
+    fn selected_bg(self) -> Background {
+        TrayColors::glass_gradient(self.selected_top, self.selected_bottom)
+    }
+
+    fn hover_bg(self) -> Background {
+        TrayColors::glass_gradient(self.hover_top, self.hover_bottom)
+    }
+
+    /// 选中编辑器标签的玻璃层次：一层近影 + 极轻内侧顶部受光 + 底部暗边。
+    /// 不使用高亮描边，避免回到「亮框」观感。
+    fn selected_shadows(self, theme: UiTheme) -> Vec<BoxShadow> {
+        let dark = theme.text.l > 0.5;
+        let white: Hsla = rgb(0xffffff).into();
+        let black: Hsla = rgb(0x000000).into();
+        vec![
+            BoxShadow {
+                color: theme.shadow.opacity(if dark { 0.28 } else { 0.12 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(-0.5),
+                inset: false,
+            },
+            BoxShadow {
+                color: white.opacity(if dark { 0.045 } else { 0.12 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            BoxShadow {
+                color: black.opacity(if dark { 0.14 } else { 0.04 }),
+                offset: point(px(0.0), px(-1.0)),
+                blur_radius: px(1.0),
                 spread_radius: px(0.0),
                 inset: true,
             },
@@ -5668,6 +5790,90 @@ mod tests {
                 "{path} 不在嵌入资源里"
             );
         }
+    }
+
+    /// 编辑器标签页配色在全主题下的对比度审计。
+    ///
+    /// 选中 / 悬停胶囊相对的是编辑器 Panel 底色（editor_background），
+    /// 不再是 app_background；必须保证每一档都能看出层次，且选中强于悬停，
+    /// 否则切换主题后部分主题（如 catppuccin-mocha）会糊成一片。
+    #[test]
+    fn editor_tab_colors_stay_distinct_across_all_builtin_themes() {
+        let themes = crate::theme::load_builtin_themes_for_tests();
+        assert!(themes.len() >= 30, "内置主题数量异常：{}", themes.len());
+
+        let mut failures = Vec::new();
+        for app in &themes {
+            let panel = app.editor_background();
+            let colors = TabBar::editor_tab_colors(app.ui, panel);
+
+            let selected_min = [
+                colors.selected,
+                colors.selected_top,
+                colors.selected_bottom,
+            ]
+            .into_iter()
+            .map(|c| TabBar::contrast_ratio(c, panel))
+            .fold(f32::INFINITY, f32::min);
+            if selected_min < 1.19 {
+                failures.push(format!(
+                    "{}: 编辑器选中标签对面板底仅 {selected_min:.2}",
+                    app.id
+                ));
+            }
+
+            let hover_min = [colors.hover_top, colors.hover_bottom]
+                .into_iter()
+                .map(|c| TabBar::contrast_ratio(c, panel))
+                .fold(f32::INFINITY, f32::min);
+            if hover_min < 1.07 {
+                failures.push(format!(
+                    "{}: 编辑器悬停标签对面板底仅 {hover_min:.2}",
+                    app.id
+                ));
+            }
+
+            let selected_vs_hover = TabBar::contrast_ratio(colors.selected, colors.hover_top);
+            if selected_vs_hover < 1.08 {
+                failures.push(format!(
+                    "{}: 编辑器选中对悬停仅 {selected_vs_hover:.2}，两级台阶不够分明",
+                    app.id
+                ));
+            }
+
+            for (name, label, bg, min_ratio) in [
+                ("选中文字/顶", colors.active_label, colors.selected_top, 4.4),
+                (
+                    "选中文字/底",
+                    colors.active_label,
+                    colors.selected_bottom,
+                    4.4,
+                ),
+                ("未选中文字/面板", colors.inactive_label, panel, 4.4),
+                (
+                    "未选中文字/悬停",
+                    colors.inactive_label,
+                    colors.hover_top,
+                    4.4,
+                ),
+                (
+                    "未选中文字/悬停底",
+                    colors.inactive_label,
+                    colors.hover_bottom,
+                    4.4,
+                ),
+            ] {
+                let ratio = TabBar::contrast_ratio(label, bg);
+                if ratio < min_ratio {
+                    failures.push(format!("{}: {name} 对比度仅 {ratio:.2}", app.id));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "编辑器标签配色审计失败：\n{}",
+            failures.join("\n")
+        );
     }
 
     /// 每个 `CLIAgent` 的图标都必须在嵌入资源里真实存在。

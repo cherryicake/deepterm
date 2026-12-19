@@ -5615,41 +5615,49 @@ impl Terminal {
         scroll_multiplier: f32,
     ) -> Option<i32> {
         let line_height = self.terminal_bounds.line_height;
+        if line_height <= px(0.0) {
+            return None;
+        }
+        let line_height_f = line_height.as_f32();
+
         match e.touch_phase {
-            /* Reset scroll state on started */
-            gpui::TouchPhase::Started => {
-                self.scroll_px = px(0.);
-                None
-            }
-            /* Reset scroll state when the touch is cancelled */
+            // Cancelled：放弃本次手势，不提交残余的不足一行部分。
             gpui::TouchPhase::Cancelled => {
-                self.scroll_px = px(0.);
-                None
+                self.scroll_px = px(0.0);
+                return None;
             }
-            /* Calculate the appropriate scroll lines */
-            gpui::TouchPhase::Moved => {
-                let old_offset = (self.scroll_px / line_height) as i32;
-
-                self.scroll_px += e.delta.pixel_delta(line_height).y * scroll_multiplier;
-
-                let new_offset = (self.scroll_px / line_height) as i32;
-
-                // Whenever we hit the edges, reset our stored scroll to 0
-                // so we can respond to changes in direction quickly
-                self.scroll_px %= self.terminal_bounds.height();
-
-                Some(new_offset - old_offset)
+            // Started：只重置累加器，但本次事件携带的 delta 不能丢——
+            // macOS 触摸板的 Began 事件可能已经带有有效位移，旧实现直接
+            // `return None` 会吞掉每段滑动的第一下。
+            gpui::TouchPhase::Started => {
+                self.scroll_px = px(0.0);
             }
-            gpui::TouchPhase::Ended => {
-                let remainder = (self.scroll_px / line_height).abs();
-                let direction = if remainder > 0.5 {
-                    Some(if self.scroll_px >= px(0.) { 1 } else { -1 })
-                } else {
-                    None
-                };
-                self.scroll_px = px(0.);
-                direction
-            }
+            gpui::TouchPhase::Moved | gpui::TouchPhase::Ended => {}
+        }
+
+        // 用像素精确累加，按整行提交，余数留在 `scroll_px` 里等下一次
+        // 事件。不要对 viewport 高度取模：那会在视口高度不是行高整数倍
+        // 时吞掉/错位小数余量，表现为滚动速率忽快忽慢、位置对不上手指。
+        let delta = e.delta.pixel_delta(line_height).y.as_f32() * scroll_multiplier;
+        self.scroll_px = px(self.scroll_px.as_f32() + delta);
+
+        let lines = (self.scroll_px.as_f32() / line_height_f) as i32;
+        self.scroll_px = px(self.scroll_px.as_f32() - lines as f32 * line_height_f);
+
+        if e.touch_phase == gpui::TouchPhase::Ended {
+            let fraction = self.scroll_px.as_f32() / line_height_f;
+            let extra = if fraction > 0.5 {
+                1
+            } else if fraction < -0.5 {
+                -1
+            } else {
+                0
+            };
+            self.scroll_px = px(0.0);
+            let total = lines + extra;
+            (total != 0).then_some(total)
+        } else {
+            (lines != 0).then_some(lines)
         }
     }
 
@@ -5791,14 +5799,40 @@ impl Terminal {
         self.scroll_by(AlacScroll::Bottom);
     }
 
-    /// Set the display offset directly (for scrollbar dragging)
+    /// Set the display offset directly (for scrollbar dragging).
+    ///
+    /// 必须读取实时网格 offset，不能读 `last_content.display_offset` 快照：
+    /// 拖拽时同一帧内可能连续收到多个 MouseMove，而快照要到下一次
+    /// render/sync 才刷新。旧实现用旧快照算 delta，后一个 move 会把前一个
+    /// move 已提交的位移再叠加一次，表现为拖动越快滚得越离谱。
     pub fn set_display_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let current_offset = self.last_content.display_offset;
-        let delta = offset as i32 - current_offset as i32;
+        let (current_offset, max_offset) = {
+            let term = self.term.lock();
+            let grid = term.grid();
+            (grid.display_offset(), grid.history_size())
+        };
+        let target = offset.min(max_offset);
+        let delta = target as i32 - current_offset as i32;
         if delta != 0 {
             self.scroll_by(AlacScroll::Delta(delta));
             cx.emit(Event::Wakeup);
         }
+    }
+
+    /// 滚动条所需的实时指标：`(total_lines, viewport_lines, display_offset, max_offset)`。
+    ///
+    /// 全部在同一把网格锁内读取，避免 `last_content` 快照滞后导致滚动条
+    /// thumb 位置/拖拽映射落后一帧。`max_offset` 取 `history_size`，防止
+    /// 滑块映射超出真实可滚范围。
+    pub fn scrollbar_metrics(&self) -> (usize, usize, usize, usize) {
+        let term = self.term.lock();
+        let grid = term.grid();
+        (
+            term.total_lines(),
+            term.screen_lines(),
+            grid.display_offset(),
+            grid.history_size(),
+        )
     }
 
     // ── Scrollback search ─────────────────────────────────────────────────
@@ -6296,6 +6330,107 @@ mod tests {
                 before,
                 "备用屏 + shift 的本地滚动是空操作——判定与真实行为必须一致"
             );
+        });
+    }
+
+    /// 滚动条拖拽必须做「绝对定位」：同一帧内可能连续收到多个 MouseMove，
+    /// 不能拿滞后的 `last_content.display_offset` 反复叠加 delta。
+    #[gpui::test]
+    fn set_display_offset_uses_live_grid_offset_across_rapid_moves(cx: &mut TestAppContext) {
+        let terminal = cx.update(|cx| Terminal::new_headless(cx, 1_000));
+        terminal.update(cx, |t, cx| {
+            t.terminal_bounds = bounds_for(80, 24);
+            for i in 0..120 {
+                t.handle_remote_data(format!("line {i}\r\n").as_bytes(), cx);
+            }
+            t.update_last_content(true);
+            let max_offset = t.scrollbar_metrics().3;
+            assert!(max_offset >= 40, "测试需要足够 scrollback，实际 {max_offset}");
+            let snapshot_offset = t.last_content.display_offset;
+
+            t.set_display_offset(10, cx);
+            t.set_display_offset(20, cx);
+            assert_eq!(
+                t.term.lock().grid().display_offset(),
+                20,
+                "第二次绝对定位不能把第一次的位移再叠加一遍（旧快照导致变成 30）"
+            );
+            assert_eq!(
+                t.last_content.display_offset, snapshot_offset,
+                "测试必须在未刷新快照的窗口内执行才有回归价值"
+            );
+
+            t.set_display_offset(usize::MAX, cx);
+            assert_eq!(
+                t.term.lock().grid().display_offset(),
+                max_offset,
+                "越界 offset 应 clamp 到历史末尾"
+            );
+            t.set_display_offset(0, cx);
+            assert_eq!(t.term.lock().grid().display_offset(), 0);
+        });
+    }
+
+    /// 滚轮累加器：保留不足一行的像素余数、Started 事件的首个 delta 不丢、
+    /// Ended 把超过半行的余数结算成一行，且不能用 viewport 高度取模。
+    #[gpui::test]
+    fn wheel_scroll_accumulates_fractional_lines_accurately(cx: &mut TestAppContext) {
+        let terminal = cx.update(|cx| Terminal::new_headless(cx, 1_000));
+        terminal.update(cx, |t, cx| {
+            t.terminal_bounds = bounds_for(80, 24);
+            for i in 0..80 {
+                t.handle_remote_data(format!("line {i}\r\n").as_bytes(), cx);
+            }
+            let ev = |delta: gpui::ScrollDelta, touch_phase: gpui::TouchPhase| gpui::ScrollEvent {
+                source: gpui::ScrollSource::Pointer,
+                position: gpui::point(px(0.0), px(0.0)),
+                delta,
+                modifiers: gpui::Modifiers::default(),
+                touch_phase,
+            };
+            let offset = |t: &Terminal| t.term.lock().grid().display_offset();
+
+            // Started 事件自身携带的 delta 不能被吞掉。line_height=16，
+            // Lines(1) * 3 倍率 => 3 行。
+            let before = offset(t);
+            t.scroll_wheel(
+                &ev(
+                    gpui::ScrollDelta::Lines(gpui::point(0.0f32, 1.0f32)),
+                    gpui::TouchPhase::Started,
+                ),
+                3.0,
+            );
+            assert_eq!(offset(t), before + 3, "Started 的首个位移不应丢失");
+
+            // 精确像素滚动：半行 8px 不滚，再 8px 滚一行，再来两个 8px
+            // 继续保留余数，总计精确 2 行。
+            let before = offset(t);
+            let pixels = |py: f32| {
+                gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(py)))
+            };
+            t.scroll_wheel(&ev(pixels(8.0), gpui::TouchPhase::Started), 1.0);
+            assert_eq!(offset(t), before, "不足一行不应滚动");
+            t.scroll_wheel(&ev(pixels(8.0), gpui::TouchPhase::Moved), 1.0);
+            assert_eq!(offset(t), before + 1, "满一行应精确滚一行");
+            t.scroll_wheel(&ev(pixels(8.0), gpui::TouchPhase::Moved), 1.0);
+            t.scroll_wheel(&ev(pixels(8.0), gpui::TouchPhase::Moved), 1.0);
+            assert_eq!(offset(t), before + 2, "小数余量必须保留，不能丢失或重复");
+
+            // 一次滑过一整个视口高度（24 行 = 384px）：不应因按视口高度
+            // 取模而被吞行/错位。
+            let before = offset(t);
+            t.scroll_wheel(
+                &ev(pixels(24.0 * 16.0), gpui::TouchPhase::Started),
+                1.0,
+            );
+            assert_eq!(offset(t), before + 24, "跨越一个视口高度仍应精确滚 24 行");
+
+            // Ended 时把超过半行的余数结算成一行。
+            let before = offset(t);
+            t.scroll_wheel(&ev(pixels(10.0), gpui::TouchPhase::Started), 1.0);
+            assert_eq!(offset(t), before);
+            t.scroll_wheel(&ev(pixels(0.0), gpui::TouchPhase::Ended), 1.0);
+            assert_eq!(offset(t), before + 1, "Ended 时 0.625 行余数应结算为 1 行");
         });
     }
 

@@ -81,6 +81,7 @@ impl SymbolsPanel {
 impl gpui::Render for SymbolsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let panel_bg = cx.theme().editor_surface(1.10);
         let mut panel = div()
             .id("lsp-symbols-panel")
             .flex()
@@ -90,7 +91,7 @@ impl gpui::Render for SymbolsPanel {
             .overflow_hidden()
             .py(px(4.0))
             .rounded(px(10.0))
-            .bg(theme.panel_background.opacity(0.96))
+            .bg(panel_bg.opacity(0.96))
             .border_1()
             .border_color(theme.border)
             .shadow_lg()

@@ -545,7 +545,7 @@ impl MarkdownElementBuilder {
                         .rounded(px(8.0))
                         .border(px(1.0))
                         .border_color(table_border)
-                        .bg(cx.theme().ui.panel_background.opacity(0.5));
+                        .bg(cx.theme().editor_surface(1.06).opacity(0.5));
                     let grid = div()
                         .grid()
                         .grid_cols(col_count as u16)
@@ -1204,8 +1204,8 @@ impl MarkdownElementBuilder {
             } else {
                 0.22
             });
-        let elevated_bg = cx.theme().ui.elevated_background;
-        let panel_bg = cx.theme().ui.panel_background;
+        let elevated_bg = cx.theme().editor_surface(1.08);
+        let panel_bg = cx.theme().editor_surface(1.06);
         // Notion 表头：略深的底色 + 加粗感（由 cell runs 的 strong 承担），斑马纹保留
 
         let rows = self.table.rows.clone();
@@ -1380,7 +1380,7 @@ impl MarkdownElementBuilder {
                 .border(px(1.))
                 .border_color(border)
                 .overflow_hidden()
-                .bg(cx.theme().ui.panel_background)
+                .bg(cx.theme().editor_surface(1.06))
                 .cursor_pointer()
                 .on_click({
                     let url = url_for_click.clone();
@@ -1398,7 +1398,7 @@ impl MarkdownElementBuilder {
                             .h(px(display_h))
                             .flex()
                             .justify_center()
-                            .bg(cx.theme().ui.elevated_background)
+                            .bg(cx.theme().editor_surface(1.04))
                             .child(
                                 gpui::img(img_arc.clone())
                                     .w_full()
@@ -1419,7 +1419,7 @@ impl MarkdownElementBuilder {
                             .items_center()
                             .justify_center()
                             .gap_2()
-                            .bg(cx.theme().ui.elevated_background)
+                            .bg(cx.theme().editor_surface(1.04))
                             .child(div().text_size(px(18.)).child("🖼"))
                             .child({
                                 let txt = alt.clone();
