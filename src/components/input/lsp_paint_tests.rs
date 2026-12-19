@@ -607,6 +607,82 @@ fn placement_direction_is_scroll_invariant(cx: &mut gpui::TestAppContext) {
     );
 }
 
+/// 补全过滤会让候选数量/文档高度变化；首次选定上下方向后必须保持，
+/// 不能随输入在光标上方和下方来回跳。
+#[gpui::test]
+fn completion_menu_side_stays_sticky_while_filtering(cx: &mut gpui::TestAppContext) {
+    use crate::editor::completion::Candidate;
+
+    let text: String = (0..24)
+        .map(|i| format!("    let value_{i} = {i};\n"))
+        .collect();
+    let input = draw_with(&text, cx, |_state, _cx| {});
+    let anchor_offset = input.read_with(cx, |state, _| state.text().line_start_offset(12) + 4);
+
+    let make_menu = |count: usize| -> Vec<Candidate> {
+        (0..count)
+            .map(|i| Candidate {
+                id: i as u64 + 1,
+                is_snippet: false,
+                label: format!("value_{i}"),
+                detail: Some(format!("i32 = {i}")),
+                kind: Some(lsp_types::CompletionItemKind::VARIABLE),
+                deprecated: false,
+                filter_text: format!("value_{i}"),
+                sort_text: format!("value_{i}"),
+                insert_text: format!("value_{i}"),
+                replace_range: anchor_offset..anchor_offset,
+                documentation: None,
+                documentation_markdown: None,
+                item: lsp_types::CompletionItem {
+                    label: format!("value_{i}"),
+                    ..Default::default()
+                },
+            })
+            .collect()
+    };
+
+    input.update(cx, |state, cx| {
+        state.set_completion_anchor(anchor_offset);
+        state.set_completion_menu(make_menu(1), 0);
+        cx.notify();
+    });
+    let _ = cx.refresh();
+    let (anchor_y, first_y) = input.read_with(cx, |state, _| {
+        (
+            state.last_popover_anchor_y().expect("menu placed"),
+            state.last_popover_origin().expect("menu origin").y,
+        )
+    });
+    assert!(
+        first_y > anchor_y,
+        "one-row menu should appear below the anchor row: anchor={anchor_y:?}, menu={first_y:?}"
+    );
+
+    // 过滤后候选激增：菜单高度变化，但方向必须固定在下方，顶边不动。
+    input.update(cx, |state, cx| {
+        state.set_completion_menu(make_menu(12), 0);
+        cx.notify();
+    });
+    let _ = cx.refresh();
+    input.read_with(cx, |state, _| {
+        assert_eq!(
+            state.completion_placement_below(),
+            Some(true),
+            "placement side must remain fixed below"
+        );
+        let y = state.last_popover_origin().expect("menu origin").y;
+        assert!(
+            y > anchor_y,
+            "menu must stay below anchor after filtering: anchor={anchor_y:?}, menu={y:?}"
+        );
+        assert!(
+            (f32::from(y) - f32::from(first_y)).abs() < 0.5,
+            "menu top must not jump while staying below: first={first_y:?}, now={y:?}"
+        );
+    });
+}
+
 // ==================== 补全：additionalTextEdits（自动导入） ====================
 
 /// 接受候选时必须一并应用 `additionalTextEdits`（自动导入的 `use` 语句）。

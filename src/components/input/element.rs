@@ -4284,13 +4284,33 @@ impl TextElement {
         // 可见区的**结束字节**：最后一条可见行的下一行行首（钳到文本长度）。
         // 用它界定最后一条可见行——用 `text_len` 不行：那会把视口之后的
         // 所有偏移都算到最后一行上，滚动后浮层就粘在底部不消失。
-        let visible_end = {
+        let (visible_end, completion_anchor, fixed_below) = {
             let state = self.state.read(cx);
             let text = state.text();
-            match last_layout.visible_buffer_lines.last() {
+            let visible_end = match last_layout.visible_buffer_lines.last() {
                 Some(&last_row) => text.line_start_offset(last_row + 1).min(text.len()),
                 None => 0,
-            }
+            };
+            (
+                visible_end,
+                state.completion_anchor(),
+                state.completion_placement_below(),
+            )
+        };
+        // 方向已固定时，把菜单最大高度限制在锚点该侧可用空间内：高度随
+        // 过滤/文档变化时不会被迫翻到另一边，也不会因夹取视口而位移到
+        // 光标上方。
+        let completion_max_height = match (completion_anchor, fixed_below) {
+            (Some(anchor), Some(below)) => self.completion_menu_max_height(
+                anchor,
+                below,
+                bounds,
+                viewport,
+                last_layout,
+                line_height,
+                visible_end,
+            ),
+            _ => None,
         };
 
         // 补全菜单优先：它在打字时出现，比 hover 更需要即时可见。
@@ -4302,9 +4322,10 @@ impl TextElement {
                 &state_handle,
                 window,
                 cx,
+                completion_max_height,
             )?;
             Some((offset, content))
-        }) && let Some((origin, anchor_y, size)) = self.place_at_anchor(
+        }) && let Some((origin, anchor_y, size, chosen_below)) = self.place_at_anchor(
             anchor,
             &mut content,
             bounds,
@@ -4312,7 +4333,7 @@ impl TextElement {
             last_layout,
             line_height,
             visible_end,
-            true,
+            PopoverSidePolicy::Completion { fixed_below },
             // 补全菜单不换行：行是 `whitespace_nowrap`，量出来多宽画多宽。
             None,
             window,
@@ -4327,7 +4348,12 @@ impl TextElement {
             // "must call prepaint before paint"。
             window.defer_draw(content, origin, 2, None);
             self.state.update(cx, |state, _cx| {
-                state.record_popover_placement(origin, anchor_y)
+                state.record_popover_placement(origin, anchor_y);
+                if fixed_below.is_none()
+                    && let Some(below) = chosen_below
+                {
+                    state.set_completion_placement_below(below);
+                }
             });
         }
 
@@ -4391,7 +4417,7 @@ impl TextElement {
             }
         }
 
-        if let Some((origin, anchor_y, size)) = self.place_at_anchor(
+        if let Some((origin, anchor_y, size, _chosen_below)) = self.place_at_anchor(
             anchor,
             &mut content,
             bounds,
@@ -4399,7 +4425,7 @@ impl TextElement {
             last_layout,
             line_height,
             visible_end,
-            false,
+            PopoverSidePolicy::PreferAbove,
             // hover 卡片按 `MAX_WIDTH` **定宽**测量：文本只有拿到定宽才会换行
             //（详见 `place_at_anchor` 的 `wrap_at` 注释）。`MAX_WIDTH` 见 hover.rs。
             Some(px(crate::editor::hover::MAX_WIDTH)),
@@ -4416,10 +4442,38 @@ impl TextElement {
         }
     }
 
+    /// 补全菜单固定在某一侧时，该侧可用于菜单的垂直空间。
+    #[allow(clippy::too_many_arguments)]
+    fn completion_menu_max_height(
+        &self,
+        anchor_offset: usize,
+        below: bool,
+        bounds: Bounds<Pixels>,
+        viewport: Bounds<Pixels>,
+        last_layout: &LastLayout,
+        line_height: Pixels,
+        visible_end: usize,
+    ) -> Option<Pixels> {
+        let row_ix = visible_row_for_offset(
+            &last_layout.visible_line_byte_offsets,
+            anchor_offset,
+            visible_end,
+        )?;
+        let (row_top, row_height) =
+            row_top_in_viewport(last_layout, row_ix, line_height, bounds.origin.y);
+        let available = if below {
+            (viewport.origin.y + viewport.size.height) - (row_top + row_height)
+        } else {
+            row_top - viewport.origin.y
+        };
+        // 极小窗口下也不要压成 0 高；轻微溢出比重叠光标/消失可接受。
+        Some(available.max(px(48.0)))
+    }
+
     /// 把浮层放在锚点行附近，返回它的绝对位置。
     ///
-    /// `prefer_below` 为 true 时优先画在锚点行下方（补全菜单：跟着光标往下
-    /// 铺），否则优先上方（hover：不遮住正在读的那一行）。
+    /// `side_policy` 决定优先方向与是否固定方向：hover 每次按空间择优；
+    /// 补全菜单首次选定后固定，避免过滤/文档高度变化时上下跳。
     #[allow(clippy::too_many_arguments)]
     fn place_at_anchor(
         &self,
@@ -4430,7 +4484,7 @@ impl TextElement {
         last_layout: &LastLayout,
         line_height: Pixels,
         visible_end: usize,
-        prefer_below: bool,
+        side_policy: PopoverSidePolicy,
         // 宽度上限，同时表示「按它换行」；`None` = 不限宽也不换行（补全菜单的
         // 行本来就是 `whitespace_nowrap`，量出来多宽就画多宽）。
         //
@@ -4448,7 +4502,12 @@ impl TextElement {
         wrap_at: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<(gpui::Point<Pixels>, Pixels, gpui::Size<Pixels>)> {
+    ) -> Option<(
+        gpui::Point<Pixels>,
+        Pixels,
+        gpui::Size<Pixels>,
+        Option<bool>,
+    )> {
         // 锚点必须落在**可见区**内才画。
         //
         // `visible_line_byte_offsets` 只覆盖可见区，最后一条可见行没有
@@ -4514,14 +4573,32 @@ impl TextElement {
 
         // 视口用**未滚动**的 `viewport`：`bounds` 含滚动偏移，拿它算
         // 「上方/下方放得下」会把判定整体平移一个滚动量。
-        let y = popover_y(
-            anchor_y,
-            row_height,
-            size.height,
-            viewport.origin.y,
-            viewport.origin.y + viewport.size.height,
-            prefer_below,
-        );
+        let viewport_top = viewport.origin.y;
+        let viewport_bottom = viewport.origin.y + viewport.size.height;
+        let (y, chosen_below) = match side_policy {
+            PopoverSidePolicy::PreferAbove => (
+                popover_y(
+                    anchor_y,
+                    row_height,
+                    size.height,
+                    viewport_top,
+                    viewport_bottom,
+                    false,
+                ),
+                None,
+            ),
+            PopoverSidePolicy::Completion { fixed_below } => {
+                let (y, below) = popover_y_completion(
+                    anchor_y,
+                    row_height,
+                    size.height,
+                    viewport_top,
+                    viewport_bottom,
+                    fixed_below,
+                );
+                (y, Some(below))
+            }
+        };
 
         // 一并返回锚点行屏幕 y：调用方把它记进 state，测试据此判断
         // 「浮层在锚点上方还是下方」，无需在测试里重算坐标公式。
@@ -4529,7 +4606,7 @@ impl TextElement {
         // 尺寸也一并带出：hover 卡片要靠它把**实际矩形**记进 state，
         // `InputState::on_scroll_wheel` 才能判断「滚轮是不是落在卡片上」
         // （见 `InputState::record_hover_popover_bounds`）。
-        Some((point(x, y), anchor_y, size))
+        Some((point(x, y), anchor_y, size, chosen_below))
     }
 }
 
@@ -4586,6 +4663,52 @@ pub(crate) fn popover_y(
         // 两边都放不下：夹进视口顶部，至少不跑出屏幕。
         _ => above.max(viewport_top),
     }
+}
+
+/// 浮层的垂直择位策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopoverSidePolicy {
+    /// hover：每次按可用空间优先放上方，放不下再放下方。
+    PreferAbove,
+    /// 补全菜单：`fixed_below` 为 `None` 时首次择位，之后沿用同一侧。
+    Completion { fixed_below: Option<bool> },
+}
+
+/// 补全菜单的垂直择位：首次按空间选上下，之后固定在选定一侧。
+///
+/// 与 [`popover_y`] 的区别是「粘性」：固定侧后菜单高度变化（本地过滤候选、
+/// 文档面板出现/消失）不再重判 fits，只把整体夹在视口内，避免菜单在光标
+/// 上下方之间来回跳。返回值第二项是本次选定的方向（true = 下方）。
+pub(crate) fn popover_y_completion(
+    anchor_y: Pixels,
+    row_height: Pixels,
+    popover_height: Pixels,
+    viewport_top: Pixels,
+    viewport_bottom: Pixels,
+    fixed_below: Option<bool>,
+) -> (Pixels, bool) {
+    let below = anchor_y + row_height;
+    let above = anchor_y - popover_height;
+    let fits_below = below + popover_height <= viewport_bottom;
+    let fits_above = above >= viewport_top;
+    let chosen_below = match fixed_below {
+        Some(below) => below,
+        None if fits_below => true,
+        None if fits_above => false,
+        // 两边都放不下：与 popover_y 的兜底一致（夹在顶部），记上方侧。
+        None => false,
+    };
+    let y = if fixed_below.is_some() {
+        // 选定一侧后，高度变化只允许在视口内平移，不翻到对面。
+        let max_y = (viewport_bottom - popover_height).max(viewport_top);
+        let base = if chosen_below { below } else { above };
+        base.max(viewport_top).min(max_y)
+    } else if chosen_below {
+        below
+    } else {
+        above.max(viewport_top)
+    };
+    (y, chosen_below)
 }
 
 /// 计算可见行 `row_ix` 在**视口内的行顶 y** 与它的高度。

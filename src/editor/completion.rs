@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Entity, EntityId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, Entity, EntityId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag, Position, Url};
@@ -1249,6 +1249,7 @@ pub fn render_completion_menu_with_input(
     handle: &gpui::WeakEntity<InputState>,
     window: &mut Window,
     cx: &mut App,
+    max_height: Option<Pixels>,
 ) -> Option<gpui::AnyElement> {
     let menu = state.completion_menu()?;
     let documentation = render_completion_documentation(menu, window, cx);
@@ -1257,6 +1258,7 @@ pub fn render_completion_menu_with_input(
         Some((handle.clone(), menu.selected)),
         cx,
         documentation,
+        max_height,
     )
 }
 
@@ -1264,7 +1266,7 @@ pub fn render_completion_menu_with_input(
 ///
 /// 条目数超过 [`MAX_VISIBLE`] 时按窗口滚动；选中项始终可见。
 pub fn render_completion_rows(menu: &CompletionMenu, cx: &App) -> Option<gpui::AnyElement> {
-    render_completion_rows_inner(menu, None, cx, None)
+    render_completion_rows_inner(menu, None, cx, None, None)
 }
 
 /// 选中候选的文档面板（Markdown 或纯文本），无文档返回 `None`。
@@ -1339,8 +1341,13 @@ fn render_completion_rows_inner(
     click_target: Option<(gpui::WeakEntity<InputState>, usize)>,
     cx: &App,
     documentation: Option<gpui::AnyElement>,
+    max_height: Option<Pixels>,
 ) -> Option<gpui::AnyElement> {
     let has_documentation = documentation.is_some();
+    let default_max_h = if has_documentation { 520.0 } else { 320.0 };
+    let max_h = max_height
+        .map(|height| height.as_f32().min(default_max_h))
+        .unwrap_or(default_max_h);
     if menu.candidates.is_empty() {
         return None;
     }
@@ -1359,7 +1366,7 @@ fn render_completion_rows_inner(
         .id("lsp-completion-menu")
         .min_w(px(300.0))
         .max_w(px(560.0))
-        .max_h(px(if has_documentation { 520.0 } else { 320.0 }))
+        .max_h(px(max_h))
         .overflow_hidden()
         .flex()
         .flex_col()

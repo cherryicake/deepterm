@@ -172,7 +172,7 @@ fn row_top_counts_git_expansion_blocks() {
 // 正是曾经的真实缺陷：底部代码的浮层跑到屏幕外下方、顶部代码的跑到
 // 屏幕外上方。用本地复刻测试会让这种错误静默通过。
 
-use crate::components::input::element::popover_y;
+use crate::components::input::element::{popover_y, popover_y_completion};
 
 /// 视口与浮层尺寸的统一场景：视口 y ∈ [0, 600]，行高 20，浮层高 100。
 const VIEW_TOP: f32 = 0.0;
@@ -393,4 +393,60 @@ fn anchor_at_very_bottom_goes_above() {
         y < 580.0,
         "anchor at the very bottom has no room below; popover must go above, got y={y}"
     );
+}
+
+/// 补全菜单首次择位后固定方向：高度增长时不能翻到另一边。
+#[test]
+fn completion_placement_is_sticky_when_height_changes() {
+    // 锚点 y=200，下方有 380px 空间：1 行菜单/100px 高时位于下方。
+    let (y1, below1) =
+        popover_y_completion(px(200.0), px(20.0), px(100.0), px(0.0), px(600.0), None);
+    assert!(below1, "initial placement should pick below");
+    assert_eq!(y1, px(220.0), "menu top flush with anchor row bottom");
+
+    // 高度增到 350px（下方实际只剩 380，仍放得下）——固定下方后顶边保持不动。
+    let (y2, below2) = popover_y_completion(
+        px(200.0),
+        px(20.0),
+        px(350.0),
+        px(0.0),
+        px(600.0),
+        Some(true),
+    );
+    assert!(below2);
+    assert_eq!(y2, px(220.0), "sticky below must keep its top fixed");
+
+    // 即便高度继续增到下方放不下，固定下方也不翻到上方，只夹在视口内。
+    let (y3, below3) = popover_y_completion(
+        px(200.0),
+        px(20.0),
+        px(500.0),
+        px(0.0),
+        px(600.0),
+        Some(true),
+    );
+    assert!(below3);
+    assert_eq!(y3, px(100.0), "must clamp inside viewport without flipping");
+}
+
+/// 首次在底部上方弹出的菜单，高度变化后仍固定在上方（底边贴锚点）。
+#[test]
+fn completion_sticky_above_keeps_anchor_edge_flush() {
+    let (y1, below1) =
+        popover_y_completion(px(550.0), px(20.0), px(100.0), px(0.0), px(600.0), None);
+    assert!(!below1, "no room below -> initial placement above");
+    assert_eq!(y1, px(450.0), "bottom flush with anchor row top");
+
+    // 高度变化时固定上方：底边仍贴锚点行顶，顶边随高度调整，不翻边。
+    let (y2, below2) = popover_y_completion(
+        px(550.0),
+        px(20.0),
+        px(60.0),
+        px(0.0),
+        px(600.0),
+        Some(false),
+    );
+    assert!(!below2);
+    assert_eq!(y2, px(490.0));
+    assert_eq!(y2 + px(60.0), px(550.0));
 }

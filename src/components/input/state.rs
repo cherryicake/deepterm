@@ -771,6 +771,12 @@ pub struct InputState {
     ///
     /// 与 `hover_popover` 同一套模型：存偏移、绘制时算像素。
     completion_anchor: Option<usize>,
+    /// 补全菜单首次出现时选定的垂直方向（true = 锚点下方，false = 上方）。
+    ///
+    /// 过滤候选/文档面板展开会改变菜单高度；若每次渲染都按当前高度重新
+    /// 判断上下是否放得下，菜单会在光标下方与上方之间来回跳。方向一旦
+    /// 选定就保持到菜单关闭（`clear_completion_menu` 重置）。
+    completion_placement_below: Option<bool>,
     /// 补全菜单快照（绘制用；`None` = 不显示）。
     completion_menu: Option<crate::editor::completion::CompletionMenu>,
     /// Enter 落在补全菜单上、但 `CompletionConfirm` 键位没有接住时的兜底请求。
@@ -933,6 +939,7 @@ impl InputState {
             inlay_hint_request_seq: 0,
             pending_folds: Vec::new(),
             completion_anchor: None,
+            completion_placement_below: None,
             completion_menu: None,
             completion_accept_requested: false,
             last_edit_from_input: false,

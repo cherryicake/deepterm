@@ -352,10 +352,23 @@ impl InputState {
         candidates: Vec<crate::editor::completion::Candidate>,
         selected: usize,
     ) {
+        if self.completion_menu.is_none() {
+            self.completion_placement_below = None;
+        }
         self.completion_menu = Some(crate::editor::completion::CompletionMenu {
             candidates,
             selected,
         });
+    }
+
+    /// 首次出现时选定的补全菜单方向（`true` = 光标行下方，`false` = 上方）。
+    pub fn completion_placement_below(&self) -> Option<bool> {
+        self.completion_placement_below
+    }
+
+    /// 固定补全菜单方向：菜单存续期间不再因高度变化上下翻转。
+    pub fn set_completion_placement_below(&mut self, below: bool) {
+        self.completion_placement_below = Some(below);
     }
 
     /// 为补全菜单候选 id 写入文档/Markdown 实体（异步 resolve 或懒解析后回填）。
@@ -408,6 +421,7 @@ impl InputState {
         self.completion_anchor = None;
         self.completion_menu = None;
         self.completion_accept_requested = false;
+        self.completion_placement_below = None;
     }
 
     /// 取走「Enter 希望确认补全」的兜底请求（Editor 每帧调用）。
