@@ -12739,6 +12739,70 @@ mod tests {
         (editor, input, cx)
     }
 
+    /// 回归：真实 `Editor` 渲染树里，补全列表与独立文档窗都必须画出；
+    /// 同时覆盖光标位于文档末尾（EOF，无结尾换行）的常见输入场景。
+    #[gpui::test]
+    fn completion_menu_with_docs_paints_at_document_end_in_editor_tree(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, input, cx) = completion_key_fixture(cx, false);
+        let owner = input.entity_id();
+        let uri = lsp_types::Url::parse("file:///a.rs").unwrap();
+        editor.update(&mut *cx, |editor, cx| {
+            input.update(cx, |state, cx| {
+                let markdown = cx.new(|cx| {
+                    crate::editor::markdown::Markdown::new("```rust\nfn println()\n```", cx)
+                });
+                assert!(editor.completion.show_for_test(
+                    state,
+                    owner,
+                    uri,
+                    vec![lsp_types::CompletionItem {
+                        label: "println".into(),
+                        kind: Some(lsp_types::CompletionItemKind::FUNCTION),
+                        documentation: Some(lsp_types::Documentation::String(
+                            "```rust\nfn println()\n```".into(),
+                        )),
+                        ..Default::default()
+                    }],
+                    3,
+                ));
+                state.set_completion_candidate_documentation(1, None, Some(markdown));
+                cx.notify();
+            });
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (list, doc) = input.read_with(cx, |state, _| {
+            assert!(
+                state.completion_menu().is_some(),
+                "menu snapshot must stay visible"
+            );
+            assert!(
+                state.completion_list_bounds().is_some(),
+                "completion list must be laid out at document end"
+            );
+            (
+                state.completion_list_bounds().expect("list bounds"),
+                state
+                    .completion_documentation_bounds()
+                    .expect("documentation window must be laid out"),
+            )
+        });
+        assert!(
+            doc.origin.x >= list.origin.x + list.size.width
+                || doc.origin.x + doc.size.width <= list.origin.x,
+            "documentation window must sit beside the list: list={list:?}, doc={doc:?}"
+        );
+        assert!(
+            list.size.height < px(60.0),
+            "list must contain only candidate rows: {list:?}"
+        );
+    }
+
     /// `:` 面板：输入行号回车，应该跳转并自动关闭。
     #[gpui::test]
     fn ex_command_panel_goto_line(cx: &mut gpui::TestAppContext) {

@@ -4287,15 +4287,24 @@ impl TextElement {
         // 可见区的**结束字节**：最后一条可见行的下一行行首（钳到文本长度）。
         // 用它界定最后一条可见行——用 `text_len` 不行：那会把视口之后的
         // 所有偏移都算到最后一行上，滚动后浮层就粘在底部不消失。
-        let (visible_end, completion_anchor, fixed_below) = {
+        let (visible_end, document_end_visible, completion_anchor, fixed_below) = {
             let state = self.state.read(cx);
             let text = state.text();
-            let visible_end = match last_layout.visible_buffer_lines.last() {
-                Some(&last_row) => text.line_start_offset(last_row + 1).min(text.len()),
+            let text_len = text.len();
+            let last_visible_line = last_layout.visible_buffer_lines.last().copied();
+            let visible_end = match last_visible_line {
+                Some(last_row) => text.line_start_offset(last_row + 1).min(text_len),
                 None => 0,
             };
+            // 光标停在文档末尾（EOF，常见于在文件最后一行继续输入）时，
+            // 它的字节偏移等于 `text.len()`。只要最后一行本身可见，它就属于
+            // 最后一条可见行，不能因为 `offset >= visible_end` 被当成视口外
+            // 丢掉；否则 EOF 处的补全菜单与 hover 永远无法弹出。
+            let document_end_visible =
+                last_visible_line == Some(text.lines_len().saturating_sub(1));
             (
                 visible_end,
+                document_end_visible,
                 state.completion_anchor(),
                 state.completion_placement_below(),
             )
@@ -4312,6 +4321,7 @@ impl TextElement {
                 last_layout,
                 line_height,
                 visible_end,
+                document_end_visible,
             ),
             _ => None,
         };
@@ -4335,6 +4345,7 @@ impl TextElement {
             last_layout,
             line_height,
             visible_end,
+            document_end_visible,
             PopoverSidePolicy::Completion { fixed_below },
             // 补全菜单不换行：行是 `whitespace_nowrap`，量出来多宽画多宽。
             None,
@@ -4457,6 +4468,7 @@ impl TextElement {
             last_layout,
             line_height,
             visible_end,
+            document_end_visible,
             PopoverSidePolicy::PreferAbove,
             // hover 卡片按 `MAX_WIDTH` **定宽**测量：文本只有拿到定宽才会换行
             //（详见 `place_at_anchor` 的 `wrap_at` 注释）。`MAX_WIDTH` 见 hover.rs。
@@ -4485,11 +4497,13 @@ impl TextElement {
         last_layout: &LastLayout,
         line_height: Pixels,
         visible_end: usize,
+        include_document_end: bool,
     ) -> Option<Pixels> {
         let row_ix = visible_row_for_offset(
             &last_layout.visible_line_byte_offsets,
             anchor_offset,
             visible_end,
+            include_document_end,
         )?;
         let (row_top, row_height) =
             row_top_in_viewport(last_layout, row_ix, line_height, bounds.origin.y);
@@ -4516,6 +4530,7 @@ impl TextElement {
         last_layout: &LastLayout,
         line_height: Pixels,
         visible_end: usize,
+        include_document_end: bool,
         side_policy: PopoverSidePolicy,
         // 宽度上限，同时表示「按它换行」；`None` = 不限宽也不换行（补全菜单的
         // 行本来就是 `whitespace_nowrap`，量出来多宽就画多宽）。
@@ -4549,6 +4564,7 @@ impl TextElement {
             &last_layout.visible_line_byte_offsets,
             anchor_offset,
             visible_end,
+            include_document_end,
         )?;
 
         // 行顶与行高：与正文绘制**逐项对齐**（见 `row_top_in_viewport`）。
@@ -4859,17 +4875,28 @@ fn row_top_in_viewport(
 /// 之前用 `usize::MAX`（或全文长度）当最后一条可见行的结束，于是任何
 /// **视口之外**的锚点都会匹配到最后一条可见行：滚动到别处后浮层仍粘在
 /// 底部行上，而调用方以为「不在可见区就不画」。
-fn visible_row_for_offset(offsets: &[usize], offset: usize, visible_end: usize) -> Option<usize> {
-    if offsets.is_empty() || offset >= visible_end {
+fn visible_row_for_offset(
+    offsets: &[usize],
+    offset: usize,
+    visible_end: usize,
+    include_document_end: bool,
+) -> Option<usize> {
+    if offsets.is_empty() || offset < offsets[0] || offset > visible_end {
         return None;
     }
-    // 锚点在首个可见行之前：不可见。
-    if offset < offsets[0] {
+    // 文档末尾的光标偏移恰好等于 `visible_end`：只有文档最后一行确实可见时
+    // 才归属最后一条可见行；其余等于上界的偏移属于视口外下一行，不画。
+    if offset == visible_end && !include_document_end {
         return None;
     }
     offsets.iter().enumerate().find_map(|(i, start)| {
         let end = offsets.get(i + 1).copied().unwrap_or(visible_end);
-        (offset >= *start && offset < end).then_some(i)
+        let inside = if offset == visible_end {
+            include_document_end && i + 1 == offsets.len() && offset >= *start
+        } else {
+            offset >= *start && offset < end
+        };
+        inside.then_some(i)
     })
 }
 

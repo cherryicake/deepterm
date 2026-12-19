@@ -80,6 +80,77 @@ fn draw_with_probe<R>(
     (input, probed)
 }
 
+/// 文档末尾（无结尾换行）的光标偏移等于 `visible_end`，也属于最后一条
+/// 可见行：补全菜单必须照常布局，不能因为按“视口上界开区间”查找而消失。
+#[gpui::test]
+fn completion_menu_paints_at_document_end(cx: &mut gpui::TestAppContext) {
+    use crate::editor::completion::Candidate;
+
+    let input = draw_with("pri", cx, |state, _cx| {
+        state.set_completion_anchor(3);
+        state.set_completion_menu(
+            vec![Candidate {
+                id: 1,
+                is_snippet: false,
+                label: "println".to_string(),
+                detail: None,
+                kind: Some(lsp_types::CompletionItemKind::FUNCTION),
+                deprecated: false,
+                filter_text: "println".to_string(),
+                sort_text: "println".to_string(),
+                insert_text: "println".to_string(),
+                replace_range: 3..3,
+                documentation: None,
+                documentation_markdown: None,
+                item: lsp_types::CompletionItem {
+                    label: "println".to_string(),
+                    ..Default::default()
+                },
+            }],
+            0,
+        );
+    });
+    assert!(
+        input.read_with(cx, |s, _| s.completion_list_bounds().is_some()),
+        "completion list must be laid out when the cursor is at document end"
+    );
+}
+
+/// 文档以换行结尾、光标停在末尾空行（EOF）时同理。
+#[gpui::test]
+fn completion_menu_paints_at_empty_last_line(cx: &mut gpui::TestAppContext) {
+    use crate::editor::completion::Candidate;
+
+    let input = draw_with("pri\n", cx, |state, _cx| {
+        state.set_completion_anchor(4);
+        state.set_completion_menu(
+            vec![Candidate {
+                id: 1,
+                is_snippet: false,
+                label: "println".to_string(),
+                detail: None,
+                kind: Some(lsp_types::CompletionItemKind::FUNCTION),
+                deprecated: false,
+                filter_text: "println".to_string(),
+                sort_text: "println".to_string(),
+                insert_text: "println".to_string(),
+                replace_range: 4..4,
+                documentation: None,
+                documentation_markdown: None,
+                item: lsp_types::CompletionItem {
+                    label: "println".to_string(),
+                    ..Default::default()
+                },
+            }],
+            0,
+        );
+    });
+    assert!(
+        input.read_with(cx, |s, _| s.completion_list_bounds().is_some()),
+        "completion list must be laid out on the trailing empty line"
+    );
+}
+
 /// hover 浮层存在时，绘制不能 panic。
 ///
 /// 回归：曾在 `paint` 阶段调 `defer_draw`，触发
