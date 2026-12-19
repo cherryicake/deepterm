@@ -151,6 +151,15 @@ impl CursorLayout {
         self.quad.is_some()
     }
 
+    /// 反白字符的绘制原点（屏幕坐标）。
+    ///
+    /// `TextElement` 的 `origin` 不含纵向滚动偏移，而四边形 `destination`
+    /// 是折入滚动后的静止目标；反白字必须跟后者走，否则纵向滚动后字形会
+    /// 相对光标块向下/向上错位。
+    fn block_text_origin(&self, quad: &CursorQuad) -> Point<Pixels> {
+        point(px(quad.destination.x), px(quad.destination.y))
+    }
+
     pub fn paint(&mut self, window: &mut Window, cx: &mut App) {
         self.paint_with_opacity(1.0, window, cx);
     }
@@ -173,12 +182,18 @@ impl CursorLayout {
         {
             // 反白字符：与终端一致，画在静止目标上并裁到四边形包围盒内，
             // 移动过程中字形随光标逐步显露而不是先浮现在目标位置。
+            //
+            // 注意必须用四边形的 `destination`（屏幕坐标里的静止目标）而不是
+            // `origin`：`TextElement` 的 origin 不含纵向滚动偏移，纵向滚过
+            // 非整行像素时 origin 会与光标矩形错开，反白字看起来向下/向上
+            // 偏移。`destination` 已经折入滚动，与正常正文的绘制坐标一致。
             let clip = gpui::ContentMask {
                 bounds: quad.bounding_box(),
             };
+            let text_origin = self.block_text_origin(&quad);
             window.with_content_mask(Some(clip), |window| {
                 let _ = block_text.paint(
-                    self.origin,
+                    text_origin,
                     self.line_height,
                     TextAlign::Left,
                     None,
@@ -187,5 +202,38 @@ impl CursorLayout {
                 );
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：纵向滚动后 `TextElement` 的 `origin` 没折入 scroll_y，
+    /// 块光标反白字必须画在四边形的静止目标上，不能跟着未滚动的 origin
+    /// 错位（截图里表现为蓝块里的白字向下偏移）。
+    #[test]
+    fn block_text_origin_tracks_quad_destination_after_vertical_scroll() {
+        let layout = CursorLayout::new(
+            point(px(12.), px(40.)),
+            px(8.),
+            px(26.),
+            gpui::black(),
+            CursorShape::Block,
+            None,
+        );
+
+        // 未滚动 / 无动画四边形时，静止目标就是 origin。
+        assert_eq!(
+            layout.block_text_origin(&layout.quad()),
+            point(px(12.), px(40.))
+        );
+
+        // 向上滚了 5px：origin 仍是内容坐标，destination 是屏幕坐标。
+        let quad = CursorQuad {
+            corners: [(12.0, 35.0), (20.0, 35.0), (20.0, 61.0), (12.0, 61.0)],
+            destination: point(12.0, 35.0),
+        };
+        assert_eq!(layout.block_text_origin(&quad), point(px(12.), px(35.)));
     }
 }
