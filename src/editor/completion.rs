@@ -51,6 +51,14 @@ const AUTO_DELAY: Duration = Duration::from_millis(30);
 /// 菜单最大可见条目数，超出滚动。
 const MAX_VISIBLE: usize = 12;
 
+/// 补全文档独立浮窗的默认宽度（px）。
+pub const COMPLETION_DOC_WIDTH: f32 = 420.0;
+/// 补全文档独立浮窗的最大高度（px），超出后窗口内滚动。
+pub const COMPLETION_DOC_MAX_HEIGHT: f32 = 360.0;
+/// 视口横向空间不足时文档窗的最小可读宽度；比这个更窄就不显示，
+/// 避免出现一条无意义的细缝。
+pub const COMPLETION_DOC_MIN_WIDTH: f32 = 160.0;
+
 /// 单次响应最多保留多少条候选（防止服务器返回上万条时卡住 UI）。
 ///
 /// 500 对成员很多的类型不够：rust-analyzer 在 `value.` 上可能返回上千条，
@@ -1244,40 +1252,39 @@ pub fn render_completion_menu_from_state(state: &InputState, cx: &App) -> Option
 /// 与 [`render_completion_menu_from_state`] 分开：那个只取 `&InputState`
 /// （供纯绘制测试用），这个需要 `WeakEntity<InputState>` 才能回写「点中了
 /// 第几项」。对照 VSCode / Zed：点击候选即确认插入。
+///
+/// 列表窗口只包含候选行：选中项文档由独立的
+/// [`render_completion_documentation_panel`] 画在列表旁边（VSCode 的
+/// suggest details 布局），不再塞在列表内部。
 pub fn render_completion_menu_with_input(
     state: &InputState,
     handle: &gpui::WeakEntity<InputState>,
-    window: &mut Window,
-    cx: &mut App,
+    cx: &App,
     max_height: Option<Pixels>,
 ) -> Option<gpui::AnyElement> {
     let menu = state.completion_menu()?;
-    let documentation = render_completion_documentation(menu, window, cx);
-    render_completion_rows_inner(
-        menu,
-        Some((handle.clone(), menu.selected)),
-        cx,
-        documentation,
-        max_height,
-    )
+    render_completion_rows_inner(menu, Some((handle.clone(), menu.selected)), cx, max_height)
 }
 
 /// 渲染补全菜单**内容**（不含定位）。
 ///
 /// 条目数超过 [`MAX_VISIBLE`] 时按窗口滚动；选中项始终可见。
 pub fn render_completion_rows(menu: &CompletionMenu, cx: &App) -> Option<gpui::AnyElement> {
-    render_completion_rows_inner(menu, None, cx, None, None)
+    render_completion_rows_inner(menu, None, cx, None)
 }
 
-/// 选中候选的文档面板（Markdown 或纯文本），无文档返回 `None`。
+/// 渲染选中候选的独立文档浮窗（Markdown 或纯文本），无文档返回 `None`。
 ///
-/// 独立于行列表：只有真实绘制路径拿得到 `Window`，才用与 hover 相同的
-/// Markdown 渲染器排版文档；测试/纯数据路径可只画行。
-fn render_completion_documentation(
-    menu: &CompletionMenu,
+/// 与列表窗口完全分离：宽度由调用方按视口空间给定，高度上限独立于列表；
+/// 内容用与 hover 一致的 Markdown 渲染器排版，超长时由窗口内部滚动。
+pub fn render_completion_documentation_panel(
+    state: &InputState,
     window: &mut Window,
     cx: &mut App,
+    width: Pixels,
+    max_height: Pixels,
 ) -> Option<gpui::AnyElement> {
+    let menu = state.completion_menu()?;
     let candidate = menu.candidates.get(menu.selected)?;
     let theme = cx.theme().ui;
     let body: gpui::AnyElement = if let Some(markdown) = candidate.documentation_markdown.clone() {
@@ -1304,9 +1311,10 @@ fn render_completion_documentation(
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .text_size(px(11.5))
-            .line_height(px(17.0))
-            .text_color(theme.text_muted);
+            .gap_y(px(2.0))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(theme.text);
         for line in text.lines() {
             let rendered = if line.is_empty() { " " } else { line };
             lines = lines.child(div().flex_shrink_0().child(rendered.to_string()));
@@ -1316,21 +1324,52 @@ fn render_completion_documentation(
         return None;
     };
 
+    let scroll_handle = state.completion_documentation_scroll_handle();
+    let scroll_bar_state = state.completion_documentation_scroll_bar_state();
+    let scroll_area = div()
+        .id("completion-documentation-scroll")
+        .flex()
+        .flex_col()
+        .w_full()
+        .overflow_y_scroll()
+        .overflow_x_hidden()
+        .track_scroll(&scroll_handle)
+        .py(px(8.0))
+        .px(px(10.0))
+        .child(body);
+    let scrollbar_strip = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .w(crate::editor::markdown_live::scrollbar::BAR_THICKNESS)
+        .child(crate::editor::markdown_live::scrollbar::scroll_bar(
+            gpui::Axis::Vertical,
+            scroll_bar_state,
+            scroll_handle,
+            theme.border.opacity(0.7),
+            theme.border_strong,
+            false,
+        ));
+
     Some(
         div()
             .id("completion-documentation")
+            .relative()
             .flex()
             .flex_col()
-            .flex_shrink_0()
-            .w_full()
-            .max_h(px(180.0))
-            .overflow_y_scroll()
-            .border_t(px(0.5))
+            .w(width)
+            .max_h(max_height)
+            .rounded(px(10.0))
+            .bg(theme.menu_background)
+            .border_1()
             .border_color(theme.menu_border)
-            .px(px(8.0))
-            .pt(px(6.0))
-            .pb(px(4.0))
-            .child(body)
+            .shadow_lg()
+            .occlude()
+            .text_size(px(12.0))
+            .text_color(theme.text)
+            .child(scroll_area)
+            .child(scrollbar_strip)
             .into_any_element(),
     )
 }
@@ -1340,14 +1379,11 @@ fn render_completion_rows_inner(
     menu: &CompletionMenu,
     click_target: Option<(gpui::WeakEntity<InputState>, usize)>,
     cx: &App,
-    documentation: Option<gpui::AnyElement>,
     max_height: Option<Pixels>,
 ) -> Option<gpui::AnyElement> {
-    let has_documentation = documentation.is_some();
-    let default_max_h = if has_documentation { 520.0 } else { 320.0 };
     let max_h = max_height
-        .map(|height| height.as_f32().min(default_max_h))
-        .unwrap_or(default_max_h);
+        .map(|height| height.as_f32().min(320.0))
+        .unwrap_or(320.0);
     if menu.candidates.is_empty() {
         return None;
     }
@@ -1383,9 +1419,6 @@ fn render_completion_rows_inner(
         .text_size(px(12.5))
         .line_height(px(18.0))
         .text_color(theme.text);
-    if has_documentation {
-        el = el.w(px(480.0));
-    }
 
     for (i, candidate) in menu.candidates[start..end].iter().enumerate() {
         let index = start + i;
@@ -1471,29 +1504,6 @@ fn render_completion_rows_inner(
             );
         }
         el = el.child(row);
-    }
-
-    // 选中项文档：放在行列表下方（固定宽度 + 文档区独立滚动），不挤占
-    // 候选行的固定窗口高度。
-    if let Some(doc) = documentation {
-        el = el.child(doc);
-    }
-
-    // 条目超过窗口时给一个数量提示（不实现滚动条：菜单本身是
-    // `defer_draw` 出来的，滚轮事件穿透给正文更符合预期）。
-    if menu.candidates.len() > MAX_VISIBLE {
-        el = el.child(
-            div()
-                .px(px(8.0))
-                .pt(px(2.0))
-                .text_size(px(10.0))
-                .text_color(theme.text_subtle)
-                .child(format!(
-                    "{} / {}",
-                    menu.selected.saturating_add(1),
-                    menu.candidates.len()
-                )),
-        );
     }
 
     Some(el.into_any_element())

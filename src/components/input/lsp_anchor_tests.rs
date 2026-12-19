@@ -172,7 +172,10 @@ fn row_top_counts_git_expansion_blocks() {
 // 正是曾经的真实缺陷：底部代码的浮层跑到屏幕外下方、顶部代码的跑到
 // 屏幕外上方。用本地复刻测试会让这种错误静默通过。
 
-use crate::components::input::element::{popover_y, popover_y_completion};
+use crate::components::input::element::{
+    CompletionDocumentationSide, completion_documentation_origin, completion_documentation_slot,
+    popover_y, popover_y_completion,
+};
 
 /// 视口与浮层尺寸的统一场景：视口 y ∈ [0, 600]，行高 20，浮层高 100。
 const VIEW_TOP: f32 = 0.0;
@@ -449,4 +452,68 @@ fn completion_sticky_above_keeps_anchor_edge_flush() {
     assert!(!below2);
     assert_eq!(y2, px(490.0));
     assert_eq!(y2 + px(60.0), px(550.0));
+}
+
+/// 文档浮窗默认在列表右侧，并与列表顶对齐。
+#[test]
+fn completion_documentation_slot_prefers_right_side() {
+    let list = gpui::Bounds::new(
+        gpui::point(px(40.0), px(100.0)),
+        gpui::size(px(300.0), px(120.0)),
+    );
+    let viewport = gpui::Bounds::new(
+        gpui::point(px(0.0), px(0.0)),
+        gpui::size(px(900.0), px(600.0)),
+    );
+    let slot = completion_documentation_slot(list, viewport).expect("room on right");
+    assert_eq!(slot.side, CompletionDocumentationSide::Right);
+    assert_eq!(slot.width, px(420.0));
+    let origin =
+        completion_documentation_origin(list, viewport, slot, gpui::size(slot.width, px(160.0)));
+    assert_eq!(
+        origin.x,
+        px(348.0),
+        "right side leaves a gap after the list"
+    );
+    assert_eq!(origin.y, px(100.0), "top aligns with the list");
+}
+
+/// 列表靠近右边缘时，文档浮窗翻到列表左侧，不覆盖列表。
+#[test]
+fn completion_documentation_slot_flips_left_when_right_is_full() {
+    let list = gpui::Bounds::new(
+        gpui::point(px(520.0), px(100.0)),
+        gpui::size(px(300.0), px(120.0)),
+    );
+    let viewport = gpui::Bounds::new(
+        gpui::point(px(0.0), px(0.0)),
+        gpui::size(px(900.0), px(600.0)),
+    );
+    let slot = completion_documentation_slot(list, viewport).expect("room on left");
+    assert_eq!(slot.side, CompletionDocumentationSide::Left);
+    let doc_size = gpui::size(slot.width, px(160.0));
+    let origin = completion_documentation_origin(list, viewport, slot, doc_size);
+    assert_eq!(
+        origin.x + doc_size.width,
+        px(512.0),
+        "left side leaves a gap before list"
+    );
+    assert!(
+        origin.x >= px(8.0),
+        "left window stays inside viewport: {origin:?}"
+    );
+}
+
+/// 两侧都放不下最小可读宽度时，宁可不显示文档浮窗。
+#[test]
+fn completion_documentation_slot_is_none_when_no_side_fits() {
+    let list = gpui::Bounds::new(
+        gpui::point(px(10.0), px(100.0)),
+        gpui::size(px(300.0), px(120.0)),
+    );
+    let viewport = gpui::Bounds::new(
+        gpui::point(px(0.0), px(0.0)),
+        gpui::size(px(420.0), px(400.0)),
+    );
+    assert!(completion_documentation_slot(list, viewport).is_none());
 }

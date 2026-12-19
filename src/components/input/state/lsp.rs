@@ -352,13 +352,68 @@ impl InputState {
         candidates: Vec<crate::editor::completion::Candidate>,
         selected: usize,
     ) {
+        let previous_selected_id = self
+            .completion_menu
+            .as_ref()
+            .and_then(|menu| menu.candidates.get(menu.selected))
+            .map(|candidate| candidate.id);
+        let next_selected_id = candidates.get(selected).map(|candidate| candidate.id);
         if self.completion_menu.is_none() {
             self.completion_placement_below = None;
+        }
+        if previous_selected_id != next_selected_id {
+            self.reset_completion_documentation_scroll();
         }
         self.completion_menu = Some(crate::editor::completion::CompletionMenu {
             candidates,
             selected,
         });
+    }
+
+    /// 重置补全文档浮窗的滚动位置（切候选或关闭菜单时回到顶部）。
+    fn reset_completion_documentation_scroll(&mut self) {
+        self.completion_documentation_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+    }
+
+    /// 记录补全列表与文档浮窗的窗口矩形（由 `TextElement` 在 prepaint 回写）。
+    pub fn record_completion_popover_bounds(
+        &mut self,
+        list: gpui::Bounds<gpui::Pixels>,
+        documentation: Option<gpui::Bounds<gpui::Pixels>>,
+    ) {
+        self.completion_list_bounds = Some(list);
+        self.completion_documentation_bounds = documentation;
+    }
+
+    /// 上一次补全列表浮窗的实际矩形（测试/观测用）。
+    pub fn completion_list_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.completion_list_bounds
+    }
+
+    /// 上一次独立补全文档浮窗的实际矩形；没有文档或未绘制时为 `None`。
+    pub fn completion_documentation_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.completion_documentation_bounds
+    }
+
+    /// 某个窗口坐标是否落在当前补全文档浮窗内。
+    pub fn completion_documentation_contains(&self, position: gpui::Point<gpui::Pixels>) -> bool {
+        self.completion_menu.is_some()
+            && self
+                .completion_documentation_bounds
+                .is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    /// 补全文档浮窗的稳定滚动句柄。
+    pub fn completion_documentation_scroll_handle(&self) -> gpui::ScrollHandle {
+        self.completion_documentation_scroll.clone()
+    }
+
+    /// 补全文档浮窗的滚动条拖拽状态实体。
+    pub(crate) fn completion_documentation_scroll_bar_state(
+        &self,
+    ) -> gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState> {
+        self.completion_documentation_scroll_bar.clone()
     }
 
     /// 首次出现时选定的补全菜单方向（`true` = 光标行下方，`false` = 上方）。
@@ -407,7 +462,10 @@ impl InputState {
         if selected >= menu.candidates.len() {
             return false;
         }
-        menu.selected = selected;
+        if menu.selected != selected {
+            menu.selected = selected;
+            self.reset_completion_documentation_scroll();
+        }
         true
     }
 
@@ -420,8 +478,11 @@ impl InputState {
     pub fn clear_completion_menu(&mut self) {
         self.completion_anchor = None;
         self.completion_menu = None;
+        self.completion_list_bounds = None;
+        self.completion_documentation_bounds = None;
         self.completion_accept_requested = false;
         self.completion_placement_below = None;
+        self.reset_completion_documentation_scroll();
     }
 
     /// 取走「Enter 希望确认补全」的兜底请求（Editor 每帧调用）。

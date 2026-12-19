@@ -773,12 +773,22 @@ pub struct InputState {
     completion_anchor: Option<usize>,
     /// 补全菜单首次出现时选定的垂直方向（true = 锚点下方，false = 上方）。
     ///
-    /// 过滤候选/文档面板展开会改变菜单高度；若每次渲染都按当前高度重新
-    /// 判断上下是否放得下，菜单会在光标下方与上方之间来回跳。方向一旦
-    /// 选定就保持到菜单关闭（`clear_completion_menu` 重置）。
+    /// 过滤候选会改变列表高度；若每次渲染都按当前高度重新判断上下是否
+    /// 放得下，菜单会在光标下方与上方之间来回跳。方向一旦选定就保持到
+    /// 菜单关闭（`clear_completion_menu` 重置）。文档浮窗独立于列表，不参与
+    /// 列表的上下择位。
     completion_placement_below: Option<bool>,
     /// 补全菜单快照（绘制用；`None` = 不显示）。
     completion_menu: Option<crate::editor::completion::CompletionMenu>,
+    /// 补全列表浮窗在窗口坐标系里的实际矩形（绘制后回写，用于测试与滚轮判定）。
+    completion_list_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// 独立补全文档浮窗在窗口坐标系里的实际矩形；无文档时为 `None`。
+    completion_documentation_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// 补全文档浮窗的滚动句柄：跨帧保持，避免文档窗口每帧重建后滚回顶部。
+    completion_documentation_scroll: ScrollHandle,
+    /// 补全文档浮窗的滚动条拖拽状态。
+    completion_documentation_scroll_bar:
+        gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState>,
     /// Enter 落在补全菜单上、但 `CompletionConfirm` 键位没有接住时的兜底请求。
     ///
     /// 由 [`Self::enter`] 置位，`Editor::drain_lsp_results` 在下一帧取走并执行
@@ -828,6 +838,8 @@ impl InputState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
         let blink_cursor = cx.new(|_| BlinkCursor::new());
+        let completion_documentation_scroll_bar =
+            cx.new(|_| crate::editor::markdown_live::scrollbar::ScrollBarState::default());
         let history = History::new().group_interval(std::time::Duration::from_secs(1));
 
         let _subscriptions = vec![
@@ -941,6 +953,10 @@ impl InputState {
             completion_anchor: None,
             completion_placement_below: None,
             completion_menu: None,
+            completion_list_bounds: None,
+            completion_documentation_bounds: None,
+            completion_documentation_scroll: ScrollHandle::new(),
+            completion_documentation_scroll_bar,
             completion_accept_requested: false,
             last_edit_from_input: false,
             _pending_update: false,
@@ -3760,7 +3776,9 @@ impl InputState {
         //
         // 用几何判断而非 `hover_pointer_inside`：后者只在 `on_mouse_move` 时
         // 更新，而滚轮可能在鼠标静止不动时到来（例如用户停在卡片上直接滚）。
-        if self.hover_popover_contains(event.position) {
+        if self.hover_popover_contains(event.position)
+            || self.completion_documentation_contains(event.position)
+        {
             cx.stop_propagation();
             return;
         }

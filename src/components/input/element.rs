@@ -179,6 +179,9 @@ pub(crate) struct TextElement {
 /// 浮层与视口边缘之间保留的最小水平间距。
 const POPOVER_VIEWPORT_MARGIN: Pixels = px(8.);
 
+/// 补全列表与独立文档浮窗之间的水平间距。
+const COMPLETION_DOCUMENTATION_GAP: Pixels = px(8.);
+
 impl TextElement {
     pub(super) fn new(state: Entity<InputState>) -> Self {
         Self {
@@ -4320,12 +4323,11 @@ impl TextElement {
             let content = crate::editor::completion::render_completion_menu_with_input(
                 state,
                 &state_handle,
-                window,
                 cx,
                 completion_max_height,
             )?;
             Some((offset, content))
-        }) && let Some((origin, anchor_y, size, chosen_below)) = self.place_at_anchor(
+        }) && let Some((origin, anchor_y, list_size, chosen_below)) = self.place_at_anchor(
             anchor,
             &mut content,
             bounds,
@@ -4339,16 +4341,46 @@ impl TextElement {
             window,
             cx,
         ) {
-            // 补全菜单不需要记矩形：它只有几行、从不滚动，滚轮穿透反而是
-            // 期望行为（在菜单上滚动应当滚动背后的代码）。
-            let _ = size;
+            let list_bounds = Bounds::new(origin, list_size);
             // `defer_draw` **必须**在 prepaint 阶段调用：它把元素入队，
             // gpui 随后对队列里的元素统一跑 prepaint + paint。放到 paint
             // 阶段调用会入队一个从未 prepaint 的元素，触发
             // "must call prepaint before paint"。
             window.defer_draw(content, origin, 2, None);
+
+            // 选中项文档是**独立浮窗**（VSCode suggest details 布局）：
+            // 放在列表右侧，右侧空间不够时放左侧；高度独立于列表，不改变
+            // 列表的宽高与定位，也不再嵌在列表内部。
+            let slot = completion_documentation_slot(list_bounds, viewport);
+            let mut doc_bounds = None;
+            if let Some(slot) = slot
+                && let Some(mut doc_content) = self.state.update(cx, |state, cx| {
+                    crate::editor::completion::render_completion_documentation_panel(
+                        state,
+                        window,
+                        cx,
+                        slot.width,
+                        slot.max_height,
+                    )
+                })
+            {
+                let doc_size = doc_content.layout_as_root(
+                    Size {
+                        width: AvailableSpace::Definite(slot.width),
+                        height: AvailableSpace::MaxContent,
+                    },
+                    window,
+                    cx,
+                );
+                let doc_origin =
+                    completion_documentation_origin(list_bounds, viewport, slot, doc_size);
+                window.defer_draw(doc_content, doc_origin, 2, None);
+                doc_bounds = Some(Bounds::new(doc_origin, doc_size));
+            }
+
             self.state.update(cx, |state, _cx| {
                 state.record_popover_placement(origin, anchor_y);
+                state.record_completion_popover_bounds(list_bounds, doc_bounds);
                 if fixed_below.is_none()
                     && let Some(below) = chosen_below
                 {
@@ -4619,6 +4651,78 @@ fn popover_wrap_width(viewport: Bounds<Pixels>, requested: Pixels) -> Pixels {
     (viewport.size.width - margin).max(px(80.)).min(requested)
 }
 
+/// 独立补全文档浮窗放在列表的哪一侧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompletionDocumentationSide {
+    Right,
+    Left,
+}
+
+/// 独立补全文档浮窗的尺寸与侧别（定位前先据此定宽排版）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CompletionDocumentationSlot {
+    pub(crate) side: CompletionDocumentationSide,
+    pub(crate) width: Pixels,
+    pub(crate) max_height: Pixels,
+}
+
+/// 为选中项文档挑选列表旁边的独立浮窗位置。
+///
+/// 默认放右侧（VSCode 同侧）；右侧放不下最小可读宽度时放左侧；两侧都不够
+/// 就返回 `None`，宁可不显示也不把文档挤成不可读细缝，更不会叠在列表上。
+pub(crate) fn completion_documentation_slot(
+    list: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+) -> Option<CompletionDocumentationSlot> {
+    use crate::editor::completion::{
+        COMPLETION_DOC_MAX_HEIGHT, COMPLETION_DOC_MIN_WIDTH, COMPLETION_DOC_WIDTH,
+    };
+
+    let margin = POPOVER_VIEWPORT_MARGIN;
+    let gap = COMPLETION_DOCUMENTATION_GAP;
+    let min_width = px(COMPLETION_DOC_MIN_WIDTH);
+    let preferred_width = px(COMPLETION_DOC_WIDTH);
+    let view_left = viewport.origin.x + margin;
+    let view_right = viewport.origin.x + viewport.size.width - margin;
+    let list_left = list.origin.x;
+    let list_right = list.origin.x + list.size.width;
+    let right_available = (view_right - (list_right + gap)).max(px(0.));
+    let left_available = ((list_left - gap) - view_left).max(px(0.));
+    let (side, available) = if right_available >= min_width {
+        (CompletionDocumentationSide::Right, right_available)
+    } else if left_available >= min_width {
+        (CompletionDocumentationSide::Left, left_available)
+    } else {
+        return None;
+    };
+    let max_height =
+        px(COMPLETION_DOC_MAX_HEIGHT).min((viewport.size.height - margin * 2.).max(px(80.)));
+    Some(CompletionDocumentationSlot {
+        side,
+        width: available.min(preferred_width),
+        max_height,
+    })
+}
+
+/// 文档浮窗的最终窗口坐标：与列表顶端对齐，纵向夹进视口。
+pub(crate) fn completion_documentation_origin(
+    list: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+    slot: CompletionDocumentationSlot,
+    size: Size<Pixels>,
+) -> Point<Pixels> {
+    let gap = COMPLETION_DOCUMENTATION_GAP;
+    let x = match slot.side {
+        CompletionDocumentationSide::Right => list.origin.x + list.size.width + gap,
+        CompletionDocumentationSide::Left => list.origin.x - gap - size.width,
+    };
+    let margin = POPOVER_VIEWPORT_MARGIN;
+    let min_y = viewport.origin.y + margin;
+    let max_y = (viewport.origin.y + viewport.size.height - margin - size.height).max(min_y);
+    let y = list.origin.y.max(min_y).min(max_y);
+    point(x, y)
+}
+
 /// 决定浮层画在哪一边，返回它的 y（窗口坐标）。
 ///
 /// `prefer_below` 为 true 时优先画在锚点行**下方**（补全菜单：跟着光标往下
@@ -4676,9 +4780,9 @@ enum PopoverSidePolicy {
 
 /// 补全菜单的垂直择位：首次按空间选上下，之后固定在选定一侧。
 ///
-/// 与 [`popover_y`] 的区别是「粘性」：固定侧后菜单高度变化（本地过滤候选、
-/// 文档面板出现/消失）不再重判 fits，只把整体夹在视口内，避免菜单在光标
-/// 上下方之间来回跳。返回值第二项是本次选定的方向（true = 下方）。
+/// 与 [`popover_y`] 的区别是「粘性」：固定侧后列表高度变化（本地过滤候选）
+/// 不再重判 fits，只把整体夹在视口内，避免菜单在光标上下方之间来回跳。
+/// 返回值第二项是本次选定的方向（true = 下方）。
 pub(crate) fn popover_y_completion(
     anchor_y: Pixels,
     row_height: Pixels,

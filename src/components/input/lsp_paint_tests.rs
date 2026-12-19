@@ -129,7 +129,8 @@ fn completion_menu_paints_without_panic(cx: &mut gpui::TestAppContext) {
     assert!(input.read_with(cx, |s, _| s.completion_menu().is_some()));
 }
 
-/// 选中候选项带文档时，菜单下方的文档面板（含 Markdown 代码块）必须能真实绘制。
+/// 选中候选项带文档时，文档必须是**列表旁边**的独立浮窗（含 Markdown
+/// 代码块），不能嵌在列表内部撑高/撑宽列表，也不能真实绘制时 panic。
 #[gpui::test]
 fn completion_documentation_panel_paints_markdown(cx: &mut gpui::TestAppContext) {
     use crate::editor::completion::Candidate;
@@ -175,6 +176,34 @@ fn completion_documentation_panel_paints_markdown(cx: &mut gpui::TestAppContext)
                 .is_some()
         }),
         "documentation markdown entity must remain attached to the snapshot"
+    );
+    let (list, doc) = input.read_with(cx, |s, _| {
+        (
+            s.completion_list_bounds().expect("list bounds recorded"),
+            s.completion_documentation_bounds()
+                .expect("documentation window bounds recorded"),
+        )
+    });
+    assert!(
+        doc.origin.x >= list.origin.x + list.size.width
+            || doc.origin.x + doc.size.width <= list.origin.x,
+        "documentation must be a separate window beside the list, not inside it: list={list:?}, doc={doc:?}"
+    );
+    assert!(
+        (f32::from(doc.origin.y) - f32::from(list.origin.y)).abs() < 0.5,
+        "documentation window should align its top with the list: list={list:?}, doc={doc:?}"
+    );
+    assert!(
+        list.size.width < px(320.0),
+        "list width must be content-driven, not widened by documentation: list={list:?}"
+    );
+    assert!(
+        list.size.height < px(60.0),
+        "list height must only contain rows; documentation must not extend it: list={list:?}"
+    );
+    assert!(
+        doc.size.width > px(120.0) && doc.size.height > px(20.0),
+        "documentation window must have a readable laid-out size: doc={doc:?}"
     );
 }
 
@@ -607,7 +636,7 @@ fn placement_direction_is_scroll_invariant(cx: &mut gpui::TestAppContext) {
     );
 }
 
-/// 补全过滤会让候选数量/文档高度变化；首次选定上下方向后必须保持，
+/// 补全过滤会让候选数量变化；首次选定上下方向后必须保持，
 /// 不能随输入在光标上方和下方来回跳。
 #[gpui::test]
 fn completion_menu_side_stays_sticky_while_filtering(cx: &mut gpui::TestAppContext) {
