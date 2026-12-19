@@ -4300,6 +4300,7 @@ impl TextElement {
             let content = crate::editor::completion::render_completion_menu_with_input(
                 state,
                 &state_handle,
+                window,
                 cx,
             )?;
             Some((offset, content))

@@ -105,6 +105,7 @@ fn completion_menu_paints_without_panic(cx: &mut gpui::TestAppContext) {
     let input = draw_with("fn main() {\n    let x = 1;\n}\n", cx, |state, _cx| {
         let candidates: Vec<Candidate> = (0..3)
             .map(|i| Candidate {
+                id: i as u64,
                 is_snippet: false,
                 label: format!("candidate_{i}"),
                 detail: Some("fn() -> i32".to_string()),
@@ -114,6 +115,8 @@ fn completion_menu_paints_without_panic(cx: &mut gpui::TestAppContext) {
                 sort_text: format!("candidate_{i}"),
                 insert_text: format!("candidate_{i}()"),
                 replace_range: 16..16,
+                documentation: None,
+                documentation_markdown: None,
                 item: lsp_types::CompletionItem {
                     label: format!("candidate_{i}"),
                     ..Default::default()
@@ -124,6 +127,55 @@ fn completion_menu_paints_without_panic(cx: &mut gpui::TestAppContext) {
         state.set_completion_menu(candidates, 0);
     });
     assert!(input.read_with(cx, |s, _| s.completion_menu().is_some()));
+}
+
+/// 选中候选项带文档时，菜单下方的文档面板（含 Markdown 代码块）必须能真实绘制。
+#[gpui::test]
+fn completion_documentation_panel_paints_markdown(cx: &mut gpui::TestAppContext) {
+    use crate::editor::completion::Candidate;
+
+    let input = draw_with("fn main() {\n    let x = 1;\n}\n", cx, |state, cx| {
+        let markdown = cx.new(|cx| {
+            crate::editor::markdown::Markdown::new(
+                "```rust\nfn foo() -> i32\n```\n\nReturns a number.",
+                cx,
+            )
+        });
+        state.set_completion_anchor(16);
+        state.set_completion_menu(
+            vec![Candidate {
+                id: 1,
+                is_snippet: false,
+                label: "foo".to_string(),
+                detail: Some("fn() -> i32".to_string()),
+                kind: Some(lsp_types::CompletionItemKind::FUNCTION),
+                deprecated: false,
+                filter_text: "foo".to_string(),
+                sort_text: "foo".to_string(),
+                insert_text: "foo()".to_string(),
+                replace_range: 16..16,
+                documentation: Some(
+                    "```rust\nfn foo() -> i32\n```\n\nReturns a number.".to_string(),
+                ),
+                documentation_markdown: Some(markdown),
+                item: lsp_types::CompletionItem {
+                    label: "foo".to_string(),
+                    ..Default::default()
+                },
+            }],
+            0,
+        );
+    });
+    assert!(input.read_with(cx, |s, _| s.completion_menu().is_some()));
+    assert!(
+        input.read_with(cx, |s, _| {
+            s.completion_menu()
+                .and_then(|m| m.candidates.first())
+                .and_then(|c| c.documentation_markdown.as_ref())
+                .is_some()
+        }),
+        "documentation markdown entity must remain attached to the snapshot"
+    );
 }
 
 /// 回归：补全菜单可见时按 Enter，只能触发补全确认，不能再插入换行。
@@ -176,6 +228,7 @@ fn enter_on_visible_completion_menu_does_not_leak_to_newline(cx: &mut gpui::Test
             state.set_completion_anchor(3);
             state.set_completion_menu(
                 vec![Candidate {
+                    id: 1,
                     is_snippet: false,
                     label: "println".into(),
                     detail: None,
@@ -185,6 +238,8 @@ fn enter_on_visible_completion_menu_does_not_leak_to_newline(cx: &mut gpui::Test
                     sort_text: "println".into(),
                     insert_text: "println!".into(),
                     replace_range: 0..3,
+                    documentation: None,
+                    documentation_markdown: None,
                     item: lsp_types::CompletionItem {
                         label: "println".into(),
                         ..Default::default()
@@ -236,6 +291,7 @@ fn both_popovers_paint_together(cx: &mut gpui::TestAppContext) {
         state.set_completion_anchor(16);
         state.set_completion_menu(
             vec![Candidate {
+                id: 1,
                 is_snippet: false,
                 label: "foo".to_string(),
                 detail: None,
@@ -245,6 +301,8 @@ fn both_popovers_paint_together(cx: &mut gpui::TestAppContext) {
                 sort_text: "foo".to_string(),
                 insert_text: "foo".to_string(),
                 replace_range: 16..16,
+                documentation: None,
+                documentation_markdown: None,
                 item: lsp_types::CompletionItem {
                     label: "foo".to_string(),
                     ..Default::default()

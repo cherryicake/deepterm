@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Entity, EntityId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag, Position, Url};
 
@@ -61,6 +61,8 @@ const MAX_CANDIDATES: usize = 10_000;
 /// 一条候选。
 #[derive(Debug, Clone)]
 pub struct Candidate {
+    /// 本次补全会话内唯一 id：供异步 `completionItem/resolve` 文档回填命中。
+    pub id: u64,
     /// 主标签（左栏）。
     pub label: String,
     /// 右侧的补充信息（类型/所属），可为 `None`。
@@ -79,6 +81,10 @@ pub struct Candidate {
     pub replace_range: Range<usize>,
     /// 是否按 snippet 语义插入（多行缩进要跟着插入点对齐）。
     pub is_snippet: bool,
+    /// 文档文本（Markdown / 纯文本）；来自初始响应或 `completionItem/resolve`。
+    pub documentation: Option<String>,
+    /// 选中项文档的预解析 Markdown 实体（绘制文档面板用；后台/编辑器上下文创建）。
+    pub documentation_markdown: Option<Entity<crate::editor::markdown::Markdown>>,
     /// 原始协议项（`completionItem/resolve` 与 `additionalTextEdits` 要用）。
     pub item: CompletionItem,
 }
@@ -88,7 +94,7 @@ impl Candidate {
     ///
     /// `text` 是响应到达时的缓冲区，`cursor` 是发请求时的光标偏移：
     /// 两者必须同源，否则替换区间会按新位置算到旧候选上。
-    fn from_item(text: &ropey::Rope, cursor: usize, item: CompletionItem) -> Option<Self> {
+    fn from_item(text: &ropey::Rope, cursor: usize, item: CompletionItem, id: u64) -> Option<Self> {
         let label = features::completion_label(&item);
         if label.is_empty() {
             return None;
@@ -121,7 +127,9 @@ impl Candidate {
                 .tags
                 .as_ref()
                 .is_some_and(|tags| tags.contains(&CompletionItemTag::DEPRECATED));
+        let documentation = features::completion_documentation(&item);
         Some(Self {
+            id,
             label,
             detail: features::completion_detail(&item),
             kind: item.kind,
@@ -131,6 +139,8 @@ impl Candidate {
             insert_text,
             replace_range,
             is_snippet,
+            documentation,
+            documentation_markdown: None,
             item,
         })
     }
@@ -272,6 +282,10 @@ pub struct CompletionState {
     uri: Option<Url>,
     /// 候选所属的编辑器；切 tab 后旧菜单不能被新 tab 确认。
     owner: Option<EntityId>,
+    /// 候选 id 计数：跨多次 install 保持唯一，供异步文档回填命中。
+    next_candidate_id: u64,
+    /// 已发起过 `completionItem/resolve` 的候选 id，避免同一项反复请求。
+    doc_requested: std::collections::HashSet<u64>,
 }
 
 impl Default for CompletionState {
@@ -298,6 +312,8 @@ impl CompletionState {
             request_generation: 0,
             uri: None,
             owner: None,
+            next_candidate_id: 1,
+            doc_requested: std::collections::HashSet::new(),
         }
     }
 
@@ -686,9 +702,14 @@ impl CompletionState {
         // 补全也不在这里去重，重复项交给菜单/用户判断。
         let all: Vec<Candidate> = {
             let text = state.text();
-            items
+            let mut next_id = self.next_candidate_id;
+            let candidates = items
                 .into_iter()
-                .filter_map(|item| Candidate::from_item(text, request_cursor, item))
+                .filter_map(|item| {
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1).max(1);
+                    Candidate::from_item(text, request_cursor, item, id)
+                })
                 .filter_map(|mut candidate| {
                     // 响应在用户多敲了几个字符后才到：服务器给的区间以
                     // 请求光标结尾，要把新输入的字符一起纳入替换。
@@ -702,7 +723,9 @@ impl CompletionState {
                     Some(candidate)
                 })
                 .take(MAX_CANDIDATES)
-                .collect()
+                .collect();
+            self.next_candidate_id = next_id;
+            candidates
         };
 
         self.all = all;
@@ -925,6 +948,74 @@ impl CompletionState {
     fn word_start_at(&self, state: &InputState, cursor: usize) -> usize {
         features::word_range_before_with(state.text(), cursor, state.completion_extra_word_chars())
             .start
+    }
+
+    /// 当前选中候选若已有文档文本但尚未解析 Markdown，返回 `(id, 文本)`。
+    pub fn selected_doc_needing_markdown(&self) -> Option<(u64, String)> {
+        let candidate = self.selected()?;
+        let doc = candidate.documentation.as_ref()?;
+        candidate
+            .documentation_markdown
+            .is_none()
+            .then(|| (candidate.id, doc.clone()))
+    }
+
+    /// 为候选 id 记录预解析好的 Markdown 实体（all/candidates 同步更新）。
+    pub fn set_documentation_markdown(
+        &mut self,
+        id: u64,
+        markdown: Entity<crate::editor::markdown::Markdown>,
+    ) {
+        for candidate in self.all.iter_mut().chain(self.candidates.iter_mut()) {
+            if candidate.id == id {
+                candidate.documentation_markdown = Some(markdown.clone());
+            }
+        }
+    }
+
+    /// 当前选中项是否需要 `completionItem/resolve` 补文档。
+    ///
+    /// 服务器声明 resolve 支持且初始响应没有文档时返回 `(id, item, uri)`；
+    /// 同一候选只请求一次。
+    pub fn take_doc_resolve_request(
+        &mut self,
+        supports_resolve: bool,
+    ) -> Option<(u64, CompletionItem)> {
+        if !supports_resolve {
+            return None;
+        }
+        let (id, item) = {
+            let candidate = self.selected()?;
+            if candidate.documentation.is_some() {
+                return None;
+            }
+            (candidate.id, candidate.item.clone())
+        };
+        if !self.doc_requested.insert(id) {
+            return None;
+        }
+        Some((id, item))
+    }
+
+    /// 回填 resolve 结果：更新候选协议项（含 additionalTextEdits）与文档。
+    pub fn apply_resolved_documentation(
+        &mut self,
+        id: u64,
+        resolved_item: CompletionItem,
+        documentation: Option<String>,
+        markdown: Option<Entity<crate::editor::markdown::Markdown>>,
+    ) {
+        for candidate in self.all.iter_mut().chain(self.candidates.iter_mut()) {
+            if candidate.id == id {
+                candidate.item = resolved_item.clone();
+                if documentation.is_some() {
+                    candidate.documentation = documentation.clone();
+                }
+                if markdown.is_some() {
+                    candidate.documentation_markdown = markdown.clone();
+                }
+            }
+        }
     }
 
     /// 同步选中项到 `InputState`（上下移动后绘制要跟着变）。
@@ -1156,17 +1247,90 @@ pub fn render_completion_menu_from_state(state: &InputState, cx: &App) -> Option
 pub fn render_completion_menu_with_input(
     state: &InputState,
     handle: &gpui::WeakEntity<InputState>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Option<gpui::AnyElement> {
     let menu = state.completion_menu()?;
-    render_completion_rows_inner(menu, Some((handle.clone(), menu.selected)), cx)
+    let documentation = render_completion_documentation(menu, window, cx);
+    render_completion_rows_inner(
+        menu,
+        Some((handle.clone(), menu.selected)),
+        cx,
+        documentation,
+    )
 }
 
 /// 渲染补全菜单**内容**（不含定位）。
 ///
 /// 条目数超过 [`MAX_VISIBLE`] 时按窗口滚动；选中项始终可见。
 pub fn render_completion_rows(menu: &CompletionMenu, cx: &App) -> Option<gpui::AnyElement> {
-    render_completion_rows_inner(menu, None, cx)
+    render_completion_rows_inner(menu, None, cx, None)
+}
+
+/// 选中候选的文档面板（Markdown 或纯文本），无文档返回 `None`。
+///
+/// 独立于行列表：只有真实绘制路径拿得到 `Window`，才用与 hover 相同的
+/// Markdown 渲染器排版文档；测试/纯数据路径可只画行。
+fn render_completion_documentation(
+    menu: &CompletionMenu,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<gpui::AnyElement> {
+    let candidate = menu.candidates.get(menu.selected)?;
+    let theme = cx.theme().ui;
+    let body: gpui::AnyElement = if let Some(markdown) = candidate.documentation_markdown.clone() {
+        let code_font = cx
+            .try_global::<crate::settings::FontState>()
+            .map(|s| s.settings.editor_font_family.clone())
+            .unwrap_or_else(|| "Menlo".to_string());
+        let style = crate::editor::markdown::MarkdownStyle::hover_style(window, cx, code_font);
+        let items = crate::editor::markdown::Markdown::render_items_inline(markdown, style, cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .children(
+                items
+                    .into_iter()
+                    .map(|item| div().flex_shrink_0().w_full().child(item)),
+            )
+            .into_any_element()
+    } else if let Some(text) = candidate.documentation.as_ref() {
+        let mut lines = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .text_size(px(11.5))
+            .line_height(px(17.0))
+            .text_color(theme.text_muted);
+        for line in text.lines() {
+            let rendered = if line.is_empty() { " " } else { line };
+            lines = lines.child(div().flex_shrink_0().child(rendered.to_string()));
+        }
+        lines.into_any_element()
+    } else {
+        return None;
+    };
+
+    Some(
+        div()
+            .id("completion-documentation")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .border_t(px(0.5))
+            .border_color(theme.menu_border)
+            .px(px(8.0))
+            .pt(px(6.0))
+            .pb(px(4.0))
+            .child(body)
+            .into_any_element(),
+    )
 }
 
 /// `click_target` 为 `Some((handle, selected))` 时接上鼠标点击。
@@ -1174,7 +1338,9 @@ fn render_completion_rows_inner(
     menu: &CompletionMenu,
     click_target: Option<(gpui::WeakEntity<InputState>, usize)>,
     cx: &App,
+    documentation: Option<gpui::AnyElement>,
 ) -> Option<gpui::AnyElement> {
+    let has_documentation = documentation.is_some();
     if menu.candidates.is_empty() {
         return None;
     }
@@ -1193,7 +1359,7 @@ fn render_completion_rows_inner(
         .id("lsp-completion-menu")
         .min_w(px(300.0))
         .max_w(px(560.0))
-        .max_h(px(320.0))
+        .max_h(px(if has_documentation { 520.0 } else { 320.0 }))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1210,6 +1376,9 @@ fn render_completion_rows_inner(
         .text_size(px(12.5))
         .line_height(px(18.0))
         .text_color(theme.text);
+    if has_documentation {
+        el = el.w(px(480.0));
+    }
 
     for (i, candidate) in menu.candidates[start..end].iter().enumerate() {
         let index = start + i;
@@ -1295,6 +1464,12 @@ fn render_completion_rows_inner(
             );
         }
         el = el.child(row);
+    }
+
+    // 选中项文档：放在行列表下方（固定宽度 + 文档区独立滚动），不挤占
+    // 候选行的固定窗口高度。
+    if let Some(doc) = documentation {
+        el = el.child(doc);
     }
 
     // 条目超过窗口时给一个数量提示（不实现滚动条：菜单本身是
@@ -1651,6 +1826,7 @@ mod tests {
 
     fn candidate(label: &str, kind: Option<CompletionItemKind>, detail: &str) -> Candidate {
         Candidate {
+            id: 0,
             is_snippet: false,
             label: label.to_string(),
             detail: Some(detail.to_string()),
@@ -1660,6 +1836,8 @@ mod tests {
             sort_text: label.to_string(),
             insert_text: label.to_string(),
             replace_range: 0..0,
+            documentation: None,
+            documentation_markdown: None,
             item: CompletionItem {
                 label: label.to_string(),
                 kind,
@@ -1921,7 +2099,7 @@ mod tests {
             ..Default::default()
         };
         let text = ropey::Rope::from_str("pri");
-        let candidate = Candidate::from_item(&text, 3, item).expect("空 label 不应丢掉候选");
+        let candidate = Candidate::from_item(&text, 3, item, 1).expect("空 label 不应丢掉候选");
         assert_eq!(candidate.label, "println!");
         assert_eq!(
             candidate.filter_text, "println!",
@@ -2050,6 +2228,57 @@ mod tests {
         assert!(
             input.read_with(cx, |state, _| state.completion_menu().is_none()),
             "绘制快照必须同时清掉，否则浮窗会留在屏幕上"
+        );
+    }
+
+    #[gpui::test]
+    fn completion_documentation_resolve_lifecycle(_cx: &mut gpui::TestAppContext) {
+        let mut initial = candidate("foo", Some(CompletionItemKind::FUNCTION), "fn()");
+        initial.id = 10;
+        initial.documentation = Some("initial docs".to_string());
+        let mut later = candidate("bar", Some(CompletionItemKind::FUNCTION), "fn()");
+        later.id = 11;
+
+        let mut completion = CompletionState::new();
+        completion.candidates = vec![initial];
+        completion.all = completion.candidates.clone();
+        assert_eq!(
+            completion.selected_doc_needing_markdown(),
+            Some((10, "initial docs".to_string()))
+        );
+        // 自带文档的候选不需要再 resolve。
+        assert!(completion.take_doc_resolve_request(true).is_none());
+
+        completion.candidates = vec![later];
+        completion.all = completion.candidates.clone();
+        assert_eq!(completion.selected_doc_needing_markdown(), None);
+        // 服务器不支持 resolve：不发请求。
+        assert!(completion.take_doc_resolve_request(false).is_none());
+        let (id, item) = completion
+            .take_doc_resolve_request(true)
+            .expect("no initial doc -> resolve once");
+        assert_eq!(id, 11);
+        assert_eq!(item.label, "bar");
+        // 同一候选只请求一次。
+        assert!(completion.take_doc_resolve_request(true).is_none());
+
+        let mut resolved = item;
+        resolved.documentation = Some(lsp_types::Documentation::String("resolved docs".into()));
+        completion.apply_resolved_documentation(
+            id,
+            resolved,
+            Some("resolved docs".to_string()),
+            None,
+        );
+        assert_eq!(
+            completion
+                .selected()
+                .and_then(|c| c.documentation.as_deref()),
+            Some("resolved docs")
+        );
+        assert_eq!(
+            completion.selected_doc_needing_markdown(),
+            Some((11, "resolved docs".to_string()))
         );
     }
 }

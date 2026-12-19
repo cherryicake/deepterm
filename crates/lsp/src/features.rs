@@ -368,6 +368,20 @@ pub fn completion_detail(item: &lsp_types::CompletionItem) -> Option<String> {
     (!detail.is_empty() && detail != label).then_some(detail)
 }
 
+/// 补全项的文档（Markdown 或纯文本）。
+///
+/// `CompletionItem.documentation` 有两种协议形态（字符串 / MarkupContent）；
+/// 统一归一成 Markdown 文本（保留代码块与段落，供 UI 渲染）；空白结果视为
+/// 没有文档。`completionItem/resolve` 返回后的文档也走同一入口。
+pub fn completion_documentation(item: &lsp_types::CompletionItem) -> Option<String> {
+    let raw = match item.documentation.as_ref()? {
+        lsp_types::Documentation::String(text) => text.clone(),
+        lsp_types::Documentation::MarkupContent(content) => content.value.clone(),
+    };
+    let text = normalize_newlines(raw.trim());
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// 补全项的排序键：sortText 优先，否则 label。
 ///
 /// 服务器给的 `sortText` 才是它期望的顺序（比如 `_` 前缀的私有项排后面），
@@ -1938,6 +1952,47 @@ mod tests {
         assert_eq!(line_indent_before(&tabs, 3), "\t\t");
         // 光标在行首缩进中间：只取到光标为止的空白。
         assert_eq!(line_indent_before(&text, 4), "    ");
+    }
+
+    #[test]
+    fn completion_documentation_handles_both_wire_shapes() {
+        let plain = lsp_types::CompletionItem {
+            label: "a".into(),
+            documentation: Some(lsp_types::Documentation::String(
+                "line 1\r\n\r\nline 2".into(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            completion_documentation(&plain).as_deref(),
+            Some("line 1\n\nline 2")
+        );
+
+        let markup = lsp_types::CompletionItem {
+            label: "b".into(),
+            documentation: Some(lsp_types::Documentation::MarkupContent(
+                lsp_types::MarkupContent {
+                    kind: lsp_types::MarkupKind::Markdown,
+                    value: "  ```rust\nfn b() {}\n```  ".into(),
+                },
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            completion_documentation(&markup).as_deref(),
+            Some("```rust\nfn b() {}\n```")
+        );
+
+        let empty = lsp_types::CompletionItem {
+            label: "c".into(),
+            documentation: Some(lsp_types::Documentation::String("  \n ".into())),
+            ..Default::default()
+        };
+        assert_eq!(completion_documentation(&empty), None);
+        assert_eq!(
+            completion_documentation(&lsp_types::CompletionItem::default()),
+            None
+        );
     }
 
     #[test]

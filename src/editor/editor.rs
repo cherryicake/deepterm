@@ -4925,6 +4925,61 @@ impl Editor {
     /// 在 `render` 里调用：后台任务完成时只能把结果放进 `InputState` 的槽，
     /// 真正的浮层状态在 `Editor` 上，需要一个时机把它们搬过来。渲染前是最
     /// 自然的时机——不额外起任务，且保证下一帧就能看到。
+    /// 补全文档：为选中候选准备 Markdown 实体，必要时异步 `completionItem/resolve`。
+    ///
+    /// - 初始响应自带文档：在这里建一次 `Markdown` 实体，供绘制阶段内联排版。
+    /// - 初始无文档且服务器支持 resolve：选中时发一次请求；结果回填候选与
+    ///   `InputState` 绘制快照（文档面板随即出现），同一候选不重复请求。
+    fn ensure_completion_documentation(
+        &mut self,
+        editor: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.completion.is_visible() {
+            return;
+        }
+        if let Some((id, doc)) = self.completion.selected_doc_needing_markdown() {
+            let markdown = cx.new(|cx| crate::editor::markdown::Markdown::new(doc, cx));
+            self.completion
+                .set_documentation_markdown(id, markdown.clone());
+            editor.update(cx, |state, _cx| {
+                state.set_completion_candidate_documentation(id, None, Some(markdown));
+            });
+        }
+        let Some(client) = self.active_lsp_client(cx) else {
+            return;
+        };
+        let supports_resolve = client.supports_completion_resolve();
+        let Some((id, item)) = self.completion.take_doc_resolve_request(supports_resolve) else {
+            return;
+        };
+        let editor = editor.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(resolved) = client.resolve_completion(item).await else {
+                return;
+            };
+            let documentation = crate::editor::lsp::features::completion_documentation(&resolved);
+            let _ = this.update(cx, |this, cx| {
+                let markdown = documentation.as_ref().map(|doc| {
+                    cx.new(|cx| crate::editor::markdown::Markdown::new(doc.clone(), cx))
+                });
+                this.completion.apply_resolved_documentation(
+                    id,
+                    resolved,
+                    documentation.clone(),
+                    markdown.clone(),
+                );
+                editor.update(cx, |state, cx| {
+                    if state.set_completion_candidate_documentation(id, documentation, markdown) {
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn drain_lsp_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_text_editor(cx) else {
             return;
@@ -4949,6 +5004,7 @@ impl Editor {
         // 点鼠标、方向键、切 tab 这些路径没有文本变更事件，只能在这里收口。
         self.completion.validate(&editor, cx);
         self.completion.take_pending(&editor, cx);
+        self.ensure_completion_documentation(&editor, cx);
         // Enter 落到 `InputState::enter`（CompletionConfirm 键位没接住）时，
         // 这里补上确认动作。`enter` 已经吞掉了换行，不能让用户什么都得不到。
         if editor.update(cx, |state, _| state.take_completion_accept_request()) {

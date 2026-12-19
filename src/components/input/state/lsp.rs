@@ -358,6 +358,30 @@ impl InputState {
         });
     }
 
+    /// 为补全菜单候选 id 写入文档/Markdown 实体（异步 resolve 或懒解析后回填）。
+    ///
+    /// 返回 false 表示快照里已经没有该候选（菜单已关闭/过滤掉）。
+    pub fn set_completion_candidate_documentation(
+        &mut self,
+        id: u64,
+        documentation: Option<String>,
+        markdown: Option<gpui::Entity<crate::editor::markdown::Markdown>>,
+    ) -> bool {
+        let Some(menu) = self.completion_menu.as_mut() else {
+            return false;
+        };
+        let Some(candidate) = menu.candidates.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if documentation.is_some() {
+            candidate.documentation = documentation;
+        }
+        if markdown.is_some() {
+            candidate.documentation_markdown = markdown;
+        }
+        true
+    }
+
     /// 只改选中项，不重建候选快照。
     ///
     /// `set_completion_menu` 要把整个候选向量克隆给 `InputState`；上下移动
