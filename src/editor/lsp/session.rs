@@ -18,6 +18,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use gpui::{App, Entity, Task, WeakEntity};
 use lsp_types::{Position, Url};
+use parking_lot::Mutex;
 use ropey::Rope;
 
 use crate::components::input::InputState;
@@ -61,6 +62,57 @@ impl PendingSync {
     }
 }
 
+/// 一次待发送的文档变更；`id` 用来识别“这份快照是否仍是最新”。
+struct PendingChange {
+    id: u64,
+    text: Rope,
+}
+
+/// 尚未送达服务器的最新文档快照，由 `LspSession` 与防抖任务共享。
+///
+/// 防抖任务发送完成后必须按代号条件清理，否则同一份快照会一直留在
+/// `pending_change` 里：后面每次补全触发 `take_pending_change()` 都会把
+/// 同一全文 `didChange` 再发一遍并抬版本号。保留“发送中仍可被取走”的语义
+/// 则是为了让补全在防抖任务已开始写时也能强制同步（写队列 FIFO 保证顺序）。
+#[derive(Default)]
+struct PendingChangeState {
+    inner: Mutex<Option<PendingChange>>,
+}
+
+impl PendingChangeState {
+    /// 记录最新一次编辑快照（覆盖旧快照，旧代号随之失效）。
+    fn store(&self, id: u64, text: Rope) {
+        *self.inner.lock() = Some(PendingChange { id, text });
+    }
+
+    /// 若当前待发快照就是 `id`，返回一份 O(1) 克隆（不取走）。
+    fn snapshot_if_current(&self, id: u64) -> Option<Rope> {
+        let guard = self.inner.lock();
+        guard
+            .as_ref()
+            .filter(|change| change.id == id)
+            .map(|change| change.text.clone())
+    }
+
+    /// 仅当当前待发快照仍是 `id` 时清空；期间有新编辑则保留新快照。
+    fn clear_if_current(&self, id: u64) {
+        let mut guard = self.inner.lock();
+        if guard.as_ref().is_some_and(|change| change.id == id) {
+            *guard = None;
+        }
+    }
+
+    /// 取走当前快照（补全强制同步用）。取走即清空，防抖任务随后会自行退出。
+    fn take(&self) -> Option<Rope> {
+        self.inner.lock().take().map(|change| change.text)
+    }
+
+    /// 丢弃待发快照（关闭/停止/重连时用）。
+    fn clear(&self) {
+        *self.inner.lock() = None;
+    }
+}
+
 pub struct LspSession {
     /// 文件绝对路径。None 表示不是本地文件（不参与 LSP）。
     path: PathBuf,
@@ -87,17 +139,23 @@ pub struct LspSession {
     version: std::sync::Arc<std::sync::atomic::AtomicI32>,
     /// 已连接的服务器；`None` 表示尚未就绪或启动失败。
     client: Option<Arc<LspClient>>,
-    /// 发送 didChange 的防抖任务。新编辑到来时替换旧任务即取消它。
+    /// 发送 didChange 的防抖任务。
+    ///
+    /// 注意 GPUI 的 `Task` 被 drop 即取消（不是 detach）；新编辑到来时替换
+    /// 旧任务会立刻停掉旧的防抖等待。取消发生在写帧期间也不会损坏协议流，
+    /// 因为真正的帧写入已隔离在 `Connection` 的专职写任务里。
     change_task: Option<Task<()>>,
-    /// 尚未送达服务器的最新文本快照。
+    /// 尚未送达服务器的最新文本快照（带代号，供防抖任务条件清理）。
     ///
     /// 补全请求必须在 `didChange` **之后**发出：服务器按自己那份文档算
     /// `textEdit` 区间，文档落后就会返回错位的区间。防抖窗口是 150 ms
     /// 而补全请求只等 30 ms，打字时请求会抢在 `didChange` 前面到达。
-    /// 有了这份快照，[`Self::flush_pending_change`] 就能把待发内容立刻
+    /// 有了这份快照，[`Self::take_pending_change`] 就能把待发内容立刻
     /// 发出去（对照 Zed：它在 `on_buffer_edited` 里同步发 didChange，
     /// 没有防抖）。
-    pending_change: Option<Rope>,
+    pending_change: Arc<PendingChangeState>,
+    /// 下一次编辑快照的发号器（单调递增，回绕仅用于避免 panic）。
+    next_change_id: u64,
     /// 监听服务器通知（诊断）的任务。
     notify_task: Option<Task<()>>,
     /// 目标编辑器句柄。诊断监听用 `spawn_diagnostic_listener` 传入的实体，
@@ -137,7 +195,8 @@ impl LspSession {
             version: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
             client: None,
             change_task: None,
-            pending_change: None,
+            pending_change: Arc::new(PendingChangeState::default()),
+            next_change_id: 0,
             notify_task: None,
             editor,
             opened: false,
@@ -361,6 +420,8 @@ impl LspSession {
         self.version = version.clone();
         self.client = Some(client.clone());
         self.opened = true;
+        // 重连时旧会话残留的待发快照属于上一份连接，不能在新连接上误发。
+        self.pending_change.clear();
 
         // didOpen/didChange 必须在后台发：它在 await 期间不能占住 UI 线程。
         smol::spawn(async move {
@@ -410,19 +471,38 @@ impl LspSession {
         // 两个任务会拿到同一个 base，产生重复版本。改为发送前 `fetch_add`，
         // 由原子变量唯一分配。失败时留下版本空洞是允许的（版本只需递增）。
         let version_slot = self.version.clone();
+        let pending = self.pending_change.clone();
+        let change_id = self.next_change_id;
+        self.next_change_id = self.next_change_id.wrapping_add(1);
+        pending.store(change_id, snapshot);
         self.change_task.take();
-        self.pending_change = Some(snapshot.clone());
         self.change_task = Some(cx.spawn(async move |_cx| {
             // 用 smol 的定时器：gpui 的 background_executor 在这里拿不到
             // （`cx` 是 `WeakEntity` 上下文，没有 executor 句柄）。
             smol::Timer::after(std::time::Duration::from_millis(CHANGE_DEBOUNCE_MS)).await;
-            // 发送那一刻才分配版本：取消掉的任务不会推进版本。
+
+            // 仍然是最新快照才由本任务发送；若已被 `take_pending_change`
+            // 取走补全同步，或被更新的编辑覆盖，直接退出。
+            let Some(snapshot) = pending.snapshot_if_current(change_id) else {
+                return;
+            };
+            // 发送那一刻才分配版本：防抖阶段就被取消的任务不会推进版本。
             let version = version_slot.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             // 全量同步：不构造增量 TextEdit，避免与服务器文本漂移。
             let text_str = snapshot.to_string();
             if let Err(e) = client.did_change(&uri, version, &text_str, &[]).await {
                 log::debug!("lsp didChange failed for {uri}: {e}");
             }
+
+            // **发送结束后按代号条件清理**。旧实现从不清理，导致后续每次
+            // 补全的 `take_pending_change()` 都把同一份全文 didChange 重发
+            // 一遍并额外抬版本号。条件清理保证期间的新编辑（代号已变）
+            // 不会被误清。
+            //
+            // 必须等 `did_change` 返回（写队列确认整帧写出并 flush）后再清：
+            // 这样 `take_pending_change()` 若看到空快照，就能确定服务器已
+            // 收到这份文档，随后发出的补全请求必然排在它之后。
+            pending.clear_if_current(change_id);
         }));
     }
 
@@ -434,12 +514,14 @@ impl LspSession {
     /// 借用做不到）。
     ///
     /// 取走即生效：防抖任务随后醒来会发现没有内容可发，同一次编辑不会
-    /// 产生两个版本。
+    /// 产生两个版本。极端竞态下防抖任务已先一步开始发送，写队列的 FIFO
+    /// 与整帧写入保证最多多送一份完整快照，不会错位或损坏连接。
     pub fn take_pending_change(&mut self) -> Option<PendingSync> {
+        let client = self.client.clone().filter(|c| !c.is_closed())?;
         let snapshot = self.pending_change.take()?;
         // 取消防抖任务：它要发的内容与调用方即将发出的一模一样。
+        // 若它已经入队，帧仍会完整送达（见 `Connection::write_frame`）。
         self.change_task.take();
-        let client = self.client.clone().filter(|c| !c.is_closed())?;
         Some(PendingSync {
             client,
             version: self.version.clone(),
@@ -473,6 +555,7 @@ impl LspSession {
     /// 组的文档从服务器侧删掉，切回去 hover/跳转就全空了。
     pub fn close(&mut self) {
         self.change_task.take();
+        self.pending_change.clear();
         self.notify_task.take();
         if let Some(client) = self.client.take() {
             let uri = self.uri.clone();
@@ -496,6 +579,7 @@ impl LspSession {
     /// - **不清会话**：`connect` 之后还能原样重启，`uri` / `version` 都在。
     pub fn stop(&mut self) {
         self.change_task.take();
+        self.pending_change.clear();
         self.notify_task.take();
         if let Some(client) = self.client.take() {
             let uri = self.uri.clone();
@@ -825,5 +909,31 @@ mod tests {
             key.ssh_config.as_ref().map(|c| c.host.as_str()),
             Some("10.0.0.1")
         );
+    }
+
+    /// 防抖发送完成后必须按代号清理，否则同一全文 didChange 会被后续补全
+    /// 反复重发；而旧任务结束时代号已变则不能误清新快照。
+    #[test]
+    fn pending_change_clears_only_the_same_generation() {
+        let state = PendingChangeState::default();
+        state.store(1, Rope::from_str("first"));
+        assert_eq!(state.snapshot_if_current(1).unwrap().to_string(), "first");
+        // 发送中仍能被补全取走（写队列保证顺序），直到发送完成才清除。
+        state.store(2, Rope::from_str("second"));
+        state.clear_if_current(1);
+        assert_eq!(
+            state
+                .snapshot_if_current(2)
+                .expect("新快照不能被旧任务清掉")
+                .to_string(),
+            "second"
+        );
+        state.clear_if_current(2);
+        assert!(state.snapshot_if_current(2).is_none());
+        assert!(state.take().is_none());
+
+        state.store(3, Rope::from_str("third"));
+        assert_eq!(state.take().unwrap().to_string(), "third");
+        assert!(state.take().is_none());
     }
 }

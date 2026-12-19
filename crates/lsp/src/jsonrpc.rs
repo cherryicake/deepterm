@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_channel::{Receiver, Sender, bounded, unbounded};
-use async_lock::Mutex as AsyncMutex;
 use async_process::{Child, Command, Stdio};
 use futures::io::BufReader;
 use futures::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -274,6 +273,23 @@ fn encode_frame(payload: &[u8]) -> Vec<u8> {
 /// 挂起请求的应答通道。
 type Pending = Arc<Mutex<HashMap<u32, Sender<Result<Value>>>>>;
 
+/// 请求条目的生命周期守卫。
+///
+/// `request_with_timeout` 在等待应答期间可能被调用方取消（GPUI `Task`
+/// 被 drop），此时函数体不会继续执行到清理代码；没有守卫的话 `pending`
+/// 里的条目会永久泄漏。drop 时无条件尝试移除自己的 id（正常应答已由
+/// `dispatch` 移除，重复移除是无害的）。
+struct PendingRequestGuard<'a> {
+    pending: &'a Pending,
+    id: u32,
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.id);
+    }
+}
+
 /// 单个请求的最长等待时间。
 ///
 /// 服务器可能死锁、卡在 IO、或干脆不实现某个方法。没有上限的话调用方的
@@ -306,13 +322,20 @@ pub(crate) enum ServerProcess {
 /// 对象（字段进 `Arc`），泛型会让每种传输各实例化一份完整结构。
 type ServerStdin = Box<dyn futures::AsyncWrite + Send + Unpin + 'static>;
 
-/// 读循环交给专职写任务的一条应答。
+/// 交给专职写任务的一条完整出站帧。
 ///
-/// `id` 只为写成功后能按同一格式记进报文日志（排「服务器是不是在等我们」
-/// 时，日志里必须看得到我们回过）。
-struct OutgoingReply {
+/// 所有出站消息（请求、通知、对服务器请求的应答）都走同一条无界 FIFO
+/// 队列。入队是同步的；调用方随后等待 `ack` 只表示「这一帧已经写完并
+/// flush」，**即使调用方 future 在等待期间被取消，已入队的整帧也会被
+/// 写任务完整写出**。
+struct OutgoingFrame {
+    /// 已编码好的完整帧（`Content-Length` 头 + 载荷）。
     frame: Vec<u8>,
-    id: u32,
+    /// 写结果回执（`Ok(())` 或错误文本）。读循环投递的应答不需要回执。
+    ack: Option<Sender<std::result::Result<(), String>>>,
+    /// 若这是对服务器请求的应答，写成功后按这个 id 记进报文日志
+    /// （排「服务器是不是在等我们」时，日志里必须看得到我们回过）。
+    reply_id: Option<u32>,
 }
 
 /// 一条到语言服务器的连接。
@@ -320,16 +343,18 @@ struct OutgoingReply {
 /// 内部结构全部 `Arc`，因为读写循环跑在后台任务里、而 `Connection`
 /// 本身要被多个 UI 任务共享（每个请求都可能来自不同的 tab）。
 pub struct Connection {
-    /// 写端在异步 `Mutex` 里：多条消息必须整体写入，交错会破坏帧。
+    /// 所有出站帧的队列（由专职写任务消费，见 [`writer_loop`]）。
     ///
-    /// 必须是**异步**锁而不是 `parking_lot` 的：写帧要跨 `await`，
-    /// 而 `parking_lot::MutexGuard` 不是 `Send`，会让整个 future 失去
-    /// `Send`，从而无法交给 `smol::spawn`。
-    stdin: Arc<AsyncMutex<ServerStdin>>,
-    /// 应答服务器主动请求的**队列**（由专职写任务消费，见 [`reply_writer`]）。
+    /// 必须是一条单消费者 FIFO 队列而不是共用写锁：GPUI 的 `Task` 被 drop
+    /// 就会取消（不是 detach），调用方可能在任何 `await` 处被取消。如果
+    /// 写帧的 `write_all`/`flush` 跑在调用方 future 里，取消会留下半帧——
+    /// 下一帧接在半帧后面，服务器的 stdin 帧流永久错位，表现为进程还活着
+    /// 但补全/hover 再无响应。把整帧写出去交给独立的写任务后，调用方只
+    /// 负责同步入队，取消再也碰不到写了一半的帧；FIFO 同时保证 `didChange`
+    /// 与后续请求的先后顺序。
     ///
-    /// 无界：读循环绝不能因为「写端正忙」而停下来不读。
-    replies: Sender<OutgoingReply>,
+    /// 无界：读循环和 UI 请求都绝不能因为写端正忙而阻塞。
+    outgoing: Sender<OutgoingFrame>,
     pending: Pending,
     next_id: AtomicU32,
     /// 订阅句柄的 id 发号器。
@@ -513,13 +538,11 @@ impl Connection {
         // 通知走**广播**：订阅者列表初始为空，由每个打开的标签经
         // `Connection::subscribe` 注册（理由见字段文档）。
         let subscribers: Arc<Mutex<Vec<Subscription>>> = Arc::new(Mutex::new(Vec::new()));
-        // 应答服务器的主动请求走一条独立队列 + 专职写任务（见 `replies` 字段）。
-        // 无界：读循环绝不能因为「写端正忙」而停下来不读。
-        let (replies_tx, replies_rx) = unbounded::<OutgoingReply>();
+        // 所有出站帧走同一条无界 FIFO 队列，由唯一的写任务按顺序整帧写出。
+        let (outgoing_tx, outgoing_rx) = unbounded::<OutgoingFrame>();
 
         let conn = Self {
-            stdin: Arc::new(AsyncMutex::new(stdin)),
-            replies: replies_tx,
+            outgoing: outgoing_tx,
             pending: pending.clone(),
             next_id: AtomicU32::new(1),
             next_sub_id: AtomicU64::new(1),
@@ -532,19 +555,22 @@ impl Connection {
             logger,
         };
 
-        // 写任务：只消费应答队列。它的寿命 = 还有 `Connection` 活着
-        // （sender 全 drop 后 `recv` 报错退出），不会泄漏任务。
-        let stdin3 = Arc::clone(&conn.stdin);
+        // 写任务：独占 `stdin`，整帧写出。它的寿命 = 还有 `Connection`
+        // 活着（sender 全 drop 后 `recv` 报错退出），不会泄漏任务。
+        // 它自己是 `smol::spawn(...).detach()` 出来的，不会被任何调用方
+        // 的取消波及。
         let logger3 = conn.logger.clone();
+        let closed3 = conn.closed.clone();
+        let pending3 = pending.clone();
         smol::spawn(async move {
-            reply_writer(stdin3, replies_rx, logger3).await;
+            writer_loop(stdin, outgoing_rx, closed3, pending3, logger3).await;
         })
         .detach();
 
         // 读循环：独立于任何请求，寿命与连接相同。
         let pending2 = pending.clone();
         let closed2 = conn.closed.clone();
-        let replies2 = conn.replies.clone();
+        let outgoing2 = conn.outgoing.clone();
         let registered2 = Arc::clone(&conn.registered_methods);
         let inlay_refresh2 = Arc::clone(&conn.inlay_refresh_generation);
         let globs2 = Arc::clone(&conn.watched_globs);
@@ -552,7 +578,7 @@ impl Connection {
         smol::spawn(async move {
             let result = read_loop(
                 stdout,
-                replies2,
+                outgoing2,
                 pending2,
                 subscribers,
                 registered2,
@@ -695,12 +721,15 @@ impl Connection {
         // 是本 id 的应答。
         let (tx, rx) = bounded(1);
         self.pending.lock().insert(id, tx);
+        // 从这里开始到函数返回，无论正常返回、超时还是 future 被取消，
+        // 条目都会被守卫从 pending 表摘掉（正常应答已由 dispatch 先摘走）。
+        let _pending_guard = PendingRequestGuard {
+            pending: &self.pending,
+            id,
+        };
 
-        // 写入失败要从 pending 表摘掉，否则请求会挂死。
-        if let Err(e) = self.write_frame(&payload).await {
-            self.pending.lock().remove(&id);
-            return Err(e);
-        }
+        // 写入失败：守卫会在返回时把条目摘掉，否则请求会挂死。
+        self.write_frame(&payload).await?;
         if let Some(logger) = &self.logger {
             logger.record(lsp_log::message(
                 Direction::Outgoing,
@@ -722,8 +751,7 @@ impl Connection {
             // slot 被 drop（读循环退出时唤醒）→ 连接已断。
             Some(Err(_)) => Err(anyhow!("language server closed before response")),
             None => {
-                // 超时：必须摘掉自己的条目，否则 pending 表永久泄漏。
-                self.pending.lock().remove(&id);
+                // 超时：守卫会摘掉自己的条目，否则 pending 表永久泄漏。
                 return Err(anyhow!(
                     "timed out after {timeout:?} waiting for `{method}` (id {id})"
                 ));
@@ -859,22 +887,29 @@ impl Connection {
         self.write_frame(&payload).await
     }
 
-    /// 写一帧：持锁整体写出并 flush。
+    /// 把一帧交给专职写任务，并等待它完整写出 + flush 的回执。
     ///
-    /// 不加 flush 的话，消息可能留在 `BufWriter` 里直到下一条——
-    /// 表现为「服务器收不到最后的 didChange」。
+    /// 本函数只在 `try_send` 入队之前碰调用方自己的同步状态；入队之后即使
+    /// 本 future 被取消，写任务仍会把整帧写完并 flush（见 [`OutgoingFrame`]）。
+    /// 不加 flush 的话，消息可能留在 `BufWriter` 里直到下一条——表现为
+    /// 「服务器收不到最后的 didChange」。
     async fn write_frame(&self, payload: &[u8]) -> Result<()> {
         let frame = encode_frame(payload);
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(&frame)
-            .await
-            .context("failed to write to language server stdin")?;
-        stdin
-            .flush()
-            .await
-            .context("failed to flush language server stdin")?;
-        Ok(())
+        let (ack_tx, ack_rx) = bounded(1);
+        self.outgoing
+            .try_send(OutgoingFrame {
+                frame,
+                ack: Some(ack_tx),
+                reply_id: None,
+            })
+            .map_err(|_| anyhow!("language server connection is closed"))?;
+        match ack_rx.recv().await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(anyhow!(msg)),
+            Err(_) => Err(anyhow!(
+                "language server writer stopped before completing frame"
+            )),
+        }
     }
 
     /// 关闭连接：执行 LSP 关闭握手（`shutdown` → `exit`）并回收子进程。
@@ -891,15 +926,14 @@ impl Connection {
 
     /// 取一份只含关闭所需字段的轻量句柄。
     ///
-    /// 关闭路径只需要写端、应答队列、pending 表与子进程句柄，所以单独复制
-    /// 这几项。带上 `replies` 而不是让它空掉：写任务的寿命跟着 sender 走，
-    /// 关闭握手期间投出去的应答还得有人写。
+    /// 关闭路径只需要出站队列、pending 表与子进程句柄，所以单独复制这几项。
+    /// 带上 `outgoing` 而不是让它空掉：写任务的寿命跟着 sender 走，关闭握手
+    /// 期间投出去的请求/通知还得有人写。
     ///
     /// 订阅者列表是 `Arc`，共享即可——关闭时不需要再收通知。
     fn clone_for_shutdown(&self) -> Connection {
         Connection {
-            stdin: Arc::clone(&self.stdin),
-            replies: self.replies.clone(),
+            outgoing: self.outgoing.clone(),
             pending: Arc::clone(&self.pending),
             next_id: AtomicU32::new(self.next_id.load(Ordering::SeqCst)),
             // 发号器必须共享语义一致：这份副本只用于关闭握手，不会再开订阅，
@@ -929,13 +963,13 @@ impl Drop for Connection {
 /// 对读端泛型：本地是 `ChildStdout`，远端是 russh channel 桥接过来的
 /// `futures` trait 对象。除了数据来源，两条路径的帧处理完全一致。
 ///
-/// 这个循环**不碰写端**：要应答就丢进队列，由 [`reply_writer`] 落笔。它一旦
-/// 停在写锁上，服务器等不到应答、我们等不到它后续的字节，远端 channel 的
-/// 缓冲就是这两者之间的死结。
+/// 这个循环**不碰写端**：要应答就丢进出站队列，由 [`writer_loop`] 落笔。它
+/// 一旦停在写端上，服务器等不到应答、我们等不到它后续的字节，远端 channel
+/// 的缓冲就是这两者之间的死结。
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R>(
     stdout: R,
-    replies: Sender<OutgoingReply>,
+    outgoing: Sender<OutgoingFrame>,
     pending: Pending,
     subscribers: Arc<Mutex<Vec<Subscription>>>,
     registered_methods: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -989,13 +1023,14 @@ where
                     }
                 };
                 match payload {
-                    // 投递，不在这里写。读循环一旦去抢 `stdin` 的锁，就可能停在
-                    // 一个正被 `write_frame` 持着、而它等的数据又要靠本循环腾出来的
-                    // 锁上（远端 channel 满时是实打实的死锁）。
+                    // 投递，不在这里写。读循环一旦去抢写端，就可能停在一个
+                    // 正被其他帧持着、而它等的数据又要靠本循环腾出来的锁上
+                    // （远端 channel 满时是实打实的死锁）。
                     Ok(payload) => {
-                        if let Err(e) = replies.try_send(OutgoingReply {
+                        if let Err(e) = outgoing.try_send(OutgoingFrame {
                             frame: encode_frame(&payload),
-                            id,
+                            ack: None,
+                            reply_id: Some(id),
                         }) {
                             log::warn!("lsp: failed to queue reply to server request {id}: {e}");
                         }
@@ -1017,51 +1052,76 @@ where
     }
 }
 
-/// 写任务：把读循环投递出来的应答落笔到写端。
+/// 专职写任务：独占 `stdin`，按 FIFO 顺序把每一帧完整写出并 flush。
 ///
-/// 与读循环分开，是为了让读循环永不等待写锁（见 [`read_loop`] 的说明）。
-/// 写失败只记日志：应答丢了不会损坏本地状态，服务器的下一次请求照常。
-async fn reply_writer<W>(
-    stdin: Arc<AsyncMutex<W>>,
-    replies: Receiver<OutgoingReply>,
+/// **这是修复“补全几次后 LSP 假死”的关键**：GPUI 的 `Task` 被 drop 即取消，
+/// 如果 `write_all`/`flush` 跑在调用方任务里，取消会留下半帧并破坏服务器
+/// stdin 的帧流。写任务由 `smol::spawn(...).detach()` 启动，调用方取消只
+/// 丢弃自己的回执等待，不会打断这里的整帧写入。
+///
+/// 写失败时标记连接关闭、唤醒挂起请求并让队尾所有帧失败返回：连接已经
+/// 不可用，不能让调用方继续无声等待。
+async fn writer_loop(
+    mut stdin: ServerStdin,
+    frames: Receiver<OutgoingFrame>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    pending: Pending,
     logger: Option<Arc<dyn LogSink>>,
-) where
-    W: futures::AsyncWrite + Unpin + Send + 'static,
-{
-    while let Ok(reply) = replies.recv().await {
-        let t0 = std::time::Instant::now();
-        let mut guard = stdin.lock().await;
-        let waited = t0.elapsed();
-        if waited > std::time::Duration::from_millis(200) {
-            log::warn!(
-                "lsp: 应答服务器请求 id {} 前等锁 {waited:?}（队列 {} 条待写）",
-                reply.id,
-                replies.len()
-            );
-        }
-        let wrote = match guard.write_all(&reply.frame).await {
-            Ok(()) => guard.flush().await,
-            Err(e) => Err(e),
+) {
+    while let Ok(outgoing) = frames.recv().await {
+        let result: std::result::Result<(), String> = match stdin.write_all(&outgoing.frame).await {
+            Ok(()) => stdin
+                .flush()
+                .await
+                .map_err(|e| format!("failed to flush language server stdin: {e}")),
+            Err(e) => Err(format!("failed to write to language server stdin: {e}")),
         };
-        drop(guard);
-        match wrote {
+        match result {
             Ok(()) => {
-                // 这条应答是读循环投递、本任务代发（不是谁调的 `request`），
-                // 不记的话日志里只有服务器的请求、看不到我们回过——排
-                // 「服务器是不是在等我们」时正好缺这一条。
-                if let Some(logger) = &logger {
-                    logger.record(lsp_log::message(
-                        Direction::Outgoing,
-                        MessageKind::Response,
-                        "",
-                        Some(reply.id as i64),
-                        None,
-                    ));
+                if let Some(ack) = outgoing.ack {
+                    let _ = ack.try_send(Ok(()));
                 }
-                log::debug!("lsp: replied to server request id {}", reply.id);
+                if let Some(id) = outgoing.reply_id {
+                    // 这条应答是读循环投递、本任务代发（不是谁调的
+                    // `request`），不记的话日志里只有服务器的请求、看不到
+                    // 我们回过——排「服务器是不是在等我们」时正好缺这一条。
+                    if let Some(logger) = &logger {
+                        logger.record(lsp_log::message(
+                            Direction::Outgoing,
+                            MessageKind::Response,
+                            "",
+                            Some(id as i64),
+                            None,
+                        ));
+                    }
+                    log::debug!("lsp: replied to server request id {id}");
+                }
             }
-            Err(e) => {
-                log::warn!("lsp: failed to reply to server request {}: {e}", reply.id);
+            Err(msg) => {
+                log::warn!("lsp: {msg}");
+                if let Some(ack) = outgoing.ack {
+                    let _ = ack.try_send(Err(msg.clone()));
+                }
+                if let Some(id) = outgoing.reply_id {
+                    log::warn!("lsp: failed to reply to server request {id}: {msg}");
+                }
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                {
+                    let mut pending = pending.lock();
+                    for (_, tx) in pending.drain() {
+                        let _ =
+                            tx.try_send(Err(anyhow!("language server stdin write failed: {msg}")));
+                    }
+                }
+                while let Ok(queued) = frames.try_recv() {
+                    if let Some(ack) = queued.ack {
+                        let _ = ack.try_send(Err(msg.clone()));
+                    }
+                    if let Some(id) = queued.reply_id {
+                        log::warn!("lsp: failed to reply to server request {id}: {msg}");
+                    }
+                }
+                break;
             }
         }
     }
@@ -1371,7 +1431,9 @@ fn dispatch(
                     // 接收端已被 drop（请求被取消）时忽略即可。
                     let _ = tx.try_send(value);
                 }
-                None => log::warn!("lsp: response for unknown request id {id}"),
+                // 超时、取消或重试替换掉的请求，迟到响应都会落到这里；
+                // 这是正常的生命周期结果，不应以 WARN 淹没真正异常的日志。
+                None => log::debug!("lsp: response for unknown request id {id}（已超时/取消）"),
             }
         }
         Message::Request { id, method, params } => {

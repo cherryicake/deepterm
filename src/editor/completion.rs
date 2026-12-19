@@ -279,12 +279,12 @@ pub struct CompletionState {
     visible: bool,
     /// 防抖/请求任务。
     task: Option<gpui::Task<()>>,
-    /// 请求代号：每次触发自增，用来作废在飞的旧任务。
+    /// 请求代号：每次触发自增，用来作废在飞的旧结果。
     ///
-    /// **必须有这个**。GPUI 的 `Task` 被 drop 只是 detach、**不会取消**
-    /// （同一个坑见 `TerminalView::wsl_scan_seq` 与
-    /// `HoverState::request_generation`），所以 [`Self::task`].take() 拦不住
-    /// 旧任务：它照样会跑完、照样会回写。
+    /// GPUI 的 `Task` 被 drop 即取消（不是 detach），[`Self::task`].take()
+    /// 会停掉旧任务的防抖/等待；代号比对是第二道闸门，用来丢弃已越过检查点
+    /// 或服务器已返回的旧响应。LSP 写帧由连接的专职写任务完成，取消不会
+    /// 破坏协议流。
     request_generation: u64,
     /// 触发时用的 uri（结果回来时校验文件没被切走）。
     uri: Option<Url>,
@@ -365,8 +365,9 @@ impl CompletionState {
 
     /// 隐藏并清空本地状态（不清 `InputState`，见 [`Self::hide_in`]）。
     ///
-    /// 同时抬升请求代号：GPUI 的 `Task` drop 只是 detach，不抬代号的话
-    /// 在飞响应回来还会把菜单重新弹出来（按 Esc / 确认后「弹窗又出现」）。
+    /// 同时抬升请求代号：drop 任务取消在途工作，但已越过检查点的旧响应仍
+    /// 可能回来；不抬代号的话它还会把菜单重新弹出来（按 Esc / 确认后
+    /// 「弹窗又出现」）。
     pub fn hide(&mut self) {
         self.hide_visual();
         self.all.clear();
@@ -539,7 +540,8 @@ impl CompletionState {
             self.hide_in(editor, cx);
             return;
         }
-        // `take()` 只是 detach（GPUI 的 Task drop 不取消），真正作废靠代号。
+        // drop 旧任务会取消其防抖/请求等待；代号比对再拦截可能晚到的旧响应。
+        // LSP 写帧已与调用方任务解耦，取消不会产生半帧。
         self.task.take();
         self.request_generation = self.request_generation.wrapping_add(1);
         let generation = self.request_generation;

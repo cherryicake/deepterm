@@ -704,8 +704,8 @@ impl InputState {
     ///
     /// 存在这里而不是只留在 `HoverState` 上，是为了让后台任务能比对：
     /// 任务持有 `WeakEntity<InputState>`，够不到 `HoverState`。
-    /// 用途是让**过期响应**自我丢弃 —— GPUI 的 `Task` drop 只是 detach，
-    /// 旧任务照样会跑完并回写。
+    /// 用途是让**过期响应**自我丢弃：GPUI 的 `Task` drop 会取消任务，但
+    /// 已越过检查点或已被服务器返回的旧响应仍可能回写。
     pub fn set_hover_request_generation(&mut self, generation: u64) {
         self.hover_request_generation = generation;
     }

@@ -325,6 +325,163 @@ while True:
     });
 }
 
+/// 请求 future 在等待应答时被取消，必须摘掉 pending 条目，且连接继续可用。
+///
+/// 回归：早期 `request_with_timeout` 没给 `pending` 条目加 Drop 守卫，GPUI
+/// 任务被取消后条目永久泄漏（此外续补全/悬停会不断触发取消，越积越多）。
+#[test]
+fn cancelled_request_clears_pending_and_connection_stays_usable() {
+    let dir = scratch_dir("cancel-request");
+    let (script, record) = stub_server(
+        &dir,
+        "cancel-request",
+        r#"
+m = recv()
+if m is not None and m.get("method") == "initialize":
+    send({"jsonrpc":"2.0","id":m["id"],"result":{"capabilities":{}}})
+while True:
+    m = recv()
+    if m is None:
+        break
+    if m.get("method") == "hang":
+        record(m)
+        continue
+    if m.get("method") == "good":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"ok":True}})
+    if m.get("method") == "shutdown":
+        send({"jsonrpc":"2.0","id":m["id"],"result":None})
+    if m.get("method") == "exit":
+        break
+"#,
+    );
+
+    smol::block_on(async {
+        let conn = std::sync::Arc::new(start_stub(&script, &dir).await);
+        let _ = conn.request("initialize", None).await;
+
+        let conn1 = conn.clone();
+        let pending = smol::spawn(async move {
+            conn1
+                .request_with_timeout("hang", None, Duration::from_secs(30))
+                .await
+        });
+        // 等请求帧真的送达服务器，确保任务取消发生在“等待应答”阶段。
+        let sent = wait_for(
+            || {
+                recorded_frames(&record)
+                    .iter()
+                    .any(|f| f.get("method").and_then(|v| v.as_str()) == Some("hang"))
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(sent, "hang request should reach the stub server");
+        assert_eq!(conn.pending_len(), 1);
+
+        drop(pending);
+        let cleared = wait_for(|| conn.pending_len() == 0, Duration::from_secs(1)).await;
+        assert!(
+            cleared,
+            "cancelled request must be removed from pending table"
+        );
+
+        let ok = conn.request("good", None).await.expect("good must succeed");
+        assert_eq!(ok["ok"], true);
+        assert_eq!(conn.pending_len(), 0);
+        conn.shutdown_gracefully().await;
+    });
+}
+
+// ---------------------------------------------------------------- 写帧取消安全性
+
+/// 在写帧中途取消调用方任务，不得留下半帧或破坏后续帧。
+///
+/// 回归（“补全几次后 LSP 假死”的根因）：GPUI `Task` 被 drop 即取消，
+/// 早期 `write_frame` 直接在调用方任务里 `write_all`/`flush`。大帧写到
+/// 管道中途被取消会留下残缺 JSON-RPC 帧，下一帧接在半帧后面，服务器 stdin
+/// 帧流永久错位——进程还活着，但补全/hover 再无响应。
+///
+/// 修复后调用方任务只负责同步入队；专职写任务保证整帧写完。本用例用不读
+/// stdin 的替身服务器制造管道背压，取消发送大帧的任务，再发送第二帧，
+/// 断言服务器解析出的两帧都完整且顺序正确。
+#[test]
+fn cancelled_write_does_not_corrupt_following_frames() {
+    let dir = scratch_dir("cancel-mid-write");
+    let (script, record) = stub_server(
+        &dir,
+        "cancel-mid-write",
+        r#"
+import time
+# 先不读 stdin，让客户端的大帧写满管道并在中途阻塞。
+time.sleep(1.0)
+while True:
+    m = recv()
+    if m is None:
+        break
+    record(m)
+    if m.get("method") == "shutdown":
+        send({"jsonrpc":"2.0","id":m["id"],"result":None})
+    if m.get("method") == "exit":
+        break
+"#,
+    );
+
+    smol::block_on(async {
+        let conn = std::sync::Arc::new(start_stub(&script, &dir).await);
+        let big = "x".repeat(1024 * 1024);
+        let conn1 = conn.clone();
+        let cancelled = smol::spawn(async move {
+            conn1
+                .notify("big", Some(&serde_json::json!({ "blob": big })))
+                .await
+        });
+        // 给写任务时间把大帧写到管道中途并因缓冲满而挂起。
+        smol::Timer::after(Duration::from_millis(300)).await;
+        drop(cancelled);
+
+        // 取消调用方后，后续帧必须仍能完整发送（并排在旧帧之后）。
+        let after = smol::future::or(
+            async {
+                conn.notify("after", Some(&serde_json::json!({ "ok": true })))
+                    .await
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(8)).await;
+                Err(anyhow::anyhow!(
+                    "timed out sending frame after cancellation"
+                ))
+            },
+        )
+        .await;
+        after.expect("notification after cancelled write must succeed");
+
+        let two_frames = wait_for(
+            || recorded_frames(&record).len() >= 2,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(two_frames, "stub server should parse both complete frames");
+        let frames = recorded_frames(&record);
+        let methods: Vec<&str> = frames
+            .iter()
+            .filter_map(|f| f.get("method").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(
+            methods,
+            vec!["big", "after"],
+            "frames must stay complete and in FIFO order: {methods:?}"
+        );
+        assert_eq!(
+            frames[0]["params"]["blob"].as_str().map(str::len),
+            Some(1024 * 1024),
+            "the first frame must not be truncated"
+        );
+        assert_eq!(frames[1]["params"]["ok"], true);
+
+        conn.shutdown_gracefully().await;
+    });
+}
+
 // ---------------------------------------------------------------- 帧编解码回归
 
 /// 通知队列在溢出时丢**最旧**的，保留最新（诊断是幂等全量快照）。

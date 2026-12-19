@@ -136,10 +136,11 @@ pub struct HoverState {
     /// **只存文本偏移，不存像素**——像素坐标随滚动/换行/行号栏宽度变化，
     /// 存下来会过期（Zed 同样只存 `Anchor`）。
     anchor_offset: usize,
-    /// 防抖任务：**每一次**鼠标移动都会替换（作废）它。
+    /// 防抖/请求任务：**每一次**鼠标移动都会替换（drop 即取消）它。
     ///
-    /// 注意「替换」只是 detach（见 [`Self::request_generation`]），真正拦住
-    /// 旧任务的是代号比对。
+    /// 取消只作用于本任务；LSP 出站帧的写入已隔离在连接自己的专职写任务里，
+    /// 所以即使取消发生在写帧期间也不会留下半帧。代号比对仍保留为第二道
+    /// 闸门（见 [`Self::request_generation`]）。
     task: Option<gpui::Task<()>>,
     /// 延迟隐藏任务：鼠标移到空白处时启动，到期才真正收起。
     ///
@@ -148,13 +149,12 @@ pub struct HoverState {
     hiding_delay_task: Option<gpui::Task<()>>,
     /// 请求代号：每次 `on_mouse_moved` 自增。
     ///
-    /// **用来作废在飞的后台任务**。GPUI 的 `Task` 被 drop 只是 detach、**不会
-    /// 取消**（同一个坑见 `TerminalView::wsl_scan_seq`），所以 `self.task.take()`
-    /// 拦不住旧任务：它照样会跑完、照样会回写结果。
+    /// **用来作废在飞请求的结果**。GPUI 的 `Task` 被 drop 即取消（不是
+    /// detach），但取消只保证任务不再继续轮询，已被服务器处理的请求或刚好
+    /// 越过检查点的结果仍可能晚一步回来；代号比对让这些旧结果自我丢弃。
     ///
     /// 不作废的后果很具体：鼠标从符号划到空白，那条「无内容 → 收起浮层」的
-    /// 旧任务若晚于新请求返回，就会把**刚弹出**的卡片擦掉；任务越积越多，
-    /// 最后一个返回的总是过期的，于是浮层再也不出现。
+    /// 旧结果若晚于新请求返回，就会把**刚弹出**的卡片擦掉。
     request_generation: u64,
     /// 指针离浮层**最近**的一次距离（Zed `HoverState::closest_mouse_distance`）。
     ///
@@ -272,8 +272,8 @@ impl HoverState {
     /// （`editor.hover_state.info_task = None`）：指针已经不在正文上了，还让
     /// 请求晚一步把卡片弹在 gutter 上没有意义。
     ///
-    /// 只 `task.take()` 拦不住旧任务 —— GPUI 的 `Task` 一 drop 就是 detach、
-    /// 不会取消（见 [`Self::request_generation`]），所以必须连代号一起抬。
+    /// `task.take()` 会取消当前任务（GPUI `Task` drop 即取消），同时抬升
+    /// 代号作废可能已经越过检查点的旧结果（见 [`Self::request_generation`]）。
     pub fn cancel_request(&mut self, editor: &Entity<InputState>, cx: &mut App) {
         self.task.take();
         self.request_generation = self.request_generation.wrapping_add(1);
@@ -446,8 +446,9 @@ impl HoverState {
 
         // 锚点立刻更新：这样请求回来后浮层就落在当前字符上。
         self.anchor_offset = offset;
-        // 作废在途任务。注意这**只是 detach**（GPUI 语义），真正拦住旧任务的
-        // 是代号比对 —— 任务在每个检查点都会比对代号，对不上就整体丢弃。
+        // 取消在途任务（GPUI Task drop 即取消），并抬升代号：任务在每个
+        // 检查点都会比对代号，对不上的结果整体丢弃。LSP 写帧本身不会因
+        // 这次取消而损坏——写入由连接的专职写任务完成。
         //
         // **每次移动（哪怕偏移没变）都要走到这里**，见 `on_mouse_moved` 的
         // 文档：这是「鼠标还在动就弹出卡片」的根因所在。
@@ -706,10 +707,10 @@ impl HoverState {
             self.task.take();
             return;
         }
-        // 作废在途请求：`self.hide()` 只能把 `task` take 掉，而 GPUI 的 Task
-        // 一 drop 就是 detach、**不会取消**；代号不变的话旧任务醒来后照样会把
-        // 响应写进 pending 槽，表现就是「点一下收起卡片，几百毫秒后它又自己
-        // 弹回来」。抬代号才能让那些任务在检查点上自己退出。
+        // 作废在途请求：`self.hide()` 会 drop `task`（取消任务），但已被服务器
+        // 处理的请求可能刚好越过检查点返回；不抬代号的话旧结果仍会把响应写进
+        // pending 槽，表现就是「点一下收起卡片，几百毫秒后它又自己弹回来」。
+        // 抬代号让那些任务在检查点上自己退出。
         self.request_generation = self.request_generation.wrapping_add(1);
         let generation = self.request_generation;
         editor.update(cx, |state, _| {
