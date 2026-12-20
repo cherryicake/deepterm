@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -7,7 +6,7 @@ use gpui::{
     Action, Animation, AnimationExt as _, AnyElement, App, Background, Bounds, BoxShadow, Context,
     DismissEvent, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, IntoElement, MouseButton,
     Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Subscription, TextRun, TextStyle,
-    Transformation, Window, actions, canvas, div, ease_in_out, ease_out_quint, linear_color_stop,
+    Transformation, Window, actions, div, ease_in_out, ease_out_quint, linear_color_stop,
     linear_gradient, percentage, point, px, rgb, svg,
 };
 
@@ -219,6 +218,16 @@ const WORKSPACE_CHIP_GAP_PX: f32 = 8.0;
 /// 胶囊文字相对胶囊左缘的缩进：左内边距 + 图标 + 间距。
 const WORKSPACE_CHIP_TEXT_INSET_PX: f32 =
     WORKSPACE_CHIP_PADDING_LEFT_PX + WORKSPACE_CHIP_ICON_SIZE_PX + WORKSPACE_CHIP_GAP_PX;
+/// 胶囊底边到下拉菜单顶边的间距。
+const WORKSPACE_CHIP_MENU_GAP_Y_PX: f32 = 6.0;
+/// 下拉菜单顶边相对标题栏顶边的位置：胶囊在标题栏里垂直居中，菜单顶边
+/// = 胶囊底边 + 间距。
+const WORKSPACE_CHIP_MENU_TOP_PX: f32 =
+    (crate::workspace::title_bar::TITLE_BAR_HEIGHT_PX - WORKSPACE_CHIP_HEIGHT_PX) / 2.0
+        + WORKSPACE_CHIP_HEIGHT_PX
+        + WORKSPACE_CHIP_MENU_GAP_Y_PX;
+/// 菜单右缘与终端主区右缘的最小间距。
+const WORKSPACE_CHIP_MENU_EDGE_MARGIN_PX: f32 = 8.0;
 /// PopupMenu 在带勾选/图标槽位时，文字相对弹窗左缘的缩进：
 /// 容器 p(6) + 菜单项 pl(8) + 勾选槽 18 + 槽与文字间距 6。
 const POPUP_MENU_TEXT_INSET_WITH_SLOT_PX: f32 = 38.0;
@@ -1035,10 +1044,12 @@ pub struct TabBar {
     workspace_chip_selected_id: Option<SharedString>,
     /// 选择标签页组后的回调。
     on_workspace_chip_select: Option<WorkspaceChipSelectCallback>,
-    /// 胶囊的窗口坐标 bounds（由内嵌 canvas 每帧记录），用于把下拉菜单
-    /// 定位在胶囊正下方。
-    workspace_chip_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// 点击胶囊弹出的标签页组菜单。
+    ///
+    /// 菜单挂在标题栏内定位容器（左缘等于胶囊左缘、宽度覆盖终端主区）的
+    /// absolute 坐标系里：编辑器开合/标题栏 padding 动画推着胶囊走时，
+    /// 菜单由布局逐帧跟随；右侧以容器宽度为上限，不依赖 TabBar 重新 render，
+    /// 也不会在窄主区里被窗口边缘推回编辑器分栏。
     workspace_chip_menu: Option<Entity<PopupMenu>>,
     workspace_chip_menu_subscription: Option<Subscription>,
 }
@@ -1078,7 +1089,6 @@ impl TabBar {
             workspace_chip_items: Vec::new(),
             workspace_chip_selected_id: None,
             on_workspace_chip_select: None,
-            workspace_chip_bounds: Rc::new(Cell::new(Bounds::default())),
             workspace_chip_menu: None,
             workspace_chip_menu_subscription: None,
         }
@@ -1306,9 +1316,14 @@ impl TabBar {
         cx.notify();
     }
 
-    fn render_workspace_chip_menu(&self) -> Option<AnyElement> {
+    /// 生成胶囊下拉菜单的浮层元素。
+    ///
+    /// 由 [`crate::workspace::title_bar::TitleBar`] 挂在标题栏里那个左缘与
+    /// 胶囊对齐、向右覆盖整个终端主区的 relative 容器里：菜单用 absolute
+    /// 定位，随布局逐帧跟随胶囊；`right` 约束让它在窄主区里按可用宽度
+    /// 收缩，不跨进编辑器分栏。
+    pub(crate) fn render_workspace_chip_menu(&self) -> Option<AnyElement> {
         let menu = self.workspace_chip_menu.clone()?;
-        let bounds = self.workspace_chip_bounds.get();
         // 让菜单首项的文字（「x个标签页」）与胶囊文字左对齐：
         // 菜单左缘 = 胶囊左缘 + 胶囊文字缩进 - 菜单文字缩进。
         let has_check_slot = self
@@ -1325,16 +1340,24 @@ impl TabBar {
             POPUP_MENU_TEXT_INSET_PLAIN_PX
         };
         let offset_x = WORKSPACE_CHIP_TEXT_INSET_PX - menu_text_inset;
+        // absolute 以标题栏内 relative 容器为包含块（其左缘与胶囊左缘重合）：
+        // 坐标不是构造菜单时冻结的窗口坐标，而是每次布局相对容器原点计算，
+        // 编辑器开合时胶囊被推着走，菜单逐帧跟随；右侧用 right 约束到主区
+        // 右缘，菜单比主区宽时按可用宽度收缩（标签 truncate），不跨进编辑器。
         Some(
             gpui::deferred(
-                gpui::anchored()
-                    .anchor(gpui::Anchor::TopLeft)
-                    .attach(bounds, gpui::Anchor::BottomLeft)
-                    .offset(point(px(offset_x), px(6.0)))
-                    .snap_to_window_with_margin(px(8.0))
+                div()
+                    .absolute()
+                    .left(px(offset_x))
+                    .top(px(WORKSPACE_CHIP_MENU_TOP_PX))
+                    .right(px(WORKSPACE_CHIP_MENU_EDGE_MARGIN_PX))
+                    .flex()
+                    .flex_col()
+                    .items_start()
                     .child(
                         div()
                             .debug_selector(|| "workspace-chip-menu".into())
+                            .max_w_full()
                             .child(menu),
                     ),
             )
@@ -2555,9 +2578,6 @@ impl TabBar {
             .as_ref()
             .map(|preview| preview.dragged_tab.tab_id.clone());
 
-        let workspace_chip_bounds = self.workspace_chip_bounds.clone();
-        let workspace_chip_menu = self.render_workspace_chip_menu();
-
         // 插入预览要占「落成后那个标签」的位置与宽度。标签在托盘里会被
         // 压缩（多标签时贴着 `TAB_MIN_WIDTH_PX` 下限），所以取已有标签的
         // 实际布局宽度；一个标签都没有时退回名义宽度。
@@ -2640,60 +2660,54 @@ impl TabBar {
             // 左侧「空间胶囊」：仅在侧边栏关闭时显示；点击直接在胶囊下方
             // 弹出标签页组菜单（不展开侧边栏）。
             .when_some(self.workspace_chip_label.clone(), |this, label| {
-                let chip_bounds = workspace_chip_bounds.clone();
                 this.child(
-                    div()
-                        .id("workspace-chip")
-                        .debug_selector(|| "workspace-chip".into())
-                        .relative()
-                        .flex_none()
-                        .h(px(WORKSPACE_CHIP_HEIGHT_PX))
-                        .flex()
-                        .items_center()
-                        .rounded_full()
-                        // 与托盘同一套 Liquid Glass 材质：竖向渐变 +
-                        // hairline 描边 + 内侧顶部高光 + 柔和投影。
-                        .bg(tray.chip_bg())
-                        .shadow(tray.surface_shadows(theme))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(tray.chip_hover_bg()))
-                        .child(
-                            div()
-                                .h_full()
-                                .pl(px(WORKSPACE_CHIP_PADDING_LEFT_PX))
-                                .pr(px(WORKSPACE_CHIP_PADDING_RIGHT_PX))
-                                .gap(px(WORKSPACE_CHIP_GAP_PX))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    svg()
-                                        .size(px(WORKSPACE_CHIP_ICON_SIZE_PX))
-                                        .text_color(tray.muted)
-                                        .path(Icon::Stack.path()),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(160.0))
-                                        .truncate()
-                                        .text_size(px(13.0))
-                                        .text_color(tray.text)
-                                        .child(label),
-                                ),
-                        )
-                        .child(
-                            canvas(move |bounds, _, _| chip_bounds.set(bounds), |_, _, _, _| {})
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_workspace_chip_menu(window, cx);
-                        })),
+                    // 胶囊本体；菜单浮层由 TitleBar 渲染在标题栏的 relative
+                    // 覆盖容器里（避免以胶囊自身窄宽度为包含块）。
+                    div().flex_none().h(px(WORKSPACE_CHIP_HEIGHT_PX)).child(
+                        div()
+                            .id("workspace-chip")
+                            .debug_selector(|| "workspace-chip".into())
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            // 与托盘同一套 Liquid Glass 材质：竖向渐变 +
+                            // hairline 描边 + 内侧顶部高光 + 柔和投影。
+                            .bg(tray.chip_bg())
+                            .shadow(tray.surface_shadows(theme))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(tray.chip_hover_bg()))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .pl(px(WORKSPACE_CHIP_PADDING_LEFT_PX))
+                                    .pr(px(WORKSPACE_CHIP_PADDING_RIGHT_PX))
+                                    .gap(px(WORKSPACE_CHIP_GAP_PX))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        svg()
+                                            .size(px(WORKSPACE_CHIP_ICON_SIZE_PX))
+                                            .text_color(tray.muted)
+                                            .path(Icon::Stack.path()),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(160.0))
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .text_color(tray.text)
+                                            .child(label),
+                                    ),
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_workspace_chip_menu(window, cx);
+                            })),
+                    ),
                 )
             })
             .child(
@@ -2769,7 +2783,6 @@ impl TabBar {
             // （TitleBar 的拖拽区在 TabBar 之后，这里只是不让标签条吃掉它）。
             // `min_w_0` 是必须的：否则这块留白会把托盘挤到最小内容宽度以下。
             .child(div().flex_1().min_w_0().h_full())
-            .when_some(workspace_chip_menu, |this, menu| this.child(menu))
             .when_some(tooltip_overlay, |this, overlay| this.child(overlay))
             .into_any_element()
     }
@@ -3923,6 +3936,7 @@ mod tests {
         assert!(!agent_disc_needs_edge(0x000000, rgb(0x1E1E1E).into()));
     }
 
+    use crate::workspace::title_bar::TitleBar;
     use gpui::{point, size};
 
     fn make_tabs(ids: &[&str]) -> Vec<TabItem> {
@@ -4374,19 +4388,60 @@ mod tests {
         }
     }
 
-    /// 给胶囊留出真实标题栏里交通灯 / 左边距的空间，避免菜单被窗口边缘的
-    /// 8px snap 边距推回来。
-    struct PaddedTitleBarHost {
-        bar: Entity<TabBar>,
+    /// 真实标题栏宿主：菜单的 absolute 包含块（标题栏里从胶囊左缘到主区
+    /// 右侧的 relative 容器）由 `TitleBar` 自己提供。
+    struct TitleBarHost {
+        title_bar: Entity<TitleBar>,
     }
 
-    impl Render for PaddedTitleBarHost {
+    impl Render for TitleBarHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.title_bar.clone())
+        }
+    }
+
+    /// 窗口根视图：把可重渲染的 [`EditorShiftHost`] 作为子实体挂载，
+    /// 让测试可以只通知宿主而故意不通知 `TitleBar` / `TabBar`。
+    struct EditorShiftRoot {
+        host: Entity<EditorShiftHost>,
+    }
+
+    impl Render for EditorShiftRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.host.clone()
+        }
+    }
+
+    /// 模拟编辑器开合：左侧编辑器的宽度变化把终端主区（标题栏 + 胶囊）
+    /// 整体平移并压窄。只重渲染宿主，不通知标题栏和 `TabBar`，验证菜单
+    /// 靠布局树跟随胶囊、并按主区可用宽度收缩。
+    struct EditorShiftHost {
+        title_bar: Entity<TitleBar>,
+        editor_width: Pixels,
+    }
+
+    impl Render for EditorShiftHost {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .w_full()
-                .h(px(44.0))
-                .pl(px(100.0))
-                .child(self.bar.clone())
+                .h_full()
+                .flex()
+                .flex_row()
+                .child(div().flex_none().w(self.editor_width).h_full())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(self.title_bar.clone())
+                        .child(div().flex_1().min_h_0()),
+                )
         }
     }
 
@@ -4620,9 +4675,12 @@ mod tests {
             });
             bar
         });
+        let title_bar = cx.update(|cx| {
+            cx.new(|cx| TitleBar::new("workspace-chip-menu-titlebar").with_tab_bar(bar.clone(), cx))
+        });
         let window = cx.open_window(size(px(500.), px(300.)), {
-            let bar = bar.clone();
-            move |_, _| PaddedTitleBarHost { bar: bar.clone() }
+            let title_bar = title_bar.clone();
+            move |_, _| TitleBarHost { title_bar }
         });
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
@@ -4675,6 +4733,232 @@ mod tests {
         assert!(
             bar.read_with(&visual, |bar, _| bar.workspace_chip_menu.is_none()),
             "隐藏胶囊时应释放菜单实体"
+        );
+    }
+
+    /// 回归：编辑器开合把主区整体横向推移（只改外层布局、不重新 render
+    /// TabBar）时，已打开的菜单必须跟着胶囊一起移动，不能钉在旧窗口坐标上。
+    #[gpui::test]
+    fn workspace_chip_menu_tracks_chip_when_layout_shifts_without_bar_rerender(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(crate::theme::init);
+        let bar = cx.update(|cx| {
+            let bar = TabBar::new_with_tabs(
+                "workspace-chip-shift-bar",
+                cx,
+                vec![TabItem::new("t1", "zsh")],
+            );
+            bar.update(cx, |bar, cx| {
+                bar.set_workspace_chip(
+                    Some("1个标签页".into()),
+                    vec![
+                        ("default".into(), "1个标签页".into()),
+                        ("group-1".into(), "工作区".into()),
+                    ],
+                    Some("default".into()),
+                    Some(Rc::new(|_group_id, _window, _cx| {})),
+                    cx,
+                );
+            });
+            bar
+        });
+        let title_bar = cx.update(|cx| {
+            cx.new(|cx| {
+                TitleBar::new("workspace-chip-shift-titlebar").with_tab_bar(bar.clone(), cx)
+            })
+        });
+        let host = cx.new(|_| EditorShiftHost {
+            title_bar: title_bar.clone(),
+            editor_width: px(0.0),
+        });
+        let window = cx.open_window(size(px(900.), px(300.)), {
+            let host = host.clone();
+            move |_, _| EditorShiftRoot { host }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let chip = visual.debug_bounds("workspace-chip").expect("胶囊应显示");
+        visual.simulate_click(
+            point(
+                chip.left() + chip.size.width / 2.0,
+                chip.top() + chip.size.height / 2.0,
+            ),
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+        let menu_before = visual
+            .debug_bounds("workspace-chip-menu")
+            .expect("点击胶囊应弹出菜单");
+        let expected_left =
+            chip.left() + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+        assert!(
+            (menu_before.left() - expected_left).abs() <= px(1.0),
+            "初始菜单应与胶囊文字左对齐：chip={chip:?}, menu={menu_before:?}"
+        );
+
+        // 模拟编辑器展开：编辑器占 300px 把主区向右推，同时在标题栏
+        // 切到编辑器打开态的左边距；不 notify TabBar。
+        host.update(cx, |host, cx| {
+            host.editor_width = px(300.0);
+            cx.notify();
+        });
+        title_bar.update(cx, |bar, cx| {
+            bar.set_left_padding(px(6.0));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let chip_open = visual.debug_bounds("workspace-chip").unwrap();
+        let menu_open = visual
+            .debug_bounds("workspace-chip-menu")
+            .expect("布局平移期间菜单不能消失");
+        assert!(
+            chip_open.left() > chip.left() + px(250.0),
+            "编辑器展开应把胶囊明显右推：before={chip:?}, after={chip_open:?}"
+        );
+        let chip_shift = chip_open.left() - chip.left();
+        assert_eq!(
+            menu_open.left(),
+            menu_before.left() + chip_shift,
+            "菜单应随胶囊平移同样的距离，而不是停在旧窗口坐标"
+        );
+        assert_eq!(
+            menu_open.top(),
+            menu_before.top(),
+            "菜单顶边应保持胶囊下方间距"
+        );
+        assert!(
+            (menu_open.left()
+                - (chip_open.left()
+                    + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX)))
+            .abs()
+                <= px(1.0),
+            "编辑器打开后菜单仍应与胶囊文字左对齐：chip={chip_open:?}, menu={menu_open:?}"
+        );
+
+        // 模拟编辑器关闭把主区向左拉回。
+        host.update(cx, |host, cx| {
+            host.editor_width = px(0.0);
+            cx.notify();
+        });
+        title_bar.update(cx, |bar, cx| {
+            bar.reset_left_padding();
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let chip_closed = visual.debug_bounds("workspace-chip").unwrap();
+        let menu_closed = visual
+            .debug_bounds("workspace-chip-menu")
+            .expect("布局恢复后菜单仍在");
+        assert_eq!(chip_closed.left(), chip.left());
+        assert_eq!(
+            menu_closed.left(),
+            menu_before.left(),
+            "编辑器关闭后菜单应跟回原来的胶囊左对齐位置"
+        );
+    }
+
+    /// 编辑器把终端主区压到最小宽度时，长标签页组菜单应按主区可用宽度
+    /// 收缩，右缘留在终端区内（不跨过编辑器/终端分界）；编辑器收起后
+    /// 菜单随布局重新展开，仍与胶囊文字左对齐。
+    #[gpui::test]
+    fn workspace_chip_menu_shrinks_inside_terminal_area_without_crossing_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(crate::theme::init);
+        let long_label = "超长标签页组名称".repeat(12);
+        let bar = cx.update(|cx| {
+            let bar = TabBar::new_with_tabs(
+                "workspace-chip-narrow-bar",
+                cx,
+                vec![TabItem::new("t1", "zsh")],
+            );
+            bar.update(cx, |bar, cx| {
+                bar.set_workspace_chip(
+                    Some("1个标签页".into()),
+                    vec![
+                        ("default".into(), "1个标签页".into()),
+                        ("long".into(), long_label.into()),
+                    ],
+                    Some("default".into()),
+                    Some(Rc::new(|_group_id, _window, _cx| {})),
+                    cx,
+                );
+            });
+            bar
+        });
+        let title_bar = cx.update(|cx| {
+            cx.new(|cx| {
+                TitleBar::new("workspace-chip-narrow-titlebar").with_tab_bar(bar.clone(), cx)
+            })
+        });
+        // 窗口 900，编辑器占 580，终端主区只剩 320（MAIN_AREA_MIN_WIDTH）。
+        let editor_width = 580.0;
+        let window_width = 900.0;
+        let host = cx.new(|_| EditorShiftHost {
+            title_bar: title_bar.clone(),
+            editor_width: px(editor_width),
+        });
+        let window = cx.open_window(size(px(window_width), px(300.)), {
+            let host = host.clone();
+            move |_, _| EditorShiftRoot { host }
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+
+        let chip = visual.debug_bounds("workspace-chip").expect("胶囊应显示");
+        visual.simulate_click(
+            point(
+                chip.left() + chip.size.width / 2.0,
+                chip.top() + chip.size.height / 2.0,
+            ),
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+        let menu = visual
+            .debug_bounds("workspace-chip-menu")
+            .expect("点击胶囊应弹出菜单");
+        let main_left = px(editor_width);
+        let main_right = px(window_width);
+        let expected_left =
+            chip.left() + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+        assert!(
+            (menu.left() - expected_left).abs() <= px(1.0),
+            "窄主区下菜单首项仍应与胶囊文字左对齐：chip={chip:?}, menu={menu:?}"
+        );
+        assert!(
+            menu.left() >= main_left,
+            "菜单不得越过编辑器/终端分栏：main_left={main_left:?}, menu={menu:?}"
+        );
+        assert!(
+            menu.right() <= main_right - px(WORKSPACE_CHIP_MENU_EDGE_MARGIN_PX) + px(1.0),
+            "菜单右缘应留在终端主区内：menu={menu:?}, main_right={main_right:?}"
+        );
+        assert!(
+            menu.size.width <= px(320.0),
+            "长菜单应被压到终端主区可用宽度内，而不是按 500px 顶进编辑器：menu={menu:?}"
+        );
+
+        // 编辑器收起：主区恢复 900 宽，菜单应随布局重新展开且保持对齐。
+        host.update(cx, |host, cx| {
+            host.editor_width = px(0.0);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let chip_wide = visual.debug_bounds("workspace-chip").unwrap();
+        let menu_wide = visual
+            .debug_bounds("workspace-chip-menu")
+            .expect("编辑器收起后菜单仍在");
+        assert!(
+            menu_wide.size.width > menu.size.width,
+            "主区变宽后菜单应重新展开：before={menu:?}, after={menu_wide:?}"
+        );
+        let expected_left = chip_wide.left()
+            + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+        assert!(
+            (menu_wide.left() - expected_left).abs() <= px(1.0),
+            "主区变宽后菜单仍应与胶囊文字左对齐：chip={chip_wide:?}, menu={menu_wide:?}"
         );
     }
 

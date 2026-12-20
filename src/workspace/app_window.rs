@@ -127,6 +127,111 @@ impl FileTreeEditorStates {
     }
 }
 
+const TITLE_BAR_EXTRA_PAD_MACOS: f32 = 116.0;
+const TITLE_BAR_EXTRA_PAD_MACOS_FS: f32 = 40.0;
+const TITLE_BAR_EXTRA_PAD_WIN: f32 = 44.0;
+const TITLE_BAR_EDITOR_ANIM_MS: u64 = 120;
+const SIDEBAR_ENTER_MS: u64 = 300;
+const SIDEBAR_EXIT_MS: u64 = 250;
+
+/// 编辑器为空且侧边栏关闭时，标题栏为交通灯 + 侧边栏开关预留的左侧宽度。
+fn title_bar_closed_pad(fullscreen: bool) -> f32 {
+    if cfg!(target_os = "macos") {
+        if fullscreen {
+            TITLE_BAR_EXTRA_PAD_MACOS_FS
+        } else {
+            TITLE_BAR_EXTRA_PAD_MACOS
+        }
+    } else {
+        TITLE_BAR_EXTRA_PAD_WIN
+    }
+}
+
+/// 决定标题栏额外左内边距的三个状态维度（变化即需重新对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TitlePadContext {
+    editor_empty: bool,
+    sidebar_visible: bool,
+    fullscreen: bool,
+}
+
+/// 标题栏额外左内边距的动画状态。
+///
+/// 正常翻转（编辑器开合、侧边栏显隐）用对应时长的动画从上一帧实际
+/// padding 滑向新目标；但有些路径会改变目标却不 bump 开合纪元——例如
+/// 切标签页组/文件树时 `save_to_file_tree_state` 清空编辑器或恢复文件
+/// （`suppress_open_animation`），以及全屏切换改变预留常量。这类变化
+/// 若沿用旧动画终点，标题栏 padding 会永久停在旧值（胶囊被压在交通灯
+/// 下，或编辑器打开后胶囊仍多缩进一段）。所以按上下文快照识别突变并
+/// 瞬时对齐。
+#[derive(Debug)]
+struct TitlePad {
+    epoch: u32,
+    start: f32,
+    end: f32,
+    ms: u64,
+    last_context: Option<TitlePadContext>,
+}
+
+impl TitlePad {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            start: 0.0,
+            end: 0.0,
+            ms: 0,
+            last_context: None,
+        }
+    }
+
+    /// 某上下文下标题栏应有的额外 padding。
+    fn target_for(context: TitlePadContext) -> f32 {
+        if context.editor_empty && !context.sidebar_visible {
+            title_bar_closed_pad(context.fullscreen)
+        } else {
+            0.0
+        }
+    }
+
+    /// 同步一帧并返回该帧的目标 padding。
+    fn sync(
+        &mut self,
+        editor_flipped: bool,
+        sidebar_flipped: bool,
+        pad_snap: bool,
+        context: TitlePadContext,
+        editor_ms: u64,
+        sidebar_ms: u64,
+    ) -> f32 {
+        let target = Self::target_for(context);
+        let previous = self.last_context;
+        let context_changed = previous != Some(context);
+        self.last_context = Some(context);
+        let previous_pad = previous.map(Self::target_for).unwrap_or(target);
+        if editor_flipped {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.start = previous_pad;
+            self.end = target;
+            self.ms = editor_ms;
+        } else if sidebar_flipped {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.start = previous_pad;
+            self.end = target;
+            self.ms = sidebar_ms;
+        } else if pad_snap || context_changed {
+            self.start = target;
+            self.end = target;
+            self.ms = 0;
+        }
+        target
+    }
+
+    /// 是否需要播放插值动画（无变化/已瞬时对齐时走静态分支）。
+    fn is_animating(&self) -> bool {
+        self.epoch != 0 && self.start != self.end
+    }
+}
+
 /// Root component that contains title bar, sidebar and workspace
 struct TabGroupWorkspace {
     id: String,
@@ -169,11 +274,9 @@ pub struct AppWindow {
     /// 表示"这次不更新尺寸"，而不是"把尺寸清空"。
     pending_window_size: Option<(f32, f32)>,
     _sidebar_subscription: Option<Subscription>,
-    /// 标题栏 padding 动画状态：侧边栏 + 编辑器共同驱动（render_main_area 内检测翻转后更新）
-    title_pad_epoch: u32,
-    title_pad_start: f32,
-    title_pad_end: f32,
-    title_pad_ms: u64,
+    /// 标题栏左侧预留 padding 的动画状态：侧边栏 + 编辑器 + 全屏切换共同驱动。
+    /// 由 [`TitlePad`] 统一维护，避免恢复/切组等不换纪元的路径停在旧值。
+    title_pad: TitlePad,
     last_sidebar_epoch: u32,
     /// 上帧侧边栏宽度：拖拽右边缘时宽度连续变化但不换 epoch，用它算增量
     /// 并让编辑器按比例分摊（显隐动画期间宽度不变，不会误触发）。
@@ -244,10 +347,7 @@ impl AppWindow {
             pending_save_task: None,
             pending_window_size: None,
             _sidebar_subscription: Some(wired.subscription),
-            title_pad_epoch: 0,
-            title_pad_start: 0.0,
-            title_pad_end: 0.0,
-            title_pad_ms: 0,
+            title_pad: TitlePad::new(),
             last_sidebar_epoch: 0,
             last_sidebar_width: 0.0,
             last_editor_epoch: 0,
@@ -286,9 +386,9 @@ impl AppWindow {
             bell.bind_workspace(workspace_weak, cx);
             bell
         });
-        let title_bar = cx.new(|_cx| {
+        let title_bar = cx.new(|cx| {
             TitleBar::new("title-bar")
-                .with_tab_bar(tab_bar)
+                .with_tab_bar(tab_bar, cx)
                 .with_trailing(transfer_bell.clone())
         });
 
@@ -1587,13 +1687,6 @@ impl AppWindow {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        const TITLE_BAR_EXTRA_PAD_MACOS: f32 = 116.0;
-        const TITLE_BAR_EXTRA_PAD_MACOS_FS: f32 = 40.0;
-        const TITLE_BAR_EXTRA_PAD_WIN: f32 = 44.0;
-        const SIDEBAR_ENTER_MS: u64 = 300;
-        const SIDEBAR_EXIT_MS: u64 = 250;
-        const EDITOR_ANIM_MS: u64 = 120;
-
         let is_fullscreen = window.is_fullscreen();
 
         // 全屏切换会改变 closed pad 的目标值；重置 tab 栏 pad 动画纪元，
@@ -1621,29 +1714,6 @@ impl AppWindow {
             )
         };
 
-        // 编辑器打开时，由 TitleBar 内部 left_padding 控制 3px 间距，
-        // 外层无需额外偏移；编辑器关闭时才需要外层 padding 为交通灯+toggle预留空间。
-        let needs_traffic_pad = cfg!(target_os = "macos") && !is_fullscreen;
-        let compact_pad = if cfg!(target_os = "macos") {
-            TITLE_BAR_EXTRA_PAD_MACOS_FS
-        } else {
-            TITLE_BAR_EXTRA_PAD_WIN
-        };
-        // 编辑器为空时的标题栏预留宽度（平台/全屏相关常量，不随编辑器状态变化）
-        let closed_pad = if needs_traffic_pad {
-            TITLE_BAR_EXTRA_PAD_MACOS
-        } else {
-            compact_pad
-        };
-        // 最终目标：编辑器打开或侧边栏可见时为 0，否则为 closed_pad
-        let pad_target = if editor_is_empty && !is_visible {
-            closed_pad
-        } else {
-            0.0
-        };
-
-        // 检测动画触发源：编辑器展开/收起（150ms）或侧边栏显隐（300/250ms）。
-        // 两个源共用一个动画元素（key = title_pad_epoch），翻转时从「上一目标」滑向「新目标」。
         // 编辑器的 tab 栏左内边距同步驱动：侧边栏显隐时与侧边栏宽度动画同时长/同缓动，
         // 保证 tab 标签随编辑器整体平滑移动而不是先瞬时弹开再滑回。
         // 打开态与标签栏顶部留白一致（2px），左右边界不再比上下更宽。
@@ -1673,17 +1743,28 @@ impl AppWindow {
         let editor_flipped = editor_epoch != self.last_editor_epoch;
         let sidebar_flipped = sidebar_epoch != self.last_sidebar_epoch;
 
+        // 标题栏左内边距（交通灯 + 侧边栏开关占位）：编辑器打开或侧边栏
+        // 可见时为 0，否则为平台/全屏相关的 closed pad。上下文或快照请求
+        // 变化但无正常翻转时瞬时对齐，不让旧动画终点残留。
+        let pad_target = self.title_pad.sync(
+            editor_flipped,
+            sidebar_flipped,
+            pad_snap,
+            TitlePadContext {
+                editor_empty: editor_is_empty,
+                sidebar_visible: is_visible,
+                fullscreen: is_fullscreen,
+            },
+            TITLE_BAR_EDITOR_ANIM_MS,
+            if is_visible {
+                SIDEBAR_ENTER_MS
+            } else {
+                SIDEBAR_EXIT_MS
+            },
+        );
+
         if editor_flipped {
             self.last_editor_epoch = editor_epoch;
-            self.title_pad_epoch = self.title_pad_epoch.wrapping_add(1);
-            // 编辑器翻转前的目标：打开侧恒为 0；空侧取决于侧边栏是否可见
-            self.title_pad_start = if editor_is_empty || is_visible {
-                0.0
-            } else {
-                closed_pad
-            };
-            self.title_pad_end = pad_target;
-            self.title_pad_ms = EDITOR_ANIM_MS;
             // 编辑器展开/收起时 tab 栏处于裁剪渐显/渐隐中，pad 瞬时应用即可
             if !editor_is_empty {
                 self.editor.update(cx, |editor, cx| {
@@ -1692,20 +1773,8 @@ impl AppWindow {
             }
         } else if sidebar_flipped {
             self.last_sidebar_epoch = sidebar_epoch;
-            self.title_pad_epoch = self.title_pad_epoch.wrapping_add(1);
             // 翻转前侧边栏处于相反可见状态
             let before_visible = !is_visible;
-            self.title_pad_start = if editor_is_empty && !before_visible {
-                closed_pad
-            } else {
-                0.0
-            };
-            self.title_pad_end = pad_target;
-            self.title_pad_ms = if is_visible {
-                SIDEBAR_ENTER_MS
-            } else {
-                SIDEBAR_EXIT_MS
-            };
             // tab 栏 pad 与侧边栏动画同步：从翻转前的 pad 滑向目标 pad
             if !editor_is_empty {
                 let before = if before_visible {
@@ -1777,15 +1846,15 @@ impl AppWindow {
             }
         });
 
-        // 初始状态（title_pad_epoch == 0）直接应用最终 padding，避免启动时出现不必要的展开动画
-        let animated_title_bar: gpui::AnyElement = if self.title_pad_epoch == 0 {
+        // 无动画时直接应用最终 padding，避免启动/恢复时出现无谓的展开动画
+        let animated_title_bar: gpui::AnyElement = if !self.title_pad.is_animating() {
             div()
                 .child(self.title_bar.clone())
                 .pl(px(pad_target))
                 .into_any_element()
         } else {
-            let (start, end, ms) = (self.title_pad_start, self.title_pad_end, self.title_pad_ms);
-            let epoch = self.title_pad_epoch;
+            let (start, end, ms) = (self.title_pad.start, self.title_pad.end, self.title_pad.ms);
+            let epoch = self.title_pad.epoch;
             div()
                 .child(self.title_bar.clone())
                 .with_animation(
@@ -2014,5 +2083,104 @@ impl Render for AppWindow {
         }
 
         client_side_decorations(root, window, cx)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closed_context() -> TitlePadContext {
+        TitlePadContext {
+            editor_empty: true,
+            sidebar_visible: false,
+            fullscreen: false,
+        }
+    }
+
+    fn opened_context() -> TitlePadContext {
+        TitlePadContext {
+            editor_empty: false,
+            ..closed_context()
+        }
+    }
+
+    #[test]
+    fn title_pad_initial_closed_state_is_static() {
+        let mut pad = TitlePad::new();
+        let target = pad.sync(false, false, false, closed_context(), 120, 300);
+        assert_eq!(target, title_bar_closed_pad(false));
+        assert!(!pad.is_animating());
+    }
+
+    #[test]
+    fn title_pad_editor_flip_animates_from_previous_pad() {
+        let mut pad = TitlePad::new();
+        let closed = title_bar_closed_pad(false);
+        pad.sync(false, false, false, closed_context(), 120, 300);
+        let target = pad.sync(true, false, false, opened_context(), 120, 300);
+        assert_eq!(target, 0.0);
+        assert!(pad.is_animating());
+        assert_eq!((pad.start, pad.end, pad.ms), (closed, 0.0, 120));
+    }
+
+    #[test]
+    fn title_pad_sidebar_flip_uses_sidebar_duration() {
+        let mut pad = TitlePad::new();
+        let closed = title_bar_closed_pad(false);
+        pad.sync(false, false, false, closed_context(), 120, 300);
+        let visible = TitlePadContext {
+            sidebar_visible: true,
+            ..closed_context()
+        };
+        let target = pad.sync(false, true, false, visible, 120, 300);
+        assert_eq!(target, 0.0);
+        assert!(pad.is_animating());
+        assert_eq!((pad.start, pad.end, pad.ms), (closed, 0.0, 300));
+    }
+
+    /// 回归：切标签页组/文件树会清空编辑器（save_to_file_tree_state ->
+    /// clear）但不 bump open_anim_epoch。若标题栏 padding 仍停在编辑器打开
+    /// 时的动画终点 0，编辑器消失后主区铺满窗口，胶囊就会压到交通灯下面。
+    #[test]
+    fn title_pad_snaps_when_editor_clears_without_epoch_bump() {
+        let mut pad = TitlePad::new();
+        let closed = title_bar_closed_pad(false);
+        pad.sync(false, false, false, closed_context(), 120, 300);
+        pad.sync(true, false, false, opened_context(), 120, 300);
+        assert!(pad.is_animating());
+
+        // 清空编辑器：上下文回到 closed，但没有 editor_flipped。
+        let target = pad.sync(false, false, false, closed_context(), 120, 300);
+        assert_eq!(target, closed);
+        assert!(!pad.is_animating());
+        assert_eq!((pad.start, pad.end), (closed, closed));
+    }
+
+    /// 回归：恢复/切回带文件的标签页组时编辑器重新出现，但不 bump 开合
+    /// 纪元；标题栏 padding 必须瞬时归零，不能残留 116 的额外缩进。
+    #[test]
+    fn title_pad_snaps_when_editor_restores_without_epoch_bump() {
+        let mut pad = TitlePad::new();
+        pad.sync(false, false, false, closed_context(), 120, 300);
+        let target = pad.sync(false, false, true, opened_context(), 120, 300);
+        assert_eq!(target, 0.0);
+        assert!(!pad.is_animating());
+        assert_eq!((pad.start, pad.end), (0.0, 0.0));
+    }
+
+    #[test]
+    fn title_pad_snaps_on_fullscreen_change_without_epoch_bump() {
+        let mut pad = TitlePad::new();
+        pad.sync(false, false, false, closed_context(), 120, 300);
+        let fullscreen = TitlePadContext {
+            fullscreen: true,
+            ..closed_context()
+        };
+        let target = pad.sync(false, false, false, fullscreen, 120, 300);
+        assert_eq!(target, title_bar_closed_pad(true));
+        assert!(!pad.is_animating());
+        assert_eq!((pad.start, pad.end), (target, target));
     }
 }

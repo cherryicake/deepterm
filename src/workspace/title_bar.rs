@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyView, Context, Decorations, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, ParentElement, Pixels, Render, TitlebarOptions, Window, WindowControlArea, div,
-    px,
+    MouseMoveEvent, ParentElement, Pixels, Render, Subscription, TitlebarOptions, Window,
+    WindowControlArea, div, px,
 };
 
 use super::tab_bar::{NewTabCallback, TabBar};
@@ -41,6 +41,9 @@ pub struct TitleBar {
     id: ElementId,
     last_click_time: Option<Instant>,
     tab_bar: Option<Entity<TabBar>>,
+    /// 监听 `TabBar` 通知：胶囊菜单开关/选中态变化时要重渲染标题栏里的
+    /// 浮层（菜单元素由标题栏渲染在覆盖终端主区的 relative 容器里）。
+    _tab_bar_subscription: Option<Subscription>,
     /// 用于跟踪是否应该移动窗口（macOS 手动拖拽实现）
     should_move: bool,
     /// trailing 插槽：挂在拖拽区与窗口控制按钮之间的业务视图
@@ -58,6 +61,7 @@ impl TitleBar {
             id: id.into(),
             last_click_time: None,
             tab_bar: None,
+            _tab_bar_subscription: None,
             should_move: false,
             trailing: None,
             left_padding: TITLE_BAR_LEFT_PADDING,
@@ -76,7 +80,8 @@ impl TitleBar {
     }
 
     /// Create a new TitleBar with a TabBar.
-    pub fn with_tab_bar(mut self, tab_bar: Entity<TabBar>) -> Self {
+    pub fn with_tab_bar(mut self, tab_bar: Entity<TabBar>, cx: &mut Context<Self>) -> Self {
+        self._tab_bar_subscription = Some(cx.observe(&tab_bar, |_, _, cx| cx.notify()));
         self.tab_bar = Some(tab_bar);
         self
     }
@@ -89,7 +94,9 @@ impl TitleBar {
 
     /// 切换 TitleBar 绑定的工作区（更新 TabBar 引用）。
     pub fn set_workspace(&mut self, workspace: Entity<Workspace>, cx: &mut Context<Self>) {
-        self.tab_bar = Some(workspace.read(cx).tab_bar.clone());
+        let tab_bar = workspace.read(cx).tab_bar.clone();
+        self._tab_bar_subscription = Some(cx.observe(&tab_bar, |_, _, cx| cx.notify()));
+        self.tab_bar = Some(tab_bar);
         cx.notify();
     }
 
@@ -200,6 +207,12 @@ impl Render for TitleBar {
             .tab_bar
             .as_ref()
             .and_then(|bar| bar.read(cx).new_tab_callback());
+        // 胶囊菜单浮层：由标题栏渲染在下面那个 left 与胶囊左缘重合、
+        // 宽度覆盖终端主区的 relative 容器里。
+        let chip_menu = self
+            .tab_bar
+            .as_ref()
+            .and_then(|bar| bar.read(cx).render_workspace_chip_menu());
 
         // TabBar 自行管理标签溢出滚动（overflow_x_scroll + ScrollHandle），
         // 外部无需感知可用宽度或溢出状态
@@ -211,90 +224,106 @@ impl Render for TitleBar {
             .flex_row()
             .items_center()
             .h(TITLE_BAR_HEIGHT)
-            .pl(self.left_padding)
             // island：标题栏与窗口 frame 同色，不是卡片的一部分。
             .bg(cx.theme().island_frame_background())
-            // TabBar (如果有) - 阻止事件冒泡以防止触发窗口拖拽
-            .when_some(self.tab_bar.clone(), |this, tab_bar| {
-                this.child(
-                    div()
-                        .flex_shrink(1.0)
-                        .min_w_0() // 允许收缩到 0 宽度
-                        .max_w_full()
-                        // 阻止 TabBar 区域的鼠标事件冒泡到 TitleBar，防止触发窗口拖拽
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, _, cx| {
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(tab_bar),
-                )
-            })
-            // 可拖拽区域容器 - 只有空白区域可以拖拽窗口
+            // 左侧内边距用固定占位块而不是 `.pl()`：后面的 relative 容器
+            // 左缘正好落在终端 TabBar 起点（胶囊左缘），宽度一路延伸到
+            // trailing / 新建按钮之前。胶囊菜单以它为 absolute 包含块，
+            // 移动时由布局逐帧跟随，溢出时按终端主区宽度收缩而不是按窗口
+            // 边界贴边跨进编辑器分栏。
+            .child(div().w(self.left_padding).h_full().flex_none())
             .child(
                 div()
-                    .flex()
-                    .h_full()
+                    .relative()
                     .flex_1()
-                    // Windows/Linux: 使用 window_control_area
-                    // macOS: 不使用 window_control_area，改用 GPUI 手动事件处理
-                    .when(!is_macos && !is_web, |this| {
-                        this.window_control_area(WindowControlArea::Drag)
-                    })
-                    // Right-click context menu on Linux
-                    .when(is_linux && is_client_decorated && !is_web, |this| {
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    // TabBar (如果有) - 阻止事件冒泡以防止触发窗口拖拽
+                    .when_some(self.tab_bar.clone(), |this, tab_bar| {
                         this.child(
                             div()
-                                .top_0()
-                                .left_0()
-                                .absolute()
-                                .size_full()
-                                .h_full()
-                                .on_mouse_down(MouseButton::Right, move |ev, window, _| {
-                                    window.show_window_menu(ev.position)
-                                }),
+                                .flex_shrink(1.0)
+                                .min_w_0() // 允许收缩到 0 宽度
+                                .max_w_full()
+                                // 阻止 TabBar 区域的鼠标事件冒泡到 TitleBar，防止触发窗口拖拽
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(tab_bar),
                         )
                     })
-                    // macOS: 手动实现窗口拖拽（移动后才触发），双击缩放
-                    .when(is_macos, |this| {
-                        this.on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, _| {
-                                this.should_move = false;
+                    .when_some(chip_menu, |this, menu| this.child(menu))
+                    // 可拖拽区域容器 - 只有空白区域可以拖拽窗口
+                    .child(
+                        div()
+                            .flex()
+                            .h_full()
+                            .flex_1()
+                            // Windows/Linux: 使用 window_control_area
+                            // macOS: 不使用 window_control_area，改用 GPUI 手动事件处理
+                            .when(!is_macos && !is_web, |this| {
+                                this.window_control_area(WindowControlArea::Drag)
+                            })
+                            // Right-click context menu on Linux
+                            .when(is_linux && is_client_decorated && !is_web, |this| {
+                                this.child(
+                                    div()
+                                        .top_0()
+                                        .left_0()
+                                        .absolute()
+                                        .size_full()
+                                        .h_full()
+                                        .on_mouse_down(MouseButton::Right, move |ev, window, _| {
+                                            window.show_window_menu(ev.position)
+                                        }),
+                                )
+                            })
+                            // macOS: 手动实现窗口拖拽（移动后才触发），双击缩放
+                            .when(is_macos, |this| {
+                                this.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, _| {
+                                        this.should_move = false;
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, _| {
+                                        this.handle_macos_press(window);
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, window, _| {
+                                        // 按下的按钮已不在按压状态（例如按下后在
+                                        // 标题栏外释放、或干脆没按下）时，清除可能
+                                        // 卡住的拖拽标记，避免回到标题栏误触发拖拽。
+                                        if event.pressed_button.is_none() {
+                                            this.should_move = false;
+                                            return;
+                                        }
+                                        if this.should_move {
+                                            this.should_move = false;
+                                            window.start_window_move();
+                                        }
+                                    },
+                                ))
+                            })
+                            // Windows/Linux: 双击最大化/恢复，单击拖拽
+                            .when(!is_macos && !is_web, |this| {
+                                this.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, _| {
+                                        this.handle_title_click(window);
+                                    }),
+                                )
                             }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, _| {
-                                this.handle_macos_press(window);
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(
-                            |this, event: &MouseMoveEvent, window, _| {
-                                // 按下的按钮已不在按压状态（例如按下后在
-                                // 标题栏外释放、或干脆没按下）时，清除可能
-                                // 卡住的拖拽标记，避免回到标题栏误触发拖拽。
-                                if event.pressed_button.is_none() {
-                                    this.should_move = false;
-                                    return;
-                                }
-                                if this.should_move {
-                                    this.should_move = false;
-                                    window.start_window_move();
-                                }
-                            },
-                        ))
-                    })
-                    // Windows/Linux: 双击最大化/恢复，单击拖拽
-                    .when(!is_macos && !is_web, |this| {
-                        this.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, _| {
-                                this.handle_title_click(window);
-                            }),
-                        )
-                    }),
+                    ),
             )
             // trailing 插槽：业务视图（如传输任务铃铛）
             .when_some(self.trailing.clone(), |this, trailing| this.child(trailing))
@@ -422,7 +451,7 @@ mod tests {
             });
         });
         let title_bar = cx.update(|cx| {
-            cx.new(|_| TitleBar::new("titlebar-new-tab-test").with_tab_bar(bar.clone()))
+            cx.new(|cx| TitleBar::new("titlebar-new-tab-test").with_tab_bar(bar.clone(), cx))
         });
         let window = cx.open_window(gpui::size(px(600.0), px(44.0)), {
             let title_bar = title_bar.clone();
