@@ -402,7 +402,7 @@ pub mod transport {
 
 #[cfg(windows)]
 pub mod transport {
-    pub use super::windows::{Listener, Stream};
+    pub use super::windows::{Listener, PIPE_PREFIX, Stream};
 
     pub fn connect(path: &std::path::Path) -> std::io::Result<Stream> {
         Stream::connect(&address(path))

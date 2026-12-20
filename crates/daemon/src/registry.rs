@@ -296,6 +296,8 @@ impl Registry {
             working_directory: request.cwd.clone(),
             env: request.env.clone(),
             drain_on_exit: false,
+            #[cfg(target_os = "windows")]
+            escape_args: false,
         };
 
         let pty = tty::new(&options, size, 0).map_err(|e| format!("无法创建 PTY: {e}"))?;
@@ -357,7 +359,10 @@ impl Registry {
             kitty_limit > 0,
             // shell 自己的进程组：`tcgetpgrp` 与它比对才能区分
             // "前台是 shell" 和 "前台是 opencode"。
+            #[cfg(unix)]
             Some(pty.child().id() as i32),
+            #[cfg(not(unix))]
+            None,
             Some(poller.clone()),
             geometry,
         ));
@@ -659,31 +664,55 @@ fn run_terminal(
                     if event.is_interrupt() || !event.readable {
                         continue;
                     }
-                    match pty.reader().read(&mut buf) {
-                        Ok(0) => break 'outer,
-                        Ok(n) => {
-                            // 扫描在前、广播在后。扫描期间攒下的探测应答是否
-                            // 作废，取决于这块字节有没有真的送到挂接者手里：
-                            // 送到了它会自己答（否则同一问两答，grok 会把多
-                            // 出来那份的载荷塞进输入框）；没送到就必须由我们
-                            // 答，否则程序等到超时、把终端判成不支持。
-                            let mark = replies.mark();
-                            let delivered = feed_output(
-                                &buf[..n],
-                                &mut processor,
-                                &mut kitty,
-                                &mut apc_pending,
-                                &term,
-                                &handle,
-                            );
-                            if delivered {
-                                replies.discard_since(mark);
+                    // 必须把当前可读的数据一次读干净，直到 WouldBlock / 空：
+                    // Windows 的 alacritty UnblockedReader 只有在一次读到空时
+                    // 才会把 reader waker 注册到 piper，否则后续输出不会唤醒
+                    // poller（表现：只读到开头几字节，之后屏幕永远不动）。
+                    // 同时 Windows 上“暂无数据”返回 Ok(0) 而不是 WouldBlock，
+                    // 不能当成 EOF（真正的退出由上面的 ChildEvent 触发）。
+                    loop {
+                        match pty.reader().read(&mut buf) {
+                            Ok(0) => {
+                                #[cfg(windows)]
+                                break;
+                                #[cfg(not(windows))]
+                                break 'outer;
                             }
-                            drain_listener_replies(&listener_rx, delivered, &mut pending_write);
+                            Ok(n) => {
+                                // 扫描在前、广播在后。扫描期间攒下的探测应答是否
+                                // 作废，取决于这块字节有没有真的送到挂接者手里：
+                                // 送到了它会自己答（否则同一问两答，grok 会把多
+                                // 出来那份的载荷塞进输入框）；没送到就必须由我们
+                                // 答，否则程序等到超时、把终端判成不支持。
+                                let mark = replies.mark();
+                                let delivered = feed_output(
+                                    &buf[..n],
+                                    &mut processor,
+                                    &mut kitty,
+                                    &mut apc_pending,
+                                    &term,
+                                    &handle,
+                                );
+                                if delivered {
+                                    replies.discard_since(mark);
+                                }
+                                drain_listener_replies(
+                                    &listener_rx,
+                                    delivered,
+                                    &mut pending_write,
+                                );
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(_) => break 'outer,
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(_) => break 'outer,
                     }
                 }
                 _ => {}

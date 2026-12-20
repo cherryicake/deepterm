@@ -390,26 +390,31 @@ fn process_is_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn process_is_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     if pid == 0 {
-        return true;
+        return false;
     }
-    // SAFETY:`OpenProcess` 只请求查询权限，不改变目标进程；成功返回的句柄
-    // 由本函数通过 `CloseHandle` 归还。
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => {
-            let mut code = 0u32;
-            // SAFETY:句柄有效，`code` 是本栈上可写出参。
-            let queried = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
-            // SAFETY:句柄由上面的 OpenProcess 返回，且只关闭一次。
-            let _ = unsafe { CloseHandle(handle) };
-            queried && code == STILL_ACTIVE.0 as u32
+    // SAFETY: `pid` 来自我们自己写的 pid 文件；句柄在下面立刻关闭。
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => handle,
+        Err(e) => {
+            // 拒绝访问说明进程存在，只是不归我们管；保守地当作还活着。
+            // 其它错误（最典型的是 ERROR_INVALID_PARAMETER，即 pid 不存在）
+            // 才算残留。比较的是裸 Win32 码而不是 HRESULT。
+            return (e.code().0 as u32 & 0xFFFF) == ERROR_ACCESS_DENIED.0;
         }
-        Err(_) => true,
-    }
+    };
+
+    let mut code = 0u32;
+    // SAFETY:句柄由 `OpenProcess` 返回且有效；`code` 是有效出参。
+    let alive = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok()
+        && code == STILL_ACTIVE.0 as u32;
+    // SAFETY:句柄只在这里关闭一次。
+    let _ = unsafe { CloseHandle(handle) };
+    alive
 }
 
 #[cfg(not(any(unix, windows)))]
