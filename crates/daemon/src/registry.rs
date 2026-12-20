@@ -361,7 +361,9 @@ impl Registry {
             // "前台是 shell" 和 "前台是 opencode"。
             #[cfg(unix)]
             Some(pty.child().id() as i32),
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            pty.child_watcher().pid().map(|pid| pid.get() as i32),
+            #[cfg(not(any(unix, windows)))]
             None,
             Some(poller.clone()),
             geometry,
@@ -774,6 +776,7 @@ fn run_terminal(
                 .clone()
                 .unwrap_or_else(|| super::terminal::TerminalMeta {
                     shell: handle.shell_name().map(str::to_owned),
+                    pid: handle.shell_pid(),
                     ..Default::default()
                 });
             let hook = agent_state

@@ -488,6 +488,13 @@ pub struct TerminalMeta {
     /// 终端当前工作目录（OSC 7 / OSC 1337;CurrentDir）。
     #[serde(default)]
     pub cwd: Option<String>,
+    /// shell 进程的 PID。
+    ///
+    /// 挂接式终端的 PTY 在 holder 里，GUI 侧 `Terminal::child_process_id`
+    /// 默认为 `None`；没有它就查不到 shell 的实时 cwd（Windows 的 PowerShell
+    /// / cmd 不报 OSC 7，只能读进程 PEB）。把 PID 随 Meta 带给客户端。
+    #[serde(default)]
+    pub pid: Option<u32>,
     /// 前台进程名（`None` = 前台就是 shell）。
     #[serde(default)]
     pub foreground: Option<String>,
@@ -729,6 +736,7 @@ pub fn probe_terminal_meta(
     if handle.shell_pgid() == Some(pgid) {
         return Some(TerminalMeta {
             shell: handle.shell_name().map(str::to_owned),
+            pid: handle.shell_pid(),
             ..Default::default()
         });
     }
@@ -749,6 +757,7 @@ pub fn probe_terminal_meta(
     Some(TerminalMeta {
         foreground,
         shell: handle.shell_name().map(str::to_owned),
+        pid: handle.shell_pid(),
         argv: Some(argv),
         agent,
         agent_session: None,
@@ -759,9 +768,13 @@ pub fn probe_terminal_meta(
 #[cfg(not(unix))]
 pub fn probe_terminal_meta(
     _master_fd: Option<i32>,
-    _handle: &TerminalHandle,
+    handle: &TerminalHandle,
 ) -> Option<TerminalMeta> {
-    None
+    Some(TerminalMeta {
+        shell: handle.shell_name().map(str::to_owned),
+        pid: handle.shell_pid(),
+        ..Default::default()
+    })
 }
 
 /// 把 VT 的可见区渲染成 ANSI 重绘序列，供新挂接的客户端重建画面。
@@ -1374,6 +1387,14 @@ impl TerminalHandle {
     /// shell 自己的进程组 id（见 [`Self::shell_pgid`]）。
     pub fn shell_pgid(&self) -> Option<i32> {
         self.shell_pgid
+    }
+
+    /// shell 进程的 PID。Unix 上子进程是会话 leader，pgid 即 PID；
+    /// Windows 上 `shell_pgid` 字段存的就是 shell PID。
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.shell_pgid
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
     }
 
     /// 这条终端启动时的 shell 程序名（`zsh` / `bash`）。

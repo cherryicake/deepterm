@@ -2342,6 +2342,9 @@ impl TerminalView {
         match event {
             TerminalEvent::TitleChanged => {
                 self.update_title(cx);
+                // 挂接式本地终端拿到守护进程报来的 shell PID 后立刻刷新一次
+                // 进程 cwd，让文件树跟上当前目录（PowerShell/cmd 不报 OSC 7）。
+                self.local_process_cwd(cx);
             }
             TerminalEvent::Wakeup | TerminalEvent::SelectionsChanged => {
                 if source != TerminalEventSource::Local

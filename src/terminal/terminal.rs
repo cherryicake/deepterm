@@ -3036,13 +3036,21 @@ impl Terminal {
         } else {
             false
         };
+        let pid_changed = if let Some(pid) = meta.pid
+            && self.child_process_id != Some(pid)
+        {
+            self.child_process_id = Some(pid);
+            true
+        } else {
+            false
+        };
         if let Some(cwd) = meta.cwd.clone() {
             if self.reported_working_directory.as_deref() != Some(cwd.as_str()) {
                 self.reported_working_directory = Some(cwd.clone());
                 cx.emit(Event::WorkingDirectoryChanged(cwd));
             }
         }
-        if title_changed {
+        if title_changed || pid_changed {
             cx.emit(Event::TitleChanged);
         }
 
