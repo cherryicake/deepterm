@@ -144,6 +144,25 @@ set_plist_string "NSDownloadsFolderUsageDescription" \
 # does not replace the core's independently bound identifier.
 codesign --force --sign - "${PROJECT_DIR}/${APP_BUNDLE}"
 
+# 把完整组装并签好名的 app 同步回 cargo-bundle 的产物目录。
+# cargo-bundle 只能产出不含嵌套守护进程的半成品；若这里不同步，
+# target/release/bundle/osx/DeepTerm.app 会一直缺 DeepTerm Core.app /
+# DeepHolder.app，从该路径安装后启动会报「守护进程不可用」。
+echo "Syncing complete app bundle to ${BUNDLE_DIR}/${APP_BUNDLE}..."
+rm -rf "${BUNDLE_DIR}/${APP_BUNDLE}"
+ditto "${PROJECT_DIR}/${APP_BUNDLE}" "${BUNDLE_DIR}/${APP_BUNDLE}"
+
+# 发版前自检：嵌套守护进程必须存在可执行，外层 app 签名必须完整有效。
+for nested_bin in \
+    "${BUNDLE_DIR}/${APP_BUNDLE}/Contents/Resources/DeepTerm Core.app/Contents/MacOS/deepcore" \
+    "${BUNDLE_DIR}/${APP_BUNDLE}/Contents/Resources/DeepHolder.app/Contents/MacOS/deepholder"; do
+    if [ ! -x "${nested_bin}" ]; then
+        echo -e "${RED}Error: nested daemon missing or not executable: ${nested_bin}${NC}"
+        exit 1
+    fi
+done
+codesign --verify --deep --strict "${BUNDLE_DIR}/${APP_BUNDLE}"
+
 # Create DMG using create-dmg if available, otherwise use hdiutil
 if command -v create-dmg &> /dev/null; then
     echo -e "${GREEN}Creating DMG with create-dmg...${NC}"
