@@ -4,10 +4,11 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Action, Animation, AnimationExt as _, AnyElement, App, Background, Bounds, BoxShadow, Context,
-    DismissEvent, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, IntoElement, MouseButton,
-    Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Subscription, TextRun, TextStyle,
-    Transformation, Window, actions, div, ease_in_out, ease_out_quint, linear_color_stop,
-    linear_gradient, percentage, point, px, rgb, svg,
+    DismissEvent, DispatchPhase, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, TextRun, TextStyle, Transformation, Window, actions, canvas, div,
+    ease_in_out, ease_out_quint, linear_color_stop, linear_gradient, percentage, point, px, rgb,
+    svg,
 };
 
 use crate::agent::{AgentStatus, CLIAgent};
@@ -60,6 +61,24 @@ struct TabReorderPreview {
     insert_slot: usize,
 }
 
+/// 编辑器标签栏的水平拖拽状态。
+///
+/// 编辑器标签不走 GPUI 的 `on_drag`：那条路径会在窗口坐标里生成一枚跟随光标
+/// 的预览，指针离开标签栏后还能继续拖动，看起来就是把标签「拖出来」。这里只
+/// 记录按下时的水平位置，拖拽与落位都只看 x，纵向移动被完全忽略，标签也就
+/// 不可能被带出标签栏。
+#[derive(Clone, Debug, PartialEq)]
+struct EditorTabDrag {
+    tab_id: SharedString,
+    from_index: usize,
+    /// 左键按下时的窗口 x，用来判断是否越过水平拖拽阈值。
+    press_x: Pixels,
+    /// 最近一次鼠标移动的窗口 x，用来让被拖标签只在水平方向跟手。
+    pointer_x: Pixels,
+    /// 是否已经越过阈值进入拖拽；未越过时仍是一次普通的点击候选。
+    started: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PanelDropPreview {
     insert_index: usize,
@@ -106,6 +125,9 @@ const TAB_REORDER_FALLBACK_WIDTH_PX: f32 = 160.0;
 const TAB_REORDER_DRAGGED_TAB_OPACITY: f32 = 0.0;
 const TAB_DRAG_PREVIEW_MIN_WIDTH_PX: f32 = 48.0;
 const TAB_DRAG_PREVIEW_PADDING_X_PX: f32 = 12.0;
+/// 编辑器标签开始水平重排前必须越过的水平位移（逻辑像素）。
+/// 只比较 x，因此单纯的纵向抖动不会误触发拖拽。
+const EDITOR_TAB_DRAG_THRESHOLD_PX: f32 = 4.0;
 
 // ── 编辑器标签栏（紧凑模式）─────────────────────────────────────────────
 //
@@ -1011,6 +1033,8 @@ pub struct TabBar {
     previous_reorder_preview: Option<TabReorderPreview>,
     /// 重排动画序号
     reorder_animation_epoch: usize,
+    /// 编辑器标签（compact）的水平拖拽候选/状态
+    editor_drag: Option<EditorTabDrag>,
     /// 当前 Panel 拖入 TabBar 的插入预览
     panel_drop_preview: Option<PanelDropPreview>,
     /// 当前悬停的标签 ID
@@ -1078,6 +1102,7 @@ impl TabBar {
             reorder_preview: None,
             previous_reorder_preview: None,
             reorder_animation_epoch: 0,
+            editor_drag: None,
             panel_drop_preview: None,
             context_menu_tab_id: None,
             on_tab_copy_address: None,
@@ -1619,6 +1644,78 @@ impl TabBar {
         self.set_tab_reorder_preview(&dragged, insert_slot, cx);
     }
 
+    /// 编辑器标签左键按下：记录水平拖拽候选。真正开始重排要等水平位移
+    /// 越过 [`EDITOR_TAB_DRAG_THRESHOLD_PX`]。
+    fn begin_editor_tab_drag(&mut self, tab_id: SharedString, from_index: usize, press_x: Pixels) {
+        self.editor_drag = Some(EditorTabDrag {
+            tab_id,
+            from_index,
+            press_x,
+            pointer_x: press_x,
+            started: false,
+        });
+    }
+
+    /// 编辑器标签拖拽中的鼠标移动：只按 x 计算插入位，纵向位移不参与。
+    fn handle_editor_tab_drag_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.editor_drag.as_mut() else {
+            return;
+        };
+        drag.pointer_x = position.x;
+        if !drag.started {
+            if (position.x - drag.press_x).abs() <= px(EDITOR_TAB_DRAG_THRESHOLD_PX) {
+                return;
+            }
+            drag.started = true;
+        }
+        let dragged = DraggedTab {
+            tab_id: drag.tab_id.clone(),
+            from_index: drag.from_index,
+        };
+        let insert_slot = self.tab_insert_slot_for_x(position.x);
+        self.set_tab_reorder_preview(&dragged, insert_slot, cx);
+        // 插入位没变时 set_tab_reorder_preview 不会通知，但浮层仍要随
+        // pointer_x 连续移动，所以拖拽中的每次移动都主动重绘。
+        cx.notify();
+    }
+
+    /// 编辑器标签拖拽结束：按松手时的 x 计算最终插入位并落位。
+    ///
+    /// 返回 `true` 表示确实发生了重排，调用方应吞掉这次 mouse up，避免松手
+    /// 落在某个标签上时又触发一次点击。
+    fn finish_editor_tab_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.editor_drag.take() else {
+            return false;
+        };
+        if !drag.started {
+            return false;
+        }
+
+        let dragged = DraggedTab {
+            tab_id: drag.tab_id,
+            from_index: drag.from_index,
+        };
+        let insert_slot = self.tab_insert_slot_for_x(position.x);
+        let did_reorder = self.apply_tab_reorder(&dragged, insert_slot);
+        self.reset_tab_reorder_preview(cx);
+
+        if did_reorder.is_some() {
+            if let Some(ref callback) = self.on_tab_reorder {
+                callback(dragged, insert_slot, cx);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 取消编辑器标签的拖拽候选/进行中的拖拽，并清掉重排预览。
+    fn cancel_editor_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.editor_drag.take().is_some() {
+            self.reset_tab_reorder_preview(cx);
+        }
+    }
+
     fn handle_panel_drag_move(
         &mut self,
         event: &gpui::DragMoveEvent<DraggedPanel>,
@@ -1763,12 +1860,53 @@ impl TabBar {
         apply_reorder(&mut self.tabs, &dragged_tab.tab_id, insert_slot)
     }
 
+    /// 中点判定：只看窗口横坐标（减去横向滚动偏移），纵向位置不参与。
+    fn tab_insert_slot_for_x(&self, window_x: Pixels) -> usize {
+        let offset = self.scroll_handle.offset();
+        let content_x = window_x - offset.x;
+        insert_slot_for_content_x(content_x, &self.current_tab_bounds())
+    }
+
+    /// 编辑器标签拖拽中，被拖标签水平浮层在标签栏外层容器里的位置与尺寸。
+    ///
+    /// 返回 `(left, top, width, height, from_index)`；`left` 相对标签列表视口
+    /// 左缘（即 `tab-bar-outer` 原点）。纵向永远使用标签原本的 top，指针的 y
+    /// 完全不参与；水平方向被夹在标签列表视口内，所以标签可以跟手滑动，但
+    /// 永远不可能被拖出标签栏。
+    fn editor_drag_overlay_geometry(&self) -> Option<(Pixels, Pixels, Pixels, Pixels, usize)> {
+        let drag = self.editor_drag.as_ref().filter(|drag| drag.started)?;
+        let bounds = *self.current_tab_bounds().get(drag.from_index)?;
+        let viewport = self.tab_list_viewport();
+        if bounds.size.width <= px(0.0)
+            || bounds.size.height <= px(0.0)
+            || viewport.size.width <= px(0.0)
+        {
+            return None;
+        }
+
+        // child_bounds 记录的是未叠加本容器滚动偏移的窗口坐标；滚动条容器
+        // 实际绘制时再平移 offset.x，所以这里要把它加回来才是当前视觉左缘。
+        let scroll_x = self.scroll_handle.offset().x;
+        let natural_left = bounds.left() + scroll_x;
+        let desired_left = natural_left + (drag.pointer_x - drag.press_x);
+        let min_left = viewport.left();
+        let max_left = (viewport.right() - bounds.size.width).max(min_left);
+        let clamped_left = desired_left.clamp(min_left, max_left);
+        let left = clamped_left - viewport.left();
+        let top = bounds.top() - viewport.top();
+        Some((
+            left,
+            top,
+            bounds.size.width,
+            bounds.size.height,
+            drag.from_index,
+        ))
+    }
+
     /// 中点判定：指针位于哪个 tab 中点左侧，就插入到哪个索引之前。
     /// 位置为窗口坐标，需换算到内容坐标后与布局 bounds 比较。
     fn tab_insert_slot_for_position(&self, position: Point<Pixels>) -> usize {
-        let offset = self.scroll_handle.offset();
-        let content_x = position.x - offset.x;
-        insert_slot_for_content_x(content_x, &self.current_tab_bounds())
+        self.tab_insert_slot_for_x(position.x)
     }
 
     fn reorder_preview_has_effect(preview: &TabReorderPreview, tab_count: usize) -> bool {
@@ -1848,7 +1986,6 @@ impl TabBar {
 
     /// 标签列表滚动容器：拖拽/落点处理 + 标签与插入预览子元素
     fn render_tab_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let on_tab_reorder = self.on_tab_reorder.clone();
         let on_panel_drop = self.on_panel_drop.clone();
         let panel_drop_preview = self.panel_drop_preview.clone();
         let theme = cx.theme().ui;
@@ -1897,55 +2034,6 @@ impl TabBar {
             .on_drag_move::<DraggedPanel>(cx.listener(|this, event, _window, cx| {
                 this.handle_panel_drag_move(event, cx);
             }))
-            .on_drag_move::<DraggedTab>(cx.listener(|this, event, _window, cx| {
-                this.handle_tab_drag_move(event, cx);
-            }))
-            // 拖拽重排：由 drag_move 维护的中点插入位直接应用。
-            // 抖动兜底：GPUI 的拖拽启动阈值只有 2px（逻辑像素），在 1x 外接屏上
-            // 等于 2 个物理像素，手部微抖就会把一次点击变成拖拽——on_click 被
-            // 取消，而落点仍在原位、重排又是 no-op，看起来就是“点了没反应”
-            // （还会短暂闪出跟随鼠标的拖拽预览）。此时落点无实际位移，等价于
-            // 一次点击，直接补发 on_tab_click。
-            .on_drop(cx.listener({
-                let on_tab_reorder = on_tab_reorder.clone();
-                let on_tab_click = self.on_tab_click.clone();
-                move |this, dragged: &DraggedTab, window, cx| {
-                    cx.stop_propagation();
-
-                    let insert_slot = this
-                        .reorder_preview
-                        .as_ref()
-                        .filter(|preview| preview.dragged_tab.tab_id == dragged.tab_id)
-                        .map(|preview| preview.insert_slot);
-
-                    // 只对本栏仍存在的标签补点击：外来 TabBar 的拖拽、已关闭的
-                    // 标签一律放行，避免把未知 id 喂给 on_tab_click。
-                    let is_own_tab = this.tabs.iter().any(|t| t.id == dragged.tab_id);
-                    let fire_click_as_fallback = |window: &mut Window, cx: &mut Context<TabBar>| {
-                        if is_own_tab && let Some(ref on_click) = on_tab_click {
-                            on_click(dragged.tab_id.clone(), window, cx);
-                        }
-                    };
-
-                    if let Some(insert_slot) = insert_slot {
-                        let did_reorder = this.apply_tab_reorder(dragged, insert_slot);
-                        this.reset_tab_reorder_preview(cx);
-
-                        if let Some(ref callback) = on_tab_reorder
-                            && did_reorder.is_some()
-                        {
-                            callback(dragged.clone(), insert_slot, cx);
-                        } else if did_reorder.is_none() {
-                            fire_click_as_fallback(window, cx);
-                        }
-                    } else {
-                        this.clear_tab_reorder_preview(cx);
-                        // 拖拽启动后没有任何 drag_move（抖动极小、按下后原地释放）：
-                        // 同样视为点击。
-                        fire_click_as_fallback(window, cx);
-                    }
-                }
-            }))
             .on_drop(cx.listener({
                 let on_panel_drop = on_panel_drop.clone();
                 move |this, dragged: &DraggedPanel, window, cx| {
@@ -1987,7 +2075,12 @@ impl TabBar {
         let tab_id = tab.id.clone();
         let is_active = self.active_tab_id.as_ref() == Some(&tab.id);
         let is_hovered = self.hovered_tab_id.as_ref() == Some(&tab.id);
-        let label = tab.label.clone();
+        // 拖拽中的编辑器标签原槽位保留为不可见的占位（撑住布局与
+        // `current_tab_bounds`），可见的标签由标签栏上的水平浮层跟随指针。
+        let editor_dragging_this = self
+            .editor_drag
+            .as_ref()
+            .is_some_and(|drag| drag.started && drag.tab_id == tab.id);
 
         let start_offset =
             self.tab_offset_for_preview(self.previous_reorder_preview.as_ref(), index);
@@ -2015,6 +2108,7 @@ impl TabBar {
             // 编辑器选中标签不画高亮描边，靠底色 + 轻微渐变浮起来；保留
             // 1px 透明边框占位，悬停 / 选中切换时内容不会横向跳 1px。
             .border_color(gpui::transparent_black())
+            .when(editor_dragging_this, |this| this.opacity(0.0))
             .bg(if is_active {
                 editor_tabs.selected_bg()
             } else {
@@ -2049,20 +2143,6 @@ impl TabBar {
                     }
                 }
             }))
-            .on_drag(
-                DraggedTab {
-                    tab_id: tab_id.clone(),
-                    from_index: index,
-                },
-                {
-                    let label = label.clone();
-                    move |_drag_data, position, window, cx| {
-                        cx.stop_propagation();
-                        let preview = DragPreview::new(label.clone(), position, window, cx);
-                        cx.new(move |_cx| preview)
-                    }
-                },
-            )
             .child(self.render_tab_icon_slot(tab, is_active, editor_tabs))
             .child(Self::render_tab_label(tab, is_active, editor_tabs))
             .child(Self::render_tab_close_slot(
@@ -2083,10 +2163,18 @@ impl TabBar {
                     }
                 }
             }))
-            // 左键：阻止冒泡到 TitleBar 触发窗口拖拽
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
+            // 左键：记录水平拖拽候选，并阻止冒泡到 TitleBar 触发窗口拖拽。
+            // 编辑器标签不走 GPUI 的 on_drag，不会生成可被拖出标签栏的预览。
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener({
+                    let tab_id = tab_id.clone();
+                    move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.begin_editor_tab_drag(tab_id.clone(), index, event.position.x);
+                    }
+                }),
+            )
             // 中键关闭标签（浏览器/终端通用习惯）
             .on_mouse_down(
                 MouseButton::Middle,
@@ -2364,12 +2452,10 @@ impl TabBar {
                         })
                         .path(Icon::WindowClose.path()),
                 )
-                // 必须在 mouse_down 上直接关闭并停冒泡：标签整块挂了
-                // `.on_drag`，按下后只要指针抖动超过 2px（1x 屏上是 2 个
-                // 物理像素）就会升级成拖标签，`on_click` 被取消、松手落在
-                // 原标签又按「拖拽回原位补点击」处理，于是关闭按钮点不动。
-                // 在按下时停传播并触发关闭，既阻止父标签进入拖拽候选，也
-                // 避免抖动导致关闭失效。
+                // 必须在 mouse_down 上直接关闭并停冒泡：否则父标签会把它当成
+                // 一次左键按下并进入拖拽候选，指针抖动时关闭点击会被拖拽吞掉。
+                // 在按下时停传播并触发关闭，既阻止父标签开始拖拽，也避免抖动
+                // 导致关闭失效。
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |_this, _event: &gpui::MouseDownEvent, window, cx| {
@@ -2378,6 +2464,73 @@ impl TabBar {
                             callback(tab_id.clone(), window, cx);
                         }
                     }),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        div()
+            .ml_auto()
+            .pl(px(EDITOR_TAB_CLOSE_GAP_PX))
+            .flex_none()
+            .w(px(EDITOR_TAB_CLOSE_GAP_PX + EDITOR_TAB_CLOSE_SIZE_PX))
+            .h(px(EDITOR_TAB_CLOSE_SIZE_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(content)
+            .into_any_element()
+    }
+
+    /// 与 [`Self::render_tab_close_slot`] 外观一致，但不挂 id / 监听器 / 命中框：
+    /// 供拖拽时跟随指针的静态标签浮层使用，避免松手时浮层吞掉点击或误关标签。
+    fn render_tab_close_slot_visual(
+        tab: &TabItem,
+        is_active: bool,
+        is_hovered: bool,
+        theme: UiTheme,
+        editor_tabs: EditorTabColors,
+    ) -> AnyElement {
+        let show_attention = should_show_attention_dot(tab);
+        let show_close = is_hovered || is_active;
+        let show_modified = tab.is_modified && !is_hovered;
+
+        let content = if show_attention && !is_hovered {
+            div()
+                .size(px(EDITOR_TAB_MODIFIED_DOT_PX))
+                .flex_none()
+                .rounded_full()
+                .bg(theme.error)
+                .into_any_element()
+        } else if show_modified {
+            div()
+                .size(px(EDITOR_TAB_MODIFIED_DOT_PX))
+                .flex_none()
+                .rounded_full()
+                .bg(if is_active {
+                    editor_tabs.active_label
+                } else {
+                    editor_tabs.inactive_label.opacity(0.7)
+                })
+                .into_any_element()
+        } else if show_close {
+            div()
+                .size(px(EDITOR_TAB_CLOSE_SIZE_PX))
+                .flex_none()
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .size(px(EDITOR_TAB_CLOSE_GLYPH_PX))
+                        .text_color(if is_active {
+                            editor_tabs.active_label
+                        } else {
+                            editor_tabs.inactive_label
+                        })
+                        .path(Icon::WindowClose.path()),
                 )
                 .into_any_element()
         } else {
@@ -2462,6 +2615,51 @@ impl TabBar {
 }
 
 impl TabBar {
+    /// 编辑器标签拖拽中，被拖标签的水平浮层。
+    ///
+    /// 它不是 GPUI 的 `active_drag` 预览：位置完全由 [`Self::editor_drag_overlay_geometry`]
+    /// 算出，只随指针的 x 在标签栏视口内滑动，y 固定为标签原来的行高，因此
+    /// 纵向移动不会把标签带出标签栏。浮层没有任何交互命中框。
+    fn render_editor_drag_overlay(
+        &self,
+        editor_tabs: EditorTabColors,
+        theme: UiTheme,
+    ) -> Option<AnyElement> {
+        let (left, top, width, height, index) = self.editor_drag_overlay_geometry()?;
+        let tab = self.tabs.get(index)?;
+        let is_active = self.active_tab_id.as_ref() == Some(&tab.id);
+
+        let tab_inner = div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .h(height)
+            .flex()
+            .items_center()
+            .rounded(px(EDITOR_TAB_RADIUS_PX))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .pl(px(EDITOR_TAB_PADDING_LEFT_PX))
+            .pr(px(EDITOR_TAB_PADDING_RIGHT_PX))
+            .bg(if is_active {
+                editor_tabs.selected_bg()
+            } else {
+                editor_tabs.hover_bg()
+            })
+            .shadow(editor_tabs.selected_shadows(theme))
+            .child(self.render_tab_icon_slot(tab, is_active, editor_tabs))
+            .child(Self::render_tab_label(tab, is_active, editor_tabs))
+            .child(Self::render_tab_close_slot_visual(
+                tab,
+                is_active,
+                false,
+                theme,
+                editor_tabs,
+            ));
+        Some(tab_inner.into_any_element())
+    }
+
     /// 紧凑模式（编辑器标签栏）的渲染：Winc 顶栏风格的文件标签。
     ///
     /// 终端标签栏换成 herdr 的托盘样式（见 [`Self::render_tray`]）之后，
@@ -2471,10 +2669,70 @@ impl TabBar {
         let theme = cx.theme().ui;
         let on_panel_drop = self.on_panel_drop.clone();
 
+        let editor_tabs = Self::editor_tab_colors(theme, cx.theme().editor_background());
+        let drag_overlay = self.render_editor_drag_overlay(editor_tabs, theme);
+
         let new_tab_button = self
             .on_new_tab
             .clone()
             .map(|on_new_tab| Self::render_new_tab_button(theme, on_new_tab));
+
+        // 编辑器标签的拖拽不经过 GPUI 的 active_drag：在 paint 阶段注册全局
+        // 鼠标监听，只跟踪 x 坐标完成重排。被拖标签用栏内水平浮动层跟随 x，
+        // 纵向移动被忽略；浮层被夹在标签栏视口内，不会产生能拖出标签栏的预览。
+        let drag_listener = canvas(|_bounds, _window, _cx| {}, {
+            let bar = cx.entity().downgrade();
+            move |_bounds, _state, window, _cx| {
+                let Some(bar) = bar.upgrade() else {
+                    return;
+                };
+
+                // 新的左键按下意味着上一次拖拽的抬起事件已经丢失（例如在窗口
+                // 外松开或焦点被切走）：先清掉残留状态，再让标签自己的
+                // mouse_down 重新建立候选。
+                window.on_mouse_event({
+                    let bar = bar.clone();
+                    move |event: &gpui::MouseDownEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        bar.update(cx, |this, cx| this.cancel_editor_tab_drag(cx));
+                    }
+                });
+
+                window.on_mouse_event({
+                    let bar = bar.clone();
+                    move |event: &MouseMoveEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            bar.update(cx, |this, cx| this.cancel_editor_tab_drag(cx));
+                            return;
+                        }
+                        bar.update(cx, |this, cx| {
+                            this.handle_editor_tab_drag_move(event.position, cx);
+                        });
+                    }
+                });
+
+                window.on_mouse_event({
+                    let bar = bar.clone();
+                    move |event: &MouseUpEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        let mut suppress_click = false;
+                        bar.update(cx, |this, cx| {
+                            suppress_click = this.finish_editor_tab_drag(event.position, cx);
+                        });
+                        if suppress_click {
+                            cx.stop_propagation();
+                        }
+                    }
+                });
+            }
+        });
 
         div()
             .id(self.id.clone())
@@ -2542,17 +2800,21 @@ impl TabBar {
                 self.on_tab_reconnect_legacy.clone(),
             ))
             .child(
-                // 外层容器：横向布局滚动区 + 新建按钮
+                // 外层容器：横向布局滚动区 + 新建按钮；拖拽浮层 absolute 定位在
+                // 这里，原点与标签列表视口左缘一致，只覆盖标签栏内部。
                 div()
                     .id("tab-bar-outer")
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
                     .h_full()
                     .w_full()
                     .child(self.render_tab_list(cx))
-                    .children(new_tab_button),
+                    .children(new_tab_button)
+                    .when_some(drag_overlay, |this, overlay| this.child(overlay)),
             )
+            .child(drag_listener.absolute().size_full())
             .into_any_element()
     }
 
@@ -5063,6 +5325,274 @@ mod tests {
             long.size.width,
             px(EDITOR_TAB_MAX_WIDTH_PX),
             "超长文件名必须停在最大宽度"
+        );
+    }
+
+    /// 编辑器标签只能水平拖拽重排：
+    /// - 拖拽期间不会进入 GPUI 的 active_drag（因此没有能脱离标签栏的预览）；
+    /// - 纵向位移不改变插入位；
+    /// - 指针纵向离开标签栏后松手，仍按水平位置落位，标签始终留在栏内。
+    #[gpui::test]
+    fn editor_tab_drag_is_horizontal_only_and_stays_in_bar(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let reordered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, usize)>::new()));
+        let clicked = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let bar = cx.update(|cx| {
+            let bar = TabBar::new_with_tabs(
+                "editor-drag-bar",
+                cx,
+                vec![
+                    TabItem::new("a", "a.rs"),
+                    TabItem::new("b", "b.rs"),
+                    TabItem::new("c", "c.rs"),
+                ],
+            );
+            bar.update(cx, |bar, cx| bar.set_compact(true, cx));
+            let moved = reordered.clone();
+            let fired = clicked.clone();
+            bar.update(cx, |bar, _| {
+                bar.on_tab_reorder(move |dragged, slot, _cx| {
+                    moved
+                        .lock()
+                        .unwrap()
+                        .push((dragged.tab_id.to_string(), slot));
+                });
+                bar.on_tab_click(move |tab_id, _window, _cx| {
+                    *fired.lock().unwrap() = Some(tab_id.to_string());
+                });
+            });
+            bar
+        });
+
+        let window = cx.open_window(size(px(400.), px(100.)), {
+            let bar = bar.clone();
+            move |_, _| MenuProbeHost { bar: bar.clone() }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+        visual.run_until_parked();
+
+        let first = visual.debug_bounds("a").expect("第一个标签应有布局");
+        let last = visual.debug_bounds("c").expect("第三个标签应有布局");
+        let down = first.center();
+        // 水平拖到第三个标签右侧，但纵向故意移到标签栏之外（仍在窗口内）。
+        let target = point(last.right() + px(12.0), px(80.0));
+
+        visual.simulate_mouse_move(down, None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.simulate_mouse_down(down, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+
+        // 纯纵向移动：不改变插入位，也还没进入拖拽。
+        visual.simulate_mouse_move(
+            point(down.x, px(80.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+        assert!(
+            bar.read_with(&visual, |bar, _| bar.reorder_preview.is_none()),
+            "纯纵向移动不应改变插入位"
+        );
+
+        // 横向越过后半段：按 x 得到追加到末尾的插入位。
+        visual.simulate_mouse_move(target, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+
+        assert!(
+            !visual.update(|_window, cx| cx.has_active_drag()),
+            "编辑器标签拖拽不得进入 GPUI active_drag，否则会生成可拖出标签栏的预览"
+        );
+        assert_eq!(
+            bar.read_with(&visual, |bar, _| {
+                bar.reorder_preview
+                    .as_ref()
+                    .map(|preview| preview.insert_slot)
+            }),
+            Some(3),
+            "纵向离开标签栏后，插入位仍只由 x 决定"
+        );
+
+        visual.simulate_mouse_up(target, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+
+        assert_eq!(
+            bar.read_with(&visual, |bar, _| ids(&bar.tabs)),
+            ["b", "c", "a"],
+            "在标签栏外纵向松手也必须按水平位置落位，而不是把标签拖出去"
+        );
+        assert_eq!(
+            *reordered.lock().unwrap(),
+            vec![("a".to_string(), 3)],
+            "重排回调应收到拖拽标签与原插入位"
+        );
+        assert!(
+            clicked.lock().unwrap().is_none(),
+            "完成重排后不应再触发点击"
+        );
+        assert!(
+            bar.read_with(&visual, |bar, _| bar.reorder_preview.is_none()),
+            "松手后应清掉重排预览"
+        );
+    }
+
+    /// 编辑器标签的抖动点击：水平越过阈值但没有跨过任何标签中点时仍是点击，
+    /// 不能被拖拽逻辑吞掉。
+    #[gpui::test]
+    fn editor_tab_jittered_press_still_fires_click(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let clicked = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let bar = cx.update(|cx| {
+            let bar = TabBar::new_with_tabs(
+                "editor-jitter-bar",
+                cx,
+                vec![TabItem::new("a", "a.rs"), TabItem::new("b", "b.rs")],
+            );
+            bar.update(cx, |bar, cx| bar.set_compact(true, cx));
+            let fired = clicked.clone();
+            bar.update(cx, |bar, _| {
+                bar.on_tab_click(move |tab_id, _window, _cx| {
+                    *fired.lock().unwrap() = Some(tab_id.to_string());
+                });
+            });
+            bar
+        });
+
+        let window = cx.open_window(size(px(400.), px(100.)), {
+            let bar = bar.clone();
+            move |_, _| MenuProbeHost { bar: bar.clone() }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+        visual.run_until_parked();
+
+        let first = visual.debug_bounds("a").expect("第一个标签应有布局");
+        // 在第一个标签左半区按下并水平抖动 6px：越过拖拽阈值，但仍在中点左侧，
+        // 重排是 no-op，松手应照常触发点击。
+        let down = point(first.left() + px(10.0), first.center().y);
+        let jittered = point(down.x + px(6.0), down.y + px(3.0));
+        visual.simulate_mouse_move(down, None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.simulate_mouse_down(down, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(jittered, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.simulate_mouse_up(jittered, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+
+        assert_eq!(
+            clicked.lock().unwrap().as_deref(),
+            Some("a"),
+            "拖拽阈值内未改变插入位时，松手仍应触发标签点击"
+        );
+        assert_eq!(
+            bar.read_with(&visual, |bar, _| ids(&bar.tabs)),
+            ["a", "b"],
+            "原位抖动不得触发重排"
+        );
+    }
+
+    /// 拖拽开始后，被拖标签必须真的在水平方向跟手（否则原槽位隐藏后
+    /// 标签会在视觉上凭空消失，看起来像根本拖不动）；纵向位移不影响浮层
+    /// 位置，指针越过左右边界时浮层被夹在标签栏视口内，不会拖出栏。
+    #[gpui::test]
+    fn editor_tab_drag_overlay_follows_x_and_stays_in_bar(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let bar = cx.update(|cx| {
+            let bar = TabBar::new_with_tabs(
+                "editor-drag-overlay-bar",
+                cx,
+                vec![
+                    TabItem::new("a", "a.rs"),
+                    TabItem::new("b", "b.rs"),
+                    TabItem::new("c", "c.rs"),
+                ],
+            );
+            bar.update(cx, |bar, cx| bar.set_compact(true, cx));
+            bar
+        });
+
+        let window = cx.open_window(size(px(400.), px(100.)), {
+            let bar = bar.clone();
+            move |_, _| MenuProbeHost { bar: bar.clone() }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+        visual.run_until_parked();
+
+        let first = visual.debug_bounds("a").expect("第一个标签应有布局");
+        let viewport = bar.read_with(&visual, |bar, _| bar.tab_list_viewport());
+        let down = first.center();
+        visual.simulate_mouse_move(down, None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        visual.simulate_mouse_down(down, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            bar.read_with(&visual, |bar, _| bar.editor_drag_overlay_geometry())
+                .is_none(),
+            "尚未越过拖拽阈值时不应出现拖拽浮层"
+        );
+
+        // 水平拖 30px，同时纵向移到标签栏之外：浮层只跟 x，y 固定在原标签行。
+        let moved = point(down.x + px(30.0), px(85.0));
+        visual.simulate_mouse_move(moved, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        let (left, top, _width, _height, index) =
+            bar.read_with(&visual, |bar, _| bar.editor_drag_overlay_geometry())
+                .expect("越过阈值后应出现拖拽浮层");
+        assert_eq!(index, 0, "浮层应属于被按下的标签");
+        let expected_left = (first.left() - viewport.left()) + px(30.0);
+        assert!(
+            (left - expected_left).abs() <= px(0.5),
+            "浮层应水平跟随指针位移：left={left:?} expected={expected_left:?}"
+        );
+        assert!(
+            (top - (first.top() - viewport.top())).abs() <= px(0.5),
+            "纵向移动不得改变浮层的 y：top={top:?}"
+        );
+
+        // 拖出右边界：浮层右缘贴住标签栏右缘。
+        let far_right = point(viewport.right() + px(200.0), px(10.0));
+        visual.simulate_mouse_move(far_right, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        let (left, top_right, width, _, _) =
+            bar.read_with(&visual, |bar, _| bar.editor_drag_overlay_geometry())
+                .expect("浮层仍应在拖拽中");
+        assert!(
+            (top_right - top).abs() <= px(0.5),
+            "纵向改变指针位置不得移动浮层"
+        );
+        assert!(
+            (left - (viewport.size.width - width)).abs() <= px(0.5),
+            "浮层右缘必须夹在标签栏内：left={left:?} width={width:?} viewport={:?}",
+            viewport.size.width
+        );
+
+        // 拖出左边界：浮层左缘贴住标签栏左缘。
+        let far_left = point(viewport.left() - px(200.0), px(10.0));
+        visual.simulate_mouse_move(far_left, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        let (left, _, _, _, _) =
+            bar.read_with(&visual, |bar, _| bar.editor_drag_overlay_geometry())
+                .expect("浮层仍应在拖拽中");
+        assert!(
+            left.abs() <= px(0.5),
+            "浮层左缘必须夹在标签栏内：left={left:?}"
+        );
+
+        visual.simulate_mouse_up(far_left, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            bar.read_with(&visual, |bar, _| bar.editor_drag_overlay_geometry())
+                .is_none(),
+            "松手后应清掉拖拽浮层"
+        );
+        assert_eq!(
+            bar.read_with(&visual, |bar, _| ids(&bar.tabs)),
+            ["a", "b", "c"],
+            "拖回原插入位松手不得重排"
         );
     }
 

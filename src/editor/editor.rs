@@ -14120,4 +14120,101 @@ mod md_tab_close_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(n, 0, "sole md tab opened from disk should close via x");
     }
+
+    /// 完整 Editor 路径：在编辑器标签栏上把第一个文件标签水平拖到最后一个
+    /// 标签右侧，open_files 顺序必须随之改变，且全程不进入 GPUI active_drag。
+    #[gpui::test]
+    fn editor_tab_drag_reorders_open_files(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+            crate::file_manager::watcher::init(cx);
+            crate::editor::vim::init(cx);
+            crate::keymap::init(cx);
+            crate::editor::lsp::LspManager::init(cx);
+        });
+        let dir = std::env::temp_dir().join(format!("dt-tab-drag-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = ["a.rs", "b.rs", "c.rs"]
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, "fn main() {}\n").unwrap();
+        }
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| Editor::new(window, cx));
+            editor.update(cx, |e, _| e.suppress_open_animation = true);
+            Host { editor }
+        });
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+        with_lsp_disabled(|| {
+            cx.update(|window, cx| {
+                editor.update(cx, |e, cx| {
+                    for path in &paths {
+                        e.open_file_with_content(
+                            OpenFileRequest {
+                                tab_id: Editor::local_tab_id(path),
+                                path_str: path.to_string_lossy().to_string(),
+                                content: "fn main() {}\n".into(),
+                                path: path.clone(),
+                                ssh_config: None,
+                                encoding: FileEncoding::Utf8,
+                                read_only: false,
+                                is_loading: false,
+                                live_mode: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let ids: Vec<String> = paths
+            .iter()
+            .map(|p| Editor::local_tab_id(p).to_string())
+            .collect();
+        let bounds: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let selector: &'static str = Box::leak(id.clone().into_boxed_str());
+                cx.debug_bounds(selector).expect("tab bounds")
+            })
+            .collect();
+        let first = bounds[0].center();
+        let last = bounds[2];
+        let target = gpui::point(last.right() + px(12.0), last.center().y);
+
+        cx.simulate_mouse_move(first, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(first, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(
+            gpui::point(target.x, first.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert!(
+            !cx.update(|_window, cx| cx.has_active_drag()),
+            "编辑器标签拖拽不得进入 GPUI active_drag"
+        );
+        cx.simulate_mouse_up(target, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let order: Vec<String> = editor.read_with(cx, |e, _| {
+            e.open_files.iter().map(|f| f.id.to_string()).collect()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            order,
+            vec![ids[1].clone(), ids[2].clone(), ids[0].clone()],
+            "水平拖拽后 open_files 顺序应改变"
+        );
+    }
 }
