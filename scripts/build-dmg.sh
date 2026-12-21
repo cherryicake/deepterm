@@ -17,6 +17,37 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+# 代码签名与公证：
+# - 未设置 SIGN_IDENTITY / DEVELOPER_ID 时回退 ad-hoc（仅适合本机开发）。
+# - 分发必须设置 DEVELOPER_ID="Developer ID Application: ..." 且配置
+#   NOTARY_PROFILE（`xcrun notarytool store-credentials <profile> ...`），
+#   否则 Gatekeeper 会拦截每次安装，ad-hoc 的 cdhash 还会在每次重建后变化，
+#   导致 TCC 权限与 Keychain ACL 反复失效。
+SIGN_IDENTITY="${SIGN_IDENTITY:-${DEVELOPER_ID:--}}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    CODESIGN_ARGS=(--force --sign -)
+else
+    CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
+fi
+
+sign_nested_bundle() {
+    local identifier="$1"
+    local binary="$2"
+    local bundle="$3"
+    codesign "${CODESIGN_ARGS[@]}" --identifier "$identifier" "$binary"
+    codesign "${CODESIGN_ARGS[@]}" "$bundle"
+}
+
+notarize_and_staple() {
+    local target="$1"
+    local label="$2"
+    echo -e "${GREEN}Notarizing ${label}...${NC}"
+    xcrun notarytool submit "$target" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$target"
+    xcrun stapler validate "$target"
+}
+
 echo "=== Building DeepTerm DMG Installer ==="
 
 # Check if cargo-bundle is installed
@@ -73,9 +104,8 @@ sed "s/@VERSION@/${CORE_VERSION}/g" \
     > "${CORE_APP}/Contents/Info.plist"
 # Bind the stable identifier to the executable and then to its app bundle.
 # A future Developer ID build keeps this same identifier for TCC persistence.
-codesign --force --sign - --identifier dev.deepterm.core \
-    "${CORE_APP}/Contents/MacOS/deepcore"
-codesign --force --sign - "${CORE_APP}"
+sign_nested_bundle dev.deepterm.core \
+    "${CORE_APP}/Contents/MacOS/deepcore" "${CORE_APP}"
 echo -e "${GREEN}DeepTerm Core.app bundled and signed.${NC}"
 
 # holder 单独一个 app bundle：它注册 AppKit（换成 accessory app）之后活动
@@ -89,9 +119,8 @@ chmod +x "${HOLDER_APP}/Contents/MacOS/deepholder"
 sed "s/@VERSION@/${CORE_VERSION}/g" \
     "${PROJECT_DIR}/distribution/macos-holder-Info.plist" \
     > "${HOLDER_APP}/Contents/Info.plist"
-codesign --force --sign - --identifier dev.deepterm.holder \
-    "${HOLDER_APP}/Contents/MacOS/deepholder"
-codesign --force --sign - "${HOLDER_APP}"
+sign_nested_bundle dev.deepterm.holder \
+    "${HOLDER_APP}/Contents/MacOS/deepholder" "${HOLDER_APP}"
 echo -e "${GREEN}DeepHolder.app bundled and signed.${NC}"
 
 # **两份二进制必须来自同一份构建。** 签名会改写文件尾部，所以不能比较整个
@@ -142,7 +171,24 @@ set_plist_string "NSDownloadsFolderUsageDescription" \
     "DeepTerm 需要访问“下载”文件夹，以打开文件并运行终端程序。"
 # The nested core is already signed. Sign only the outer bundle so codesign
 # does not replace the core's independently bound identifier.
-codesign --force --sign - "${PROJECT_DIR}/${APP_BUNDLE}"
+codesign "${CODESIGN_ARGS[@]}" "${PROJECT_DIR}/${APP_BUNDLE}"
+
+# 公证应用本体并 stapler（使票据随 app 一起离线生效）。仅签名不公证时
+# Gatekeeper 仍会在首次启动拦截，所以这里对缺配置的情况给出明确警告。
+if [ "$SIGN_IDENTITY" != "-" ] && [ -n "$NOTARY_PROFILE" ]; then
+    APP_NOTARY_DIR=$(mktemp -d)
+    APP_NOTARY_ZIP="${APP_NOTARY_DIR}/${APP_BUNDLE}.zip"
+    ditto -c -k --keepParent "${PROJECT_DIR}/${APP_BUNDLE}" "$APP_NOTARY_ZIP"
+    echo -e "${GREEN}Notarizing DeepTerm.app...${NC}"
+    xcrun notarytool submit "$APP_NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "${PROJECT_DIR}/${APP_BUNDLE}"
+    xcrun stapler validate "${PROJECT_DIR}/${APP_BUNDLE}"
+    rm -rf "$APP_NOTARY_DIR"
+elif [ "$SIGN_IDENTITY" != "-" ]; then
+    echo -e "${YELLOW}Warning: 已用 Developer ID 签名，但未设置 NOTARY_PROFILE；应用仍未公证，Gatekeeper 会拦截首次启动。${NC}"
+else
+    echo -e "${YELLOW}Warning: 当前是 ad-hoc 签名（未设置 DEVELOPER_ID）。仅适合本机开发：下载分发会被 Gatekeeper 拦截，且每次重建 cdhash 变化会让 TCC 权限与 Keychain 授权失效。${NC}"
+fi
 
 # 把完整组装并签好名的 app 同步回 cargo-bundle 的产物目录。
 # cargo-bundle 只能产出不含嵌套守护进程的半成品；若这里不同步，
@@ -208,10 +254,13 @@ fi
 echo "Cleaning up..."
 rm -rf "${PROJECT_DIR}/${APP_BUNDLE}"
 
-# Sign the DMG if certificate is available (optional)
-if [ -n "$DEVELOPER_ID" ]; then
+# Sign and notarize the DMG if a Developer ID identity is available.
+if [ "$SIGN_IDENTITY" != "-" ]; then
     echo -e "${GREEN}Signing DMG...${NC}"
-    codesign --sign "$DEVELOPER_ID" --force "${PROJECT_DIR}/${DMG_NAME}.dmg"
+    codesign --sign "$SIGN_IDENTITY" --force --timestamp "${PROJECT_DIR}/${DMG_NAME}.dmg"
+    if [ -n "$NOTARY_PROFILE" ]; then
+        notarize_and_staple "${PROJECT_DIR}/${DMG_NAME}.dmg" "DMG"
+    fi
 fi
 
 echo -e "${GREEN}=== Build complete: ${DMG_NAME}.dmg ===${NC}"

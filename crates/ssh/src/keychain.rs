@@ -646,9 +646,19 @@ pub fn resolve_auth_method(auth_method: &AuthMethod) -> anyhow::Result<ResolvedA
             if item.kind != KeychainItemKind::Identity {
                 return Err(anyhow!("认证引用不是有效的 identity: {}", keychain_id));
             }
-            let password = store
-                .get_password_secret(keychain_id)?
-                .ok_or_else(|| anyhow!("系统 Keychain 中缺少身份密码: {}", keychain_id))?;
+            let password = store.get_password_secret(keychain_id).map_err(|err| {
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow!(
+                        "{err}（若系统弹出钥匙串授权提示，请选择「始终允许」；若已点拒绝，可在「钥匙串访问」中删除该条目后重新保存主机密码）"
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    err
+                }
+            })?
+            .ok_or_else(|| anyhow!("系统 Keychain 中缺少身份密码: {}", keychain_id))?;
             Ok(ResolvedAuthMethod::Password {
                 password: password.into(),
             })
