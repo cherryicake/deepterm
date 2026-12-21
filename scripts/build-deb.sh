@@ -27,7 +27,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 APP_NAME="DeepTerm"
 PKG_NAME="deepterm"
-VERSION="0.1.3"
+VERSION="0.1.4"
 ARCH="$(dpkg --print-architecture)"
 SECTION="utils"
 PRIORITY="optional"
