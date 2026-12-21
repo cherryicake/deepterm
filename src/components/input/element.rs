@@ -34,6 +34,9 @@ use super::{
     },
 };
 
+/// 锚定浮层的布局结果：原点、锚点 Y、尺寸与最终是否落在锚点下方。
+type AnchoredPopoverLayout = (Point<Pixels>, Pixels, Size<Pixels>, Option<bool>);
+
 /// Deterministic replacement for `gpui::combine_highlights`.
 /// The original uses `FxHashSet` iteration, which is non-deterministic and
 /// caused paired brackets (`{}`, `()`) to get different colors. `overlay`
@@ -4543,12 +4546,7 @@ impl TextElement {
         wrap_at: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<(
-        gpui::Point<Pixels>,
-        Pixels,
-        gpui::Size<Pixels>,
-        Option<bool>,
-    )> {
+    ) -> Option<AnchoredPopoverLayout> {
         // 锚点必须落在**可见区**内才画。
         //
         // `visible_line_byte_offsets` 只覆盖可见区，最后一条可见行没有

@@ -20,6 +20,9 @@ use lsp_types::{CodeActionOrCommand, CodeActionResponse};
 
 use crate::components::menu::{PopupMenu, PopupMenuItem};
 
+/// 动作被选中时的回调：排序后列表中的下标、动作本体与窗口/应用上下文。
+type OnChoose = dyn Fn(usize, CodeActionOrCommand, &mut Window, &mut App);
+
 /// 菜单里的一条动作展示信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionItem {
@@ -65,8 +68,7 @@ pub fn build_menu(
     on_choose: impl Fn(usize, CodeActionOrCommand, &mut Window, &mut App) + 'static,
 ) -> Entity<PopupMenu> {
     let actions = order_actions(actions);
-    let on_choose: Rc<dyn Fn(usize, CodeActionOrCommand, &mut Window, &mut App)> =
-        Rc::new(on_choose);
+    let on_choose: Rc<OnChoose> = Rc::new(on_choose);
 
     let menu = PopupMenu::build(window, cx, move |menu, _window, _cx| {
         let mut menu = menu.label("代码操作");

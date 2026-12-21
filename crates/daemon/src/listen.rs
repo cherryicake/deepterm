@@ -410,8 +410,8 @@ fn process_is_alive(pid: u32) -> bool {
 
     let mut code = 0u32;
     // SAFETY:句柄由 `OpenProcess` 返回且有效；`code` 是有效出参。
-    let alive = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok()
-        && code == STILL_ACTIVE.0 as u32;
+    let alive =
+        unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
     // SAFETY:句柄只在这里关闭一次。
     let _ = unsafe { CloseHandle(handle) };
     alive

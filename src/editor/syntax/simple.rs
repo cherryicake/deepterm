@@ -1388,7 +1388,11 @@ int main() {
                 .1
                 .color
         };
-        assert_eq!(color_at("#include"), Some(gpui::red()), "preprocessor directive");
+        assert_eq!(
+            color_at("#include"),
+            Some(gpui::red()),
+            "preprocessor directive"
+        );
         assert_eq!(color_at("// note"), Some(gpui::red()), "line comment");
         assert_eq!(color_at("\"hi\""), Some(gpui::blue()), "string literal");
         assert_eq!(color_at("return"), Some(gpui::red()), "keyword");

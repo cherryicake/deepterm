@@ -1158,9 +1158,7 @@ impl LiveMarkdownView {
         let cells = unicode_width::UnicodeWidthChar::width(ch)
             .unwrap_or(1)
             .max(1) as f32;
-        let width = if shaped.width <= px(0.) {
-            cell_width * cells
-        } else if cells > 1.0 && shaped.width < cell_width * 1.25 {
+        let width = if shaped.width <= px(0.) || (cells > 1.0 && shaped.width < cell_width * 1.25) {
             cell_width * cells
         } else {
             shaped.width
@@ -5719,13 +5717,16 @@ fn html_rgba_hsla(c: [u8; 4]) -> Hsla {
     })
 }
 
+/// HTML 文本片段编码结果：可见字符串、`TextRun`s 与可点击链接区间。
+type HtmlTextRuns = (String, Vec<TextRun>, Vec<(std::ops::Range<usize>, String)>);
+
 /// 把一行里的 Text 片段编成可见字符串 + `TextRun`s + 可点击链接区间。
 fn html_text_runs(
     items: &[&HInline],
     base: &gpui::TextStyle,
     style: &MarkdownStyle,
     colors: &LiveColors,
-) -> (String, Vec<TextRun>, Vec<(std::ops::Range<usize>, String)>) {
+) -> HtmlTextRuns {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();

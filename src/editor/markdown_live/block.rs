@@ -452,8 +452,8 @@ fn html_block_start(line: &str, prev_paragraph: bool) -> Option<HtmlStart> {
     }
     let name = rest[name_start..i].to_ascii_lowercase();
     let after = &rest[i..];
-    let boundary = after.is_empty()
-        || after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/');
+    let boundary =
+        after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/');
     if !boundary {
         return None;
     }
@@ -1486,10 +1486,7 @@ mod tests {
     fn html_block_type7_needs_blank_and_keeps_inline_html_in_paragraph() {
         // Standalone tag line after a blank starts an HTML block.
         let mut state = DocState::default();
-        assert_eq!(
-            classify("<a id=\"intro\"></a>", &mut state),
-            Block::Html
-        );
+        assert_eq!(classify("<a id=\"intro\"></a>", &mut state), Block::Html);
         // A paragraph line containing inline HTML stays a paragraph.
         let mut state = DocState::default();
         assert_eq!(
@@ -1500,7 +1497,10 @@ mod tests {
         // not a new HTML block.
         let mut state = DocState::default();
         classify("para", &mut state);
-        assert_eq!(classify("<img src=\"a.png\" />", &mut state), Block::Paragraph);
+        assert_eq!(
+            classify("<img src=\"a.png\" />", &mut state),
+            Block::Paragraph
+        );
         // Block tags may interrupt a paragraph.
         let mut state = DocState::default();
         classify("para", &mut state);
@@ -1509,15 +1509,12 @@ mod tests {
 
     #[test]
     fn raw_script_block_spans_blank_lines() {
-        let lines = [
-            "<script>",
-            "",
-            "let x = 1;",
-            "</script>",
-            "after",
-        ];
+        let lines = ["<script>", "", "let x = 1;", "</script>", "after"];
         let blocks = doc(&lines);
-        assert_eq!(&blocks[..4], &[Block::Html, Block::Html, Block::Html, Block::Html]);
+        assert_eq!(
+            &blocks[..4],
+            &[Block::Html, Block::Html, Block::Html, Block::Html]
+        );
         // `after` directly follows the closing line (no blank), so it is a
         // paragraph — closing the raw state on the `</script>` line.
         assert_eq!(blocks[4], Block::Paragraph);

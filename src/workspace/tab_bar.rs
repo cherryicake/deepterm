@@ -3123,8 +3123,7 @@ impl TabBar {
         };
         let selected_top =
             Self::step_lightness(selected, selected, if dark { 1.06 } else { 1.03 }, 0.004);
-        let selected_bottom =
-            Self::step_darkness(selected, selected, if dark { 1.05 } else { 1.05 }, 0.004);
+        let selected_bottom = Self::step_darkness(selected, selected, 1.05, 0.004);
         let hover_top = Self::step_lightness(hover, hover, if dark { 1.035 } else { 1.02 }, 0.004);
         let hover_bottom = Self::step_darkness(hover, hover, 1.035, 0.004);
         let ink_toward: Hsla = if dark {
@@ -6091,14 +6090,10 @@ mod tests {
             let panel = app.editor_background();
             let colors = TabBar::editor_tab_colors(app.ui, panel);
 
-            let selected_min = [
-                colors.selected,
-                colors.selected_top,
-                colors.selected_bottom,
-            ]
-            .into_iter()
-            .map(|c| TabBar::contrast_ratio(c, panel))
-            .fold(f32::INFINITY, f32::min);
+            let selected_min = [colors.selected, colors.selected_top, colors.selected_bottom]
+                .into_iter()
+                .map(|c| TabBar::contrast_ratio(c, panel))
+                .fold(f32::INFINITY, f32::min);
             if selected_min < 1.19 {
                 failures.push(format!(
                     "{}: 编辑器选中标签对面板底仅 {selected_min:.2}",

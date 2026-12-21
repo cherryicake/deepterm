@@ -922,7 +922,14 @@ mod tests {
     fn enter_on_empty_quote_exits_quote() {
         let mut m = EditorModel::new("> ");
         m.move_to(0, 2, false);
-        assert!(on_enter_block(&mut m, "> ", Some(&Block::Quote { depth: 1, content: 2 })));
+        assert!(on_enter_block(
+            &mut m,
+            "> ",
+            Some(&Block::Quote {
+                depth: 1,
+                content: 2
+            })
+        ));
         assert_eq!(m.text(), "");
 
         // Nested empty quote removes every marker in one step.

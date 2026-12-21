@@ -201,8 +201,7 @@ impl Read for Stream {
             let mut read = 0u32;
             // SAFETY:`buf` 是本次调用独占的可变切片；`read` 是有效出参；
             // 句柄由 `self` 持有且未关闭；`overlapped` 在本次调用期间存活。
-            let result =
-                unsafe { ReadFile(handle, Some(buf), Some(&mut read), Some(overlapped)) };
+            let result = unsafe { ReadFile(handle, Some(buf), Some(&mut read), Some(overlapped)) };
             (result, read)
         })
     }
@@ -380,7 +379,10 @@ impl Listener {
                 let waited = unsafe {
                     // `ConnectNamedPipe` 已经发出，这里只等完成。
                     windows::Win32::System::IO::GetOverlappedResult(
-                        handle, &overlapped, &mut 0, true,
+                        handle,
+                        &overlapped,
+                        &mut 0,
+                        true,
                     )
                 };
                 // SAFETY:事件由本函数创建，尚未交出。

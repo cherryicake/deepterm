@@ -94,7 +94,10 @@ mod tests {
     #[test]
     fn image_name_template_expands_and_sanitizes() {
         let p = Path::new("/tmp/notes/readme.md");
-        assert_eq!(image_name_prefix("image", Some(p), "20261218", "0905"), "image");
+        assert_eq!(
+            image_name_prefix("image", Some(p), "20261218", "0905"),
+            "image"
+        );
         assert_eq!(
             image_name_prefix("${filename}-${date}-${time}", Some(p), "20261218", "0905"),
             "readme-20261218-0905"

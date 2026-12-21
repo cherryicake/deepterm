@@ -10,12 +10,12 @@ use gpui::{App, BorrowAppContext, Context, Window};
 use ropey::Rope;
 use sum_tree::Bias;
 
+use super::VimState;
 use super::actions::*;
 use super::marks::Marks;
 use super::motion;
 use super::object::{self, TextObject};
 use super::state::{Change, LastFind, MotionKind, Operator, PendingChar, VimMode};
-use super::VimState;
 use crate::text::RopeExt as _;
 
 /// 通用上下文接口：让引擎不依赖具体 editor entity 类型。
@@ -46,7 +46,6 @@ impl<'a, T: 'static> VimContext for Context<'a, T> {
 
 /// Vim 引擎所需的最低限度宿主接口（对照 Winc `winc-vim::Host`）。
 pub trait VimHost<Cx: VimContext>: Sized {
-
     // ---- 状态与文本 ----
     fn vim_state(&self) -> Option<&VimState>;
     fn vim_state_mut(&mut self) -> Option<&mut VimState>;
@@ -86,18 +85,8 @@ pub trait VimHost<Cx: VimContext>: Sized {
     fn vim_visible_rows(&self) -> usize;
     fn vim_visible_top_line(&self) -> usize;
     fn vim_matching_bracket_at(&self, cursor: usize) -> Option<(usize, usize)>;
-    fn vim_search_word_impl(
-        &mut self,
-        forward: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    );
-    fn vim_search_step(
-        &mut self,
-        forward: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    );
+    fn vim_search_word_impl(&mut self, forward: bool, window: &mut Window, cx: &mut Cx);
+    fn vim_search_step(&mut self, forward: bool, window: &mut Window, cx: &mut Cx);
     fn vim_toggle_comment_impl(&mut self, window: &mut Window, cx: &mut Cx);
 }
 
@@ -152,7 +141,8 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// 这样 `.` 才能重现「替换」而不只是「删除」。
     fn vim_record_insert(&mut self, typed: &str) {
         use crate::state::Change;
-        let (previous, awaits_insert) = self.vim_state()
+        let (previous, awaits_insert) = self
+            .vim_state()
             .map(|vim| (vim.last_change.clone(), vim.last_change_awaits_insert))
             .unwrap_or((None, false));
 
@@ -183,12 +173,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
 
     // ==================== 模式切换 ====================
 
-    fn vim_normal_mode(
-        &mut self,
-        _: &NormalMode,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_normal_mode(&mut self, _: &NormalMode, _: &mut Window, cx: &mut Cx) {
         if self.vim_state().is_none() {
             cx.propagate();
             return;
@@ -214,21 +199,11 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_switch_mode(VimMode::Normal, cx);
     }
 
-    fn vim_insert_before(
-        &mut self,
-        _: &InsertBefore,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_insert_before(&mut self, _: &InsertBefore, _: &mut Window, cx: &mut Cx) {
         self.vim_switch_mode(VimMode::Insert, cx);
     }
 
-    fn vim_insert_after(
-        &mut self,
-        _: &InsertAfter,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_insert_after(&mut self, _: &InsertAfter, _: &mut Window, cx: &mut Cx) {
         // `a` = 光标右移一格后插入。行尾时不越过换行。
         let target = self.vim_next_boundary(self.vim_cursor_byte());
         let line_end = self
@@ -250,12 +225,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_switch_mode(VimMode::Insert, cx);
     }
 
-    fn vim_insert_end_of_line(
-        &mut self,
-        _: &InsertEndOfLine,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_insert_end_of_line(&mut self, _: &InsertEndOfLine, _: &mut Window, cx: &mut Cx) {
         // `A` 停在行尾之后（插入位置），与 `$` 不同。
         let row = self.vim_text().offset_to_point(self.vim_cursor_byte()).row;
         let target = self.vim_text().line_content_end_offset(row);
@@ -310,28 +280,19 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_move_vertical_in_mode(lines, window, cx);
     }
 
-    fn vim_next_word_start(
-        &mut self,
-        _: &NextWordStart,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_next_word_start(&mut self, _: &NextWordStart, window: &mut Window, cx: &mut Cx) {
         let count = self.vim_take_count();
         let from = self.vim_cursor();
-        let target =
-            self.vim_repeat_motion(from, count, |s, at| motion::next_word_start(s.vim_text(), at));
+        let target = self.vim_repeat_motion(from, count, |s, at| {
+            motion::next_word_start(s.vim_text(), at)
+        });
         if self.vim_try_operator(target, MotionKind::Exclusive, window, cx) {
             return;
         }
         self.vim_move_in_mode(target, cx);
     }
 
-    fn vim_previous_word_start(
-        &mut self,
-        _: &PreviousWordStart,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_previous_word_start(&mut self, _: &PreviousWordStart, window: &mut Window, cx: &mut Cx) {
         let count = self.vim_take_count();
         let from = self.vim_cursor();
         let target = self.vim_repeat_motion(from, count, |s, at| {
@@ -343,12 +304,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_move_in_mode(target, cx);
     }
 
-    fn vim_next_word_end(
-        &mut self,
-        _: &NextWordEnd,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_next_word_end(&mut self, _: &NextWordEnd, window: &mut Window, cx: &mut Cx) {
         let count = self.vim_take_count();
         let from = self.vim_cursor();
         let target =
@@ -359,12 +315,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_move_in_mode(target, cx);
     }
 
-    fn vim_start_of_line(
-        &mut self,
-        _: &StartOfLine,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_start_of_line(&mut self, _: &StartOfLine, window: &mut Window, cx: &mut Cx) {
         let _ = self.vim_take_count();
         let target = motion::start_of_line(self.vim_text(), self.vim_cursor());
         if self.vim_try_operator(target, MotionKind::Exclusive, window, cx) {
@@ -373,12 +324,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_move_in_mode(target, cx);
     }
 
-    fn vim_end_of_line(
-        &mut self,
-        _: &EndOfLine,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_end_of_line(&mut self, _: &EndOfLine, window: &mut Window, cx: &mut Cx) {
         let _ = self.vim_take_count();
         let target = motion::end_of_line(self.vim_text(), self.vim_cursor());
         if self.vim_try_operator(target, MotionKind::Inclusive, window, cx) {
@@ -387,12 +333,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_move_in_mode(target, cx);
     }
 
-    fn vim_start_of_document(
-        &mut self,
-        _: &StartOfDocument,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_start_of_document(&mut self, _: &StartOfDocument, window: &mut Window, cx: &mut Cx) {
         let _ = self.vim_take_count();
         if self.vim_try_operator(0, MotionKind::Linewise, window, cx) {
             return;
@@ -400,16 +341,12 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_move_in_mode(0, cx);
     }
 
-    fn vim_end_of_document(
-        &mut self,
-        _: &EndOfDocument,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_end_of_document(&mut self, _: &EndOfDocument, window: &mut Window, cx: &mut Cx) {
         let _ = self.vim_take_count();
-        let target = self
-            .vim_text()
-            .clip_offset(self.vim_text().len().saturating_sub(1), sum_tree::Bias::Left);
+        let target = self.vim_text().clip_offset(
+            self.vim_text().len().saturating_sub(1),
+            sum_tree::Bias::Left,
+        );
         if self.vim_try_operator(target, MotionKind::Linewise, window, cx) {
             return;
         }
@@ -418,48 +355,23 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
 
     // ==================== 操作符 ====================
 
-    fn vim_push_delete(
-        &mut self,
-        _: &PushDelete,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_delete(&mut self, _: &PushDelete, window: &mut Window, cx: &mut Cx) {
         self.vim_push_or_repeat_line(Operator::Delete, window, cx);
     }
 
-    fn vim_push_yank(
-        &mut self,
-        _: &PushYank,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_yank(&mut self, _: &PushYank, window: &mut Window, cx: &mut Cx) {
         self.vim_push_or_repeat_line(Operator::Yank, window, cx);
     }
 
-    fn vim_push_change(
-        &mut self,
-        _: &PushChange,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_change(&mut self, _: &PushChange, window: &mut Window, cx: &mut Cx) {
         self.vim_push_or_repeat_line(Operator::Change, window, cx);
     }
 
-    fn vim_push_object_inner(
-        &mut self,
-        _: &PushObjectInner,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_object_inner(&mut self, _: &PushObjectInner, window: &mut Window, cx: &mut Cx) {
         self.vim_push_object(false, window, cx);
     }
 
-    fn vim_push_object_around(
-        &mut self,
-        _: &PushObjectAround,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_object_around(&mut self, _: &PushObjectAround, window: &mut Window, cx: &mut Cx) {
         self.vim_push_object(true, window, cx);
     }
 
@@ -492,12 +404,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// 对象名（`w`）：完成 `diw` / `daw` / `ciw` 这类组合。
     ///
     /// 由键位表把对象前缀状态下的 `w` 绑定到本 action。
-    fn vim_object_word(
-        &mut self,
-        _: &ObjectWord,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_object_word(&mut self, _: &ObjectWord, window: &mut Window, cx: &mut Cx) {
         self.vim_object_key('w', window, cx);
     }
 
@@ -505,12 +412,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     ///
     /// 键位表把对象前缀状态下的每个对象键绑到 [`ObjectKey`]（带参数），
     /// 这里统一解析并执行。找不到对象时按 vim 语义「什么都不做」。
-    fn vim_object_key_action(
-        &mut self,
-        action: &ObjectKey,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_object_key_action(&mut self, action: &ObjectKey, window: &mut Window, cx: &mut Cx) {
         let Some(ch) = action.key.chars().next() else {
             return;
         };
@@ -537,12 +439,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// `x`：删除光标处字符。
-    fn vim_delete_char(
-        &mut self,
-        _: &DeleteChar,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_delete_char(&mut self, _: &DeleteChar, window: &mut Window, cx: &mut Cx) {
         let count = self.vim_take_count();
         self.vim_do_delete_char(count, window, cx);
     }
@@ -588,50 +485,25 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// `p` / `P`。
-    fn vim_paste_after(
-        &mut self,
-        _: &PasteAfter,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_paste_after(&mut self, _: &PasteAfter, window: &mut Window, cx: &mut Cx) {
         self.vim_do_paste(true, window, cx);
     }
 
-    fn vim_paste_before(
-        &mut self,
-        _: &PasteBefore,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_paste_before(&mut self, _: &PasteBefore, window: &mut Window, cx: &mut Cx) {
         self.vim_do_paste(false, window, cx);
     }
 
     /// `J`：连接下一行。
-    fn vim_join_lines(
-        &mut self,
-        _: &JoinLines,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_join_lines(&mut self, _: &JoinLines, window: &mut Window, cx: &mut Cx) {
         self.vim_do_join_lines(window, cx);
     }
 
     /// `>>` / `<<`：整行缩进 / 反缩进。
-    fn vim_indent(
-        &mut self,
-        _: &IndentLine,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_indent(&mut self, _: &IndentLine, window: &mut Window, cx: &mut Cx) {
         self.vim_do_indent_line(true, window, cx);
     }
 
-    fn vim_outdent(
-        &mut self,
-        _: &OutdentLine,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_outdent(&mut self, _: &OutdentLine, window: &mut Window, cx: &mut Cx) {
         self.vim_do_indent_line(false, window, cx);
     }
 
@@ -665,57 +537,27 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_do_change_to_end_of_line(window, cx);
     }
 
-    fn vim_yank_line(
-        &mut self,
-        _: &YankLine,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_yank_line(&mut self, _: &YankLine, window: &mut Window, cx: &mut Cx) {
         self.vim_do_yank_line(window, cx);
     }
 
-    fn vim_substitute_char(
-        &mut self,
-        _: &SubstituteChar,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_substitute_char(&mut self, _: &SubstituteChar, window: &mut Window, cx: &mut Cx) {
         self.vim_do_substitute_char(window, cx);
     }
 
-    fn vim_substitute_line(
-        &mut self,
-        _: &SubstituteLine,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_substitute_line(&mut self, _: &SubstituteLine, window: &mut Window, cx: &mut Cx) {
         self.vim_do_substitute_line(window, cx);
     }
 
-    fn vim_open_line_below(
-        &mut self,
-        _: &OpenLineBelow,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_open_line_below(&mut self, _: &OpenLineBelow, window: &mut Window, cx: &mut Cx) {
         self.vim_do_open_line(true, window, cx);
     }
 
-    fn vim_open_line_above(
-        &mut self,
-        _: &OpenLineAbove,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_open_line_above(&mut self, _: &OpenLineAbove, window: &mut Window, cx: &mut Cx) {
         self.vim_do_open_line(false, window, cx);
     }
 
-    fn vim_toggle_case(
-        &mut self,
-        _: &ToggleCase,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_toggle_case(&mut self, _: &ToggleCase, window: &mut Window, cx: &mut Cx) {
         let count = self.vim_take_count();
         if self.vim_mode_is_visual() {
             self.vim_do_visual_toggle_case(window, cx);
@@ -724,12 +566,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_do_toggle_case(count, window, cx);
     }
 
-    fn vim_matching_bracket(
-        &mut self,
-        _: &MatchingBracket,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_matching_bracket(&mut self, _: &MatchingBracket, _: &mut Window, cx: &mut Cx) {
         self.vim_do_matching_bracket(cx);
     }
 
@@ -763,32 +600,17 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
 
     // ==================== 翻页与窗口定位 ====================
 
-    fn vim_half_page_down(
-        &mut self,
-        _: &HalfPageDown,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_half_page_down(&mut self, _: &HalfPageDown, window: &mut Window, cx: &mut Cx) {
         let _ = self.vim_take_count();
         self.vim_do_half_page(true, window, cx);
     }
 
-    fn vim_half_page_up(
-        &mut self,
-        _: &HalfPageUp,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_half_page_up(&mut self, _: &HalfPageUp, window: &mut Window, cx: &mut Cx) {
         let _ = self.vim_take_count();
         self.vim_do_half_page(false, window, cx);
     }
 
-    fn vim_page_down(
-        &mut self,
-        _: &PageDown,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_page_down(&mut self, _: &PageDown, window: &mut Window, cx: &mut Cx) {
         self.vim_host_page_down(window, cx);
     }
 
@@ -800,32 +622,17 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_do_window_top(cx);
     }
 
-    fn vim_window_middle(
-        &mut self,
-        _: &WindowMiddle,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_window_middle(&mut self, _: &WindowMiddle, _: &mut Window, cx: &mut Cx) {
         self.vim_do_window_middle(cx);
     }
 
-    fn vim_window_bottom(
-        &mut self,
-        _: &WindowBottom,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_window_bottom(&mut self, _: &WindowBottom, _: &mut Window, cx: &mut Cx) {
         self.vim_do_window_bottom(cx);
     }
 
     // ==================== 查找 ====================
 
-    fn vim_search_word_forward(
-        &mut self,
-        _: &SearchWordForward,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_search_word_forward(&mut self, _: &SearchWordForward, window: &mut Window, cx: &mut Cx) {
         self.vim_search_word_impl(true, window, cx);
     }
 
@@ -838,77 +645,37 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_search_word_impl(false, window, cx);
     }
 
-    fn vim_search_next(
-        &mut self,
-        _: &SearchNext,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_search_next(&mut self, _: &SearchNext, window: &mut Window, cx: &mut Cx) {
         self.vim_search_step(true, window, cx);
     }
 
-    fn vim_search_prev(
-        &mut self,
-        _: &SearchPrev,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_search_prev(&mut self, _: &SearchPrev, window: &mut Window, cx: &mut Cx) {
         self.vim_search_step(false, window, cx);
     }
 
     // ==================== 等待一个字符的命令 ====================
 
-    fn vim_push_find_forward(
-        &mut self,
-        _: &PushFindForward,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_find_forward(&mut self, _: &PushFindForward, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_char(PendingChar::FindForward, cx);
     }
 
-    fn vim_push_find_before(
-        &mut self,
-        _: &PushFindBefore,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_find_before(&mut self, _: &PushFindBefore, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_char(PendingChar::FindBefore, cx);
     }
 
-    fn vim_push_find_backward(
-        &mut self,
-        _: &PushFindBackward,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_find_backward(&mut self, _: &PushFindBackward, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_char(PendingChar::FindBackward, cx);
     }
 
-    fn vim_push_find_after(
-        &mut self,
-        _: &PushFindAfter,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_find_after(&mut self, _: &PushFindAfter, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_char(PendingChar::FindAfter, cx);
     }
 
-    fn vim_push_replace(
-        &mut self,
-        _: &PushReplace,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_replace(&mut self, _: &PushReplace, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_char(PendingChar::Replace, cx);
     }
 
-    fn vim_repeat_find(
-        &mut self,
-        _: &RepeatFind,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_repeat_find(&mut self, _: &RepeatFind, window: &mut Window, cx: &mut Cx) {
         self.vim_do_repeat_find(false, window, cx);
     }
 
@@ -921,147 +688,72 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         self.vim_do_repeat_find(true, window, cx);
     }
 
-    fn vim_toggle_comment(
-        &mut self,
-        _: &ToggleComment,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Cx) {
         self.vim_toggle_comment_impl(window, cx);
     }
 
     // ==================== Visual 模式 ====================
 
-    fn vim_visual_char(
-        &mut self,
-        _: &VisualChar,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_char(&mut self, _: &VisualChar, _: &mut Window, cx: &mut Cx) {
         self.vim_do_enter_visual(false, cx);
     }
 
-    fn vim_visual_line(
-        &mut self,
-        _: &VisualLine,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_line(&mut self, _: &VisualLine, _: &mut Window, cx: &mut Cx) {
         self.vim_do_enter_visual(true, cx);
     }
 
-    fn vim_visual_swap_ends(
-        &mut self,
-        _: &VisualSwapEnds,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_swap_ends(&mut self, _: &VisualSwapEnds, _: &mut Window, cx: &mut Cx) {
         self.vim_do_visual_swap_ends(cx);
     }
 
-    fn vim_reselect_visual(
-        &mut self,
-        _: &ReselectVisual,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_reselect_visual(&mut self, _: &ReselectVisual, window: &mut Window, cx: &mut Cx) {
         self.vim_do_reselect_visual(window, cx);
     }
 
     /// `"`：等待一个寄存器名。
-    fn vim_push_register(
-        &mut self,
-        _: &PushRegister,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_register(&mut self, _: &PushRegister, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_char(PendingChar::Register, cx);
     }
 
     /// `m`：等待标记名（写入）。
-    fn vim_push_set_mark(
-        &mut self,
-        _: &PushSetMark,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_set_mark(&mut self, _: &PushSetMark, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_set_mark(cx);
     }
 
     /// `` ` ``：跳到标记的精确位置。
-    fn vim_push_jump_mark(
-        &mut self,
-        _: &PushJumpMark,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_jump_mark(&mut self, _: &PushJumpMark, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_jump_mark(false, cx);
     }
 
     /// `'`：跳到标记所在行的首个非空白字符。
-    fn vim_push_jump_mark_line(
-        &mut self,
-        _: &PushJumpMarkLine,
-        _: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_push_jump_mark_line(&mut self, _: &PushJumpMarkLine, _: &mut Window, cx: &mut Cx) {
         self.vim_do_push_jump_mark(true, cx);
     }
 
     /// `.`：重复上次修改。
-    fn vim_repeat_change(
-        &mut self,
-        _: &RepeatChange,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_repeat_change(&mut self, _: &RepeatChange, window: &mut Window, cx: &mut Cx) {
         self.vim_do_repeat_change(window, cx);
     }
 
     /// 可视模式下的 `d` / `y` / `c` / `x` / `s`。
-    fn vim_visual_delete(
-        &mut self,
-        _: &VisualDelete,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_delete(&mut self, _: &VisualDelete, window: &mut Window, cx: &mut Cx) {
         self.vim_do_visual_operator(Operator::Delete, window, cx);
     }
 
-    fn vim_visual_yank(
-        &mut self,
-        _: &VisualYank,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_yank(&mut self, _: &VisualYank, window: &mut Window, cx: &mut Cx) {
         self.vim_do_visual_operator(Operator::Yank, window, cx);
     }
 
-    fn vim_visual_change(
-        &mut self,
-        _: &VisualChange,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_change(&mut self, _: &VisualChange, window: &mut Window, cx: &mut Cx) {
         self.vim_do_visual_operator(Operator::Change, window, cx);
     }
 
     /// 可视模式下的 `>` / `<`。
-    fn vim_visual_indent(
-        &mut self,
-        _: &VisualIndent,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_indent(&mut self, _: &VisualIndent, window: &mut Window, cx: &mut Cx) {
         self.vim_do_visual_indent(true, window, cx);
     }
 
-    fn vim_visual_outdent(
-        &mut self,
-        _: &VisualOutdent,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_visual_outdent(&mut self, _: &VisualOutdent, window: &mut Window, cx: &mut Cx) {
         self.vim_do_visual_indent(false, window, cx);
     }
 
@@ -1069,13 +761,9 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     ///
     /// 在 `vim_push_*` 里检测「栈顶已是同一个操作符」即可实现，不需要为
     /// `dd` 单独绑定键位——这样 `yy`、`cc` 自动获得同样语义。
-    fn vim_push_or_repeat_line(
-        &mut self,
-        operator: Operator,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let repeat = self.vim_state()
+    fn vim_push_or_repeat_line(&mut self, operator: Operator, window: &mut Window, cx: &mut Cx) {
+        let repeat = self
+            .vim_state()
             .and_then(|vim| vim.operator_stack.last())
             .is_some_and(|top| *top == operator);
         if repeat {
@@ -1113,12 +801,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// 纵向移动；可视模式下同步选区。
-    fn vim_move_vertical_in_mode(
-        &mut self,
-        lines: isize,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_move_vertical_in_mode(&mut self, lines: isize, window: &mut Window, cx: &mut Cx) {
         if self.vim_mode_is_visual() {
             // 纵向移动按「目标行 + 原列」算，结果记进 `visual_head`。
             let target = self.vim_visual_vertical_target(lines);
@@ -1135,7 +818,8 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// 可视模式下纵向移动的落点：同列、上/下一行，行短则钳到行尾字符。
     fn vim_visual_vertical_target(&self, lines: isize) -> usize {
         let text = self.vim_text();
-        let head = self.vim_state()
+        let head = self
+            .vim_state()
             .and_then(|vim| vim.visual_head)
             .unwrap_or(0);
         let row = text.offset_to_point(head).row;
@@ -1195,7 +879,9 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// 每个会用到计数的命令都必须调用它，**即使不使用返回值**：否则残留的
     /// 计数会被后续命令误用（`3j` 之后 `dw` 会删 3 个词）。
     fn vim_take_count(&mut self) -> usize {
-        self.vim_state_mut().map(|vim| vim.take_count()).unwrap_or(1)
+        self.vim_state_mut()
+            .map(|vim| vim.take_count())
+            .unwrap_or(1)
     }
 
     /// 把一次「单步移动」重复 `count` 次，返回最终落点。
@@ -1244,12 +930,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
 
     /// 纵向移动的落点。复用 `move_vertical` 的目标计算需要真实移动，
     /// 所以这里退化为「同列、上/下一行」——行长度不足时钳到行尾。
-    fn vim_motion_vertical(
-        &self,
-        lines: isize,
-        _window: &mut Window,
-        _cx: &mut Cx,
-    ) -> usize {
+    fn vim_motion_vertical(&self, lines: isize, _window: &mut Window, _cx: &mut Cx) -> usize {
         let text = self.vim_text();
         let cursor = self.vim_cursor_byte();
         let row = text.offset_to_point(cursor).row;
@@ -1706,7 +1387,9 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
                                 .ok()
                                 .is_some_and(char::is_whitespace)
                         {
-                            offset = self.vim_text().clip_offset(offset + 1, sum_tree::Bias::Right);
+                            offset = self
+                                .vim_text()
+                                .clip_offset(offset + 1, sum_tree::Bias::Right);
                         }
                         offset
                     };
@@ -1809,12 +1492,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     // ==================== 单键命令 ====================
 
     /// `x`：删除光标处字符。
-    fn vim_do_delete_char(
-        &mut self,
-        count: usize,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_delete_char(&mut self, count: usize, window: &mut Window, cx: &mut Cx) {
         let cursor = self.vim_cursor_byte();
         let row = self.vim_text().offset_to_point(cursor).row;
         let line_end = self.vim_text().line_content_end_offset(row);
@@ -1882,12 +1560,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// `p`：在光标后粘贴。
     ///
     /// 行级内容插到下一行，字符级内容插到光标之后。
-    fn vim_do_paste(
-        &mut self,
-        after: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_paste(&mut self, after: bool, window: &mut Window, cx: &mut Cx) {
         self.vim_paste(after, window, cx);
     }
 
@@ -1913,7 +1586,10 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
                 if is_last_line {
                     (self.vim_text().len(), format!("\n{content}"))
                 } else {
-                    (self.vim_text().line_start_offset(row + 1), content.to_string())
+                    (
+                        self.vim_text().line_start_offset(row + 1),
+                        content.to_string(),
+                    )
                 }
             } else {
                 (self.vim_text().line_start_offset(row), content.to_string())
@@ -1979,12 +1655,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// `>>` / `<<`：整行缩进/反缩进。
     /// 直接改行首空白，不走 `indent_inline`：后者在空光标时是「插入一个缩进
     /// 单元」而非「整行缩进」，与 vim 的 `>>` 语义不同。
-    fn vim_do_indent_line(
-        &mut self,
-        indent: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_indent_line(&mut self, indent: bool, window: &mut Window, cx: &mut Cx) {
         let cursor = self.vim_cursor_byte();
         let row = self.vim_text().offset_to_point(cursor).row;
         let line_start = self.vim_text().line_start_offset(row);
@@ -2042,22 +1713,14 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// `D`：删到行尾（`d$` 的等价单键形式）。
-    fn vim_do_delete_to_end_of_line(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_delete_to_end_of_line(&mut self, window: &mut Window, cx: &mut Cx) {
         let cursor = self.vim_cursor_byte();
         let target = motion::end_of_line(self.vim_text(), cursor);
         self.vim_apply_operator(Operator::Delete, target, MotionKind::Inclusive, window, cx);
     }
 
     /// `C`：改到行尾并进入 Insert（`c$` 的等价单键形式）。
-    fn vim_do_change_to_end_of_line(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_change_to_end_of_line(&mut self, window: &mut Window, cx: &mut Cx) {
         let cursor = self.vim_cursor_byte();
         let target = motion::end_of_line(self.vim_text(), cursor);
         self.vim_apply_operator(Operator::Change, target, MotionKind::Inclusive, window, cx);
@@ -2079,7 +1742,9 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
             self.vim_switch_mode(VimMode::Insert, cx);
             return;
         }
-        let end = self.vim_text().clip_offset(cursor + 1, sum_tree::Bias::Right);
+        let end = self
+            .vim_text()
+            .clip_offset(cursor + 1, sum_tree::Bias::Right);
         self.vim_yank_to_clipboard(cursor..end, MotionKind::Exclusive, cx);
         self.vim_replace_range(cursor..end, "", window, cx);
         self.vim_move_to(cursor, None, cx);
@@ -2117,12 +1782,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     /// `o` / `O`：在上方或下方开新行并进入 Insert。
     ///
     /// 新行沿用当前行的缩进（vim 的 `autoindent` 行为）。
-    fn vim_do_open_line(
-        &mut self,
-        below: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_open_line(&mut self, below: bool, window: &mut Window, cx: &mut Cx) {
         let cursor = self.vim_cursor_byte();
         let row = self.vim_text().offset_to_point(cursor).row;
         let line_start = self.vim_text().line_start_offset(row);
@@ -2153,12 +1813,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// `~`：切换光标处字符的大小写，并把光标右移一格。
-    fn vim_do_toggle_case(
-        &mut self,
-        count: usize,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_toggle_case(&mut self, count: usize, window: &mut Window, cx: &mut Cx) {
         let cursor = self.vim_cursor_byte();
         let row = self.vim_text().offset_to_point(cursor).row;
         let line_end = self.vim_text().line_content_end_offset(row);
@@ -2197,11 +1852,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// 可视模式下的 `~`：切换整个选区的大小写并退出可视。
-    fn vim_do_visual_toggle_case(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_visual_toggle_case(&mut self, window: &mut Window, cx: &mut Cx) {
         let Some(range) = self.vim_visual_range() else {
             self.vim_do_leave_visual(cx);
             return;
@@ -2272,7 +1923,8 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
         let first_row = self.vim_visible_top_line();
         let offset_rows = ((visible_rows.saturating_sub(1)) as f32 * fraction).round() as usize;
 
-        let target_row = (first_row + offset_rows).min(self.vim_text().lines_len().saturating_sub(1));
+        let target_row =
+            (first_row + offset_rows).min(self.vim_text().lines_len().saturating_sub(1));
         let line_start = self.vim_text().line_start_offset(target_row);
         let target = motion::first_non_whitespace(self.vim_text(), line_start);
         self.vim_move_to(target, None, cx);
@@ -2294,12 +1946,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// `ctrl-d` / `ctrl-u`：半页滚动，光标随之移动。
-    fn vim_do_half_page(
-        &mut self,
-        down: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_half_page(&mut self, down: bool, window: &mut Window, cx: &mut Cx) {
         let visible_rows = self.vim_visible_rows();
         if visible_rows == 0 {
             return;
@@ -2340,12 +1987,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// 收到待决字符时执行对应命令。返回 `true` 表示已消费。
-    fn vim_do_apply_pending_char(
-        &mut self,
-        ch: char,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) -> bool {
+    fn vim_do_apply_pending_char(&mut self, ch: char, window: &mut Window, cx: &mut Cx) -> bool {
         let Some(kind) = self.vim_state().and_then(|vim| vim.pending_char) else {
             return false;
         };
@@ -2379,7 +2021,9 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
                     cx.notify();
                     return true;
                 }
-                let end = self.vim_text().clip_offset(cursor + 1, sum_tree::Bias::Right);
+                let end = self
+                    .vim_text()
+                    .clip_offset(cursor + 1, sum_tree::Bias::Right);
                 let replacement = ch.to_string();
                 self.vim_replace_range(cursor..end, &replacement, window, cx);
                 // `replace_text_in_range_silent` 会把光标移到替换内容之后；
@@ -2428,12 +2072,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     }
 
     /// `;` / `,`：重复上次字符查找（`,` 反向）。
-    fn vim_do_repeat_find(
-        &mut self,
-        reversed: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_repeat_find(&mut self, reversed: bool, window: &mut Window, cx: &mut Cx) {
         let Some(last) = self.vim_state().and_then(|vim| vim.last_find) else {
             return;
         };
@@ -2522,7 +2161,8 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
 
     /// `o`（Visual 下）：把光标移到选区另一端。
     fn vim_do_visual_swap_ends(&mut self, cx: &mut Cx) {
-        let Some((anchor, head)) = self.vim_state()
+        let Some((anchor, head)) = self
+            .vim_state()
             .and_then(|vim| Some((vim.visual_anchor?, vim.visual_head?)))
         else {
             return;
@@ -2643,13 +2283,9 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     ///
     /// 这是 `v` 之后按 `d`/`y`/`c` 的路径：选区已由
     /// [`Self::vim_sync_visual_selection`] 维护，这里直接取用。
-    fn vim_do_visual_operator(
-        &mut self,
-        operator: Operator,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let linewise = self.vim_state()
+    fn vim_do_visual_operator(&mut self, operator: Operator, window: &mut Window, cx: &mut Cx) {
+        let linewise = self
+            .vim_state()
             .is_some_and(|vim| vim.mode == VimMode::VisualLine);
         // 范围取自「锚点 → 可视头」，含头所在字符（行可视则扩到整行）。
         let range = self.vim_visual_range().unwrap_or(0..0);
@@ -2680,12 +2316,7 @@ pub trait VimActions<Cx: VimContext>: VimHost<Cx> {
     ///
     /// 从**最后一行往前**逐行处理：前面的插入会平移后面行的偏移，倒序处理
     /// 则每行的行首位置在改动时仍然有效。
-    fn vim_do_visual_indent(
-        &mut self,
-        indent: bool,
-        window: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn vim_do_visual_indent(&mut self, indent: bool, window: &mut Window, cx: &mut Cx) {
         // 范围取自锚点与可视头（含尾），行可视则扩到整行。
         let Some(range) = self.vim_visual_range() else {
             self.vim_do_leave_visual(cx);

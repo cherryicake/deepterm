@@ -217,8 +217,7 @@ impl gpui::Element for ScrollbarElement {
                 } else if event.position.y < thumb_bounds_for_down.origin.y {
                     // Track above the thumb: page up (towards older scrollback).
                     terminal_for_down.update(cx, |t, cx| {
-                        let (_, viewport_lines, current, max_scroll_lines) =
-                            t.scrollbar_metrics();
+                        let (_, viewport_lines, current, max_scroll_lines) = t.scrollbar_metrics();
                         let target = current.saturating_add(viewport_lines).min(max_scroll_lines);
                         t.set_display_offset(target, cx);
                     });
@@ -260,8 +259,7 @@ impl gpui::Element for ScrollbarElement {
 
                 terminal.update(cx, |t, cx| {
                     let line_height = t.terminal_bounds.line_height;
-                    let (total_lines, viewport_lines, _, max_scroll_lines) =
-                        t.scrollbar_metrics();
+                    let (total_lines, viewport_lines, _, max_scroll_lines) = t.scrollbar_metrics();
                     let Some((_, thumb_size)) = calculate_thumb_metrics(
                         total_lines,
                         viewport_lines,
@@ -277,10 +275,8 @@ impl gpui::Element for ScrollbarElement {
 
                     // Keep the pointer's initial grab offset inside the thumb so
                     // the thumb tracks the cursor 1:1 instead of snapping its top.
-                    let thumb_start = (mouse_y - offset)
-                        .clamp(px(0.0), viewport_size - thumb_size);
-                    let percentage =
-                        thumb_start.as_f32() / (viewport_size - thumb_size).as_f32();
+                    let thumb_start = (mouse_y - offset).clamp(px(0.0), viewport_size - thumb_size);
+                    let percentage = thumb_start.as_f32() / (viewport_size - thumb_size).as_f32();
 
                     // percentage 0.0 = top (oldest) -> display_offset = max_scroll_lines
                     // percentage 1.0 = bottom (newest) -> display_offset = 0

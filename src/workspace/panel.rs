@@ -1,8 +1,8 @@
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt as _, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, Render, SharedString, Styled, Window, div, ease_out_quint,
-    px, svg,
+    InteractiveElement, IntoElement, Render, SharedString, Styled, Window, div, ease_out_quint, px,
+    svg,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1695,8 +1695,8 @@ impl Render for Panel {
         // 未选中的终端面板盖一层很轻的遮罩压暗/弱化：不靠边框区分选中态。
         // 透明度按主题底色自适应；悬停时淡到一半，提示「可点击选中」。
         // 覆盖层是纯 div（无 listener/hitbox），不会拦截终端鼠标输入。
-        let unselected_mask = (is_terminal && !visually_selected)
-            .then(|| cx.theme().unselected_panel_mask(card_bg));
+        let unselected_mask =
+            (is_terminal && !visually_selected).then(|| cx.theme().unselected_panel_mask(card_bg));
         let mask_hovered = self.is_hovered;
         let mask_animation_key = format!("panel-mask-{}-{}", self.panel_id, mask_hovered);
         let (mask_start, mask_end) = if mask_hovered { (1.0, 0.5) } else { (0.5, 1.0) };

@@ -698,11 +698,7 @@ fn run_terminal(
                                 if delivered {
                                     replies.discard_since(mark);
                                 }
-                                drain_listener_replies(
-                                    &listener_rx,
-                                    delivered,
-                                    &mut pending_write,
-                                );
+                                drain_listener_replies(&listener_rx, delivered, &mut pending_write);
                             }
                             Err(e)
                                 if matches!(

@@ -154,6 +154,89 @@ fn log_errors(errors: &[String]) {
     }
 }
 
+/// 是否按下了「语义上的 secondary 修饰键」（macOS 的 Cmd / 其余平台的 Ctrl）。
+///
+/// gpui 0.3.0 把 `Modifiers::secondary` 改成了 `secondary(&App)`（它要按
+/// host OS 判定）。DeepTerm 是原生构建，`cfg!` 与 `app.platform_info().is_mac()`
+/// 在这里完全等价，用 `cfg!` 就不必让「只判一下修饰键」的键盘处理、纯函数
+/// 和单测都层层传 `&App`。
+/// 只按下 secondary 修饰键的 [`gpui::Modifiers`]（`secondary_key` 的本地版）。
+///
+/// 仅测试使用（正式代码走 `binding()`）。
+///
+/// 0.3.0 的 `Modifiers::secondary_key(cx)` 需要 `&App`，而纯 `#[test]` 里
+/// 拿不到 App；原生构建下这个组合就是确定值，直接构造即可。
+#[cfg(test)]
+pub(crate) fn secondary_modifiers() -> gpui::Modifiers {
+    let mut modifiers = gpui::Modifiers::default();
+    if cfg!(target_os = "macos") {
+        modifiers.platform = true;
+    } else {
+        modifiers.control = true;
+    }
+    modifiers
+}
+
+pub(crate) fn is_secondary(modifiers: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+/// 当前编译目标对应的 [`gpui::OperatingSystem`]。
+///
+/// gpui 0.3.0 的 `KeyContext::new_with_defaults` / `Modifiers::secondary_key`
+/// 需要显式传入宿主 OS（它们不再在内部用 `cfg!` 猜）。原生构建下编译目标
+/// 就是宿主，所以这里用 `cfg!` 直接给出。
+pub(crate) fn default_operating_system() -> gpui::OperatingSystem {
+    if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else {
+        gpui::OperatingSystem::Linux
+    }
+}
+
+/// 带默认条目的空 `KeyContext`（仅测试使用）。
+#[cfg(test)]
+pub(crate) fn default_key_context() -> gpui::KeyContext {
+    gpui::KeyContext::new_with_defaults(default_operating_system())
+}
+
+/// 构造一条静态键位绑定，**允许 `secondary-` 前缀**。
+///
+/// gpui 0.3.0 把 `KeyBinding::new` 收紧成「用 `Keystroke::parse` 解析、且只收
+/// `&'static str`」，而 `secondary-` 必须知道宿主 OS 才能展开成 cmd / ctrl，
+/// 于是 `new` 对它会直接 panic（`InvalidKeystrokeError { keystroke: "secondary-c" }`）。
+/// `KeyBinding::load` 带 `&App`，能拿到 `platform_info().os`。
+///
+/// 我们全仓库有几十条 `secondary-` 绑定（mac ⌘ / 其它平台 Ctrl），统一走这个
+/// 包装层，调用点不必各自判断平台。
+pub fn binding<A: gpui::Action>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+    cx: &gpui::App,
+) -> gpui::KeyBinding {
+    let context_predicate = context.map(|context| {
+        std::rc::Rc::new(
+            gpui::KeyBindingContextPredicate::parse(context).expect("上下文谓词应可解析"),
+        )
+    });
+    gpui::KeyBinding::load(
+        keystrokes,
+        Box::new(action),
+        context_predicate,
+        false,
+        None,
+        cx,
+    )
+    .expect("键序列应可解析")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,87 +971,4 @@ mod tests {
             );
         });
     }
-}
-
-/// 是否按下了「语义上的 secondary 修饰键」（macOS 的 Cmd / 其余平台的 Ctrl）。
-///
-/// gpui 0.3.0 把 `Modifiers::secondary` 改成了 `secondary(&App)`（它要按
-/// host OS 判定）。DeepTerm 是原生构建，`cfg!` 与 `app.platform_info().is_mac()`
-/// 在这里完全等价，用 `cfg!` 就不必让「只判一下修饰键」的键盘处理、纯函数
-/// 和单测都层层传 `&App`。
-/// 只按下 secondary 修饰键的 [`gpui::Modifiers`]（`secondary_key` 的本地版）。
-///
-/// 仅测试使用（正式代码走 `binding()`）。
-///
-/// 0.3.0 的 `Modifiers::secondary_key(cx)` 需要 `&App`，而纯 `#[test]` 里
-/// 拿不到 App；原生构建下这个组合就是确定值，直接构造即可。
-#[cfg(test)]
-pub(crate) fn secondary_modifiers() -> gpui::Modifiers {
-    let mut modifiers = gpui::Modifiers::default();
-    if cfg!(target_os = "macos") {
-        modifiers.platform = true;
-    } else {
-        modifiers.control = true;
-    }
-    modifiers
-}
-
-pub(crate) fn is_secondary(modifiers: &gpui::Modifiers) -> bool {
-    if cfg!(target_os = "macos") {
-        modifiers.platform
-    } else {
-        modifiers.control
-    }
-}
-
-/// 当前编译目标对应的 [`gpui::OperatingSystem`]。
-///
-/// gpui 0.3.0 的 `KeyContext::new_with_defaults` / `Modifiers::secondary_key`
-/// 需要显式传入宿主 OS（它们不再在内部用 `cfg!` 猜）。原生构建下编译目标
-/// 就是宿主，所以这里用 `cfg!` 直接给出。
-pub(crate) fn default_operating_system() -> gpui::OperatingSystem {
-    if cfg!(target_os = "macos") {
-        gpui::OperatingSystem::Mac
-    } else if cfg!(target_os = "windows") {
-        gpui::OperatingSystem::Windows
-    } else {
-        gpui::OperatingSystem::Linux
-    }
-}
-
-/// 带默认条目的空 `KeyContext`（仅测试使用）。
-#[cfg(test)]
-pub(crate) fn default_key_context() -> gpui::KeyContext {
-    gpui::KeyContext::new_with_defaults(default_operating_system())
-}
-
-/// 构造一条静态键位绑定，**允许 `secondary-` 前缀**。
-///
-/// gpui 0.3.0 把 `KeyBinding::new` 收紧成「用 `Keystroke::parse` 解析、且只收
-/// `&'static str`」，而 `secondary-` 必须知道宿主 OS 才能展开成 cmd / ctrl，
-/// 于是 `new` 对它会直接 panic（`InvalidKeystrokeError { keystroke: "secondary-c" }`）。
-/// `KeyBinding::load` 带 `&App`，能拿到 `platform_info().os`。
-///
-/// 我们全仓库有几十条 `secondary-` 绑定（mac ⌘ / 其它平台 Ctrl），统一走这个
-/// 包装层，调用点不必各自判断平台。
-pub fn binding<A: gpui::Action>(
-    keystrokes: &str,
-    action: A,
-    context: Option<&str>,
-    cx: &gpui::App,
-) -> gpui::KeyBinding {
-    let context_predicate = context.map(|context| {
-        std::rc::Rc::new(
-            gpui::KeyBindingContextPredicate::parse(context).expect("上下文谓词应可解析"),
-        )
-    });
-    gpui::KeyBinding::load(
-        keystrokes,
-        Box::new(action),
-        context_predicate,
-        false,
-        None,
-        cx,
-    )
-    .expect("键序列应可解析")
 }

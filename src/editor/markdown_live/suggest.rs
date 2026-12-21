@@ -127,9 +127,8 @@ pub fn heading_suggestions(headings: &[(usize, u8, String)], query: &str) -> Vec
     let mut out = Vec::new();
     for (_, level, title) in headings {
         let slug = slugger.slug(title);
-        let hit = q.is_empty()
-            || title.to_lowercase().contains(&q)
-            || slug.to_lowercase().contains(&q);
+        let hit =
+            q.is_empty() || title.to_lowercase().contains(&q) || slug.to_lowercase().contains(&q);
         if hit {
             out.push(Suggestion {
                 label: title.clone(),
@@ -169,13 +168,7 @@ fn escape_destination(path: &str) -> String {
 }
 
 fn walk_files(base: &Path, images_only: bool) -> Vec<String> {
-    fn walk(
-        dir: &Path,
-        base: &Path,
-        depth: usize,
-        images_only: bool,
-        out: &mut Vec<String>,
-    ) {
+    fn walk(dir: &Path, base: &Path, depth: usize, images_only: bool, out: &mut Vec<String>) {
         if depth > MAX_DEPTH || out.len() >= MAX_FILES {
             return;
         }
@@ -192,8 +185,7 @@ fn walk_files(base: &Path, images_only: bool) -> Vec<String> {
                 if name.starts_with('.') {
                     return None;
                 }
-                if is_dir && matches!(name.as_str(), "node_modules" | "target" | "dist" | "build")
-                {
+                if is_dir && matches!(name.as_str(), "node_modules" | "target" | "dist" | "build") {
                     return None;
                 }
                 Some((name, path, is_dir))

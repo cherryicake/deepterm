@@ -2086,7 +2086,6 @@ impl Render for AppWindow {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -86,7 +86,11 @@ pub fn tsv_to_table(clip: &str) -> Option<String> {
         .map(|line| line.split('\t').map(|c| c.trim().to_string()).collect())
         .collect();
     let mut cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    while cols > 1 && rows.iter().all(|r| r.get(cols - 1).is_none_or(|c| c.is_empty())) {
+    while cols > 1
+        && rows
+            .iter()
+            .all(|r| r.get(cols - 1).is_none_or(|c| c.is_empty()))
+    {
         cols -= 1;
     }
     if cols < 2 {
@@ -95,10 +99,7 @@ pub fn tsv_to_table(clip: &str) -> Option<String> {
     for row in &mut rows {
         row.resize(cols, String::new());
     }
-    let cell = |s: &str| {
-        s.replace('|', "\\|")
-            .replace('\n', "<br>")
-    };
+    let cell = |s: &str| s.replace('|', "\\|").replace('\n', "<br>");
     let mut out = String::new();
     let push_row = |out: &mut String, row: &[String]| {
         out.push('|');
@@ -147,9 +148,15 @@ mod tests {
     #[test]
     fn image_url_on_empty_line_inserts_image() {
         let clip = "https://example.com/a.png?raw=1";
-        assert_eq!(transform(clip, None, "   "), "![](https://example.com/a.png?raw=1)");
+        assert_eq!(
+            transform(clip, None, "   "),
+            "![](https://example.com/a.png?raw=1)"
+        );
         assert_eq!(transform(clip, None, "existing"), clip);
-        assert_eq!(transform("https://example.com/page.html", None, ""), "https://example.com/page.html");
+        assert_eq!(
+            transform("https://example.com/page.html", None, ""),
+            "https://example.com/page.html"
+        );
     }
 
     #[test]
@@ -165,6 +172,9 @@ mod tests {
             Some("| a\\|b | c |\n| --- | --- |\n| 1 |  |")
         );
         assert_eq!(tsv_to_table("plain lines\nno tabs"), None);
-        assert_eq!(tsv_to_table("a\tb"), Some("| a | b |\n| --- | --- |".into()));
+        assert_eq!(
+            tsv_to_table("a\tb"),
+            Some("| a | b |\n| --- | --- |".into())
+        );
     }
 }

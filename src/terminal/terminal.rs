@@ -6353,7 +6353,10 @@ mod tests {
             }
             t.update_last_content(true);
             let max_offset = t.scrollbar_metrics().3;
-            assert!(max_offset >= 40, "测试需要足够 scrollback，实际 {max_offset}");
+            assert!(
+                max_offset >= 40,
+                "测试需要足够 scrollback，实际 {max_offset}"
+            );
             let snapshot_offset = t.last_content.display_offset;
 
             t.set_display_offset(10, cx);
@@ -6413,9 +6416,7 @@ mod tests {
             // 精确像素滚动：半行 8px 不滚，再 8px 滚一行，再来两个 8px
             // 继续保留余数，总计精确 2 行。
             let before = offset(t);
-            let pixels = |py: f32| {
-                gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(py)))
-            };
+            let pixels = |py: f32| gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(py)));
             t.scroll_wheel(&ev(pixels(8.0), gpui::TouchPhase::Started), 1.0);
             assert_eq!(offset(t), before, "不足一行不应滚动");
             t.scroll_wheel(&ev(pixels(8.0), gpui::TouchPhase::Moved), 1.0);
@@ -6427,10 +6428,7 @@ mod tests {
             // 一次滑过一整个视口高度（24 行 = 384px）：不应因按视口高度
             // 取模而被吞行/错位。
             let before = offset(t);
-            t.scroll_wheel(
-                &ev(pixels(24.0 * 16.0), gpui::TouchPhase::Started),
-                1.0,
-            );
+            t.scroll_wheel(&ev(pixels(24.0 * 16.0), gpui::TouchPhase::Started), 1.0);
             assert_eq!(offset(t), before + 24, "跨越一个视口高度仍应精确滚 24 行");
 
             // Ended 时把超过半行的余数结算成一行。

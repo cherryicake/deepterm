@@ -577,9 +577,7 @@ fn raw_reveal_line(line: &str, block: &Block) -> bool {
         _ => return true,
     };
     let rest = line.get(content..).unwrap_or("").trim_start();
-    rest.eq_ignore_ascii_case("[TOC]")
-        || rest.starts_with("![")
-        || rest.starts_with("[!")
+    rest.eq_ignore_ascii_case("[TOC]") || rest.starts_with("![") || rest.starts_with("[!")
 }
 
 /// Plan a single row, including callout-card tracking and the callout-opener
@@ -1470,32 +1468,17 @@ mod granular_reveal_tests {
     fn prose_cursor_reveals_only_touched_element_markers() {
         let ls = lines("see **bold** and [link](https://x.dev) ok\n");
         let refs = defs_for_plain(&ls);
-        let plain = plan_rows_with_refs(
-            &ls,
-            &classify_document(&ls),
-            &refs,
-            reveal_at(0, 2),
-        );
+        let plain = plan_rows_with_refs(&ls, &classify_document(&ls), &refs, reveal_at(0, 2));
         assert!(plain[0].plan.revealed);
         assert_eq!(plain[0].plan.visible, "see bold and link ok");
         let bold_col = "see **bold**".find("bold").unwrap() + 1;
-        let bold = plan_rows_with_refs(
-            &ls,
-            &classify_document(&ls),
-            &refs,
-            reveal_at(0, bold_col),
-        );
+        let bold = plan_rows_with_refs(&ls, &classify_document(&ls), &refs, reveal_at(0, bold_col));
         assert_eq!(bold[0].plan.visible, "see **bold** and link ok");
         let link_col = "see **bold** and [link](https://x.dev) ok"
             .find("link")
             .unwrap()
             + 1;
-        let link = plan_rows_with_refs(
-            &ls,
-            &classify_document(&ls),
-            &refs,
-            reveal_at(0, link_col),
-        );
+        let link = plan_rows_with_refs(&ls, &classify_document(&ls), &refs, reveal_at(0, link_col));
         assert_eq!(
             link[0].plan.visible,
             "see bold and [link](https://x.dev) ok"

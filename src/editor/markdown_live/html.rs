@@ -251,9 +251,7 @@ impl<'a> Parser<'a> {
                 let tag = &self.src[self.pos + 1..end - 1];
                 let tag_pos = self.pos;
                 let tag_line = self.line_at(tag_pos);
-                let line_start = self.src[..tag_pos]
-                    .rfind('\n')
-                    .map_or(0, |i| i + 1);
+                let line_start = self.src[..tag_pos].rfind('\n').map_or(0, |i| i + 1);
                 let tag_range = tag_pos - line_start..end - line_start;
                 self.pos = end;
                 self.tag(tag, tag_pos, tag_line, tag_range);
@@ -337,8 +335,7 @@ impl<'a> Parser<'a> {
             }
             LeafKind::Heading { level, align } => {
                 if !inlines.is_empty() {
-                    self.headings
-                        .push((leaf.line, level, plain_text(&inlines)));
+                    self.headings.push((leaf.line, level, plain_text(&inlines)));
                     self.push_block(HBlock::Heading {
                         level,
                         align,
@@ -462,7 +459,10 @@ impl<'a> Parser<'a> {
         let code = code.strip_prefix('\n').unwrap_or(&code);
         let lang = lang.and_then(|c| {
             c.split_whitespace()
-                .find_map(|c| c.strip_prefix("language-").or_else(|| c.strip_prefix("lang-")))
+                .find_map(|c| {
+                    c.strip_prefix("language-")
+                        .or_else(|| c.strip_prefix("lang-"))
+                })
                 .map(str::to_owned)
         });
         self.pos = after;
@@ -473,12 +473,7 @@ impl<'a> Parser<'a> {
         });
     }
 
-    fn parse_image(
-        &mut self,
-        tag: &str,
-        line: usize,
-        tag_range: std::ops::Range<usize>,
-    ) -> HImage {
+    fn parse_image(&mut self, tag: &str, line: usize, tag_range: std::ops::Range<usize>) -> HImage {
         let style = attribute(tag, "style")
             .map(|s| css_size(&s))
             .unwrap_or_default();
@@ -566,21 +561,15 @@ impl<'a> Parser<'a> {
             ("sup", false) if !self_closing => self.push_style_flag(|s| s.sup = true),
             ("sub", false) if !self_closing => self.push_style_flag(|s| s.sub = true),
             ("sup" | "sub", true) => self.pop_style(),
-            ("b" | "strong", false) if !self_closing => {
-                self.push_style_flag(|s| s.strong = true)
-            }
-            ("i" | "em", false) if !self_closing => {
-                self.push_style_flag(|s| s.emphasis = true)
-            }
+            ("b" | "strong", false) if !self_closing => self.push_style_flag(|s| s.strong = true),
+            ("i" | "em", false) if !self_closing => self.push_style_flag(|s| s.emphasis = true),
             ("s" | "del" | "strike", false) if !self_closing => {
                 self.push_style_flag(|s| s.strike = true)
             }
             ("code" | "kbd" | "tt" | "samp", false) if !self_closing => {
                 self.push_style_flag(|s| s.code = true)
             }
-            ("u" | "ins", false) if !self_closing => {
-                self.push_style_flag(|s| s.underline = true)
-            }
+            ("u" | "ins", false) if !self_closing => self.push_style_flag(|s| s.underline = true),
             ("mark", false) if !self_closing => self.push_style_flag(|s| s.mark = true),
             ("small", false) if !self_closing => self.push_style_flag(|s| s.small = true),
             ("span", false) if !self_closing => {
@@ -802,8 +791,7 @@ fn normalize_inlines(inlines: Vec<HInline>) -> Vec<HInline> {
         if let Some(HInline::Text { text, .. }) = out.get(i)
             && text == " "
         {
-            let prev_img = matches!(out.get(i.wrapping_sub(1)), Some(HInline::Image(_)))
-                && i > 0;
+            let prev_img = matches!(out.get(i.wrapping_sub(1)), Some(HInline::Image(_))) && i > 0;
             let next_img = matches!(out.get(i + 1), Some(HInline::Image(_)));
             if prev_img || next_img {
                 i += 1;
@@ -1122,12 +1110,7 @@ pub(crate) fn length(value: &str) -> Option<HLength> {
 pub(crate) const MAX_PIXELS: f32 = 16_384.0;
 
 pub(crate) fn pixels(value: &str) -> Option<u32> {
-    let px: f32 = value
-        .trim()
-        .trim_end_matches("px")
-        .trim()
-        .parse()
-        .ok()?;
+    let px: f32 = value.trim().trim_end_matches("px").trim().parse().ok()?;
     (px >= 1.0).then(|| px.min(MAX_PIXELS).round() as u32)
 }
 
@@ -1145,12 +1128,7 @@ pub(crate) fn css_color(value: &str) -> Option<[u8; 4]> {
             .map(|b| (b as char).to_digit(16).map(|d| d as u8))
             .collect::<Option<Vec<_>>>()?;
         return match digits.len() {
-            3 => Some([
-                digits[0] * 17,
-                digits[1] * 17,
-                digits[2] * 17,
-                255,
-            ]),
+            3 => Some([digits[0] * 17, digits[1] * 17, digits[2] * 17, 255]),
             4 => Some([
                 digits[0] * 17,
                 digits[1] * 17,
@@ -1191,7 +1169,10 @@ pub(crate) fn css_color(value: &str) -> Option<[u8; 4]> {
                     .ok()
                     .map(|v| (v.clamp(0.0, 100.0) * 2.55).round() as u8)
             } else {
-                s.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 255.0).round() as u8)
+                s.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .map(|v| v.clamp(0.0, 255.0).round() as u8)
             }
         };
         let r = channel(parts[0])?;
@@ -1287,9 +1268,8 @@ mod tests {
         assert_eq!(plain_text(inlines), "DeepTerm");
         assert_eq!(doc.headings, vec![(0, 1, "DeepTerm".to_string())]);
 
-        let doc = parse_str(
-            "<p align=\"center\">\n  <strong>A &amp; B</strong><br />\n  终端 C\n</p>",
-        );
+        let doc =
+            parse_str("<p align=\"center\">\n  <strong>A &amp; B</strong><br />\n  终端 C\n</p>");
         let HBlock::Paragraph { inlines, .. } = &doc.blocks[0] else {
             panic!("expected paragraph");
         };
@@ -1342,12 +1322,17 @@ mod tests {
             panic!("expected paragraph");
         };
         assert_eq!(plain_text(inlines), "bar");
-        assert!(matches!(&doc.blocks[1], HBlock::Raw { tag: "script", text } if text.contains("alert(1)")));
+        assert!(
+            matches!(&doc.blocks[1], HBlock::Raw { tag: "script", text } if text.contains("alert(1)"))
+        );
     }
 
     #[test]
     fn decodes_entities_and_parses_sizes() {
-        assert_eq!(decode_entities("a &amp; b &#x41; &#66; &nbsp;"), "a & b A B \u{a0}");
+        assert_eq!(
+            decode_entities("a &amp; b &#x41; &#66; &nbsp;"),
+            "a & b A B \u{a0}"
+        );
         assert_eq!(length("88"), Some(HLength::Px(88)));
         assert_eq!(length("100%"), Some(HLength::Percent(10_000)));
         assert_eq!(pixels("120px"), Some(120));
@@ -1359,7 +1344,8 @@ mod tests {
 
     #[test]
     fn parses_span_colors_and_unknown_tags() {
-        let doc = parse_str("<p><span style=\"color: #123456; background-color: #abcdef\">hi</span></p>");
+        let doc =
+            parse_str("<p><span style=\"color: #123456; background-color: #abcdef\">hi</span></p>");
         let HBlock::Paragraph { inlines, .. } = &doc.blocks[0] else {
             panic!("expected paragraph");
         };

@@ -455,11 +455,7 @@ impl AppTheme {
     /// 暗色主题略提亮、亮色主题略压暗，保持同一色相。
     pub fn editor_surface(&self, contrast: f32) -> Hsla {
         let base = self.editor_background();
-        let direction = if self.appearance.is_dark() {
-            1.0
-        } else {
-            -1.0
-        };
+        let direction = if self.appearance.is_dark() { 1.0 } else { -1.0 };
         step_surface_lightness(base, base, contrast.max(1.001), 0.004, direction)
     }
 

@@ -170,9 +170,7 @@ const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
 /// - 程序接管滚轮（鼠标模式 / 备用屏）时恒为 1.0，避免把一次滚轮放大成
 ///   多条鼠标报告或方向键导致 TUI 重绘风暴。
 fn wheel_scroll_multiplier(precise_delta: bool, program_owns_wheel: bool) -> f32 {
-    if program_owns_wheel {
-        1.0
-    } else if precise_delta {
+    if program_owns_wheel || precise_delta {
         1.0
     } else {
         WHEEL_LINES_PER_NOTCH

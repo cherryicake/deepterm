@@ -705,8 +705,19 @@ struct HtmlTagFrame {
 fn is_html_void(name: &str) -> bool {
     matches!(
         name,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
-            | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -754,18 +765,16 @@ fn mark_html_tags(text: &str, a: &mut Attrs, links: &mut Vec<String>) {
     let mut frames: Vec<HtmlTagFrame> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != b'<'
-            || a.code[i]
-            || a.escaped[i]
-            || a.marker[i]
-            || a.link_idx[i] != NO_LINK
+        if bytes[i] != b'<' || a.code[i] || a.escaped[i] || a.marker[i] || a.link_idx[i] != NO_LINK
         {
             i += 1;
             continue;
         }
         let rest = &text[i..];
         if rest.starts_with("<!--") {
-            let end = rest[4..].find("-->").map_or(text.len(), |off| i + 4 + off + 3);
+            let end = rest[4..]
+                .find("-->")
+                .map_or(text.len(), |off| i + 4 + off + 3);
             set(&mut a.marker, i..end);
             i = end;
             continue;

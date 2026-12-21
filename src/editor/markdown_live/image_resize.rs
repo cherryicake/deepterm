@@ -41,11 +41,7 @@ pub fn html_attr(text: &str) -> String {
 
 /// Build an `<img src=… alt=… width=…>` tag.
 pub fn img_tag(src: &str, alt: &str, width: Option<Width>) -> String {
-    let mut out = format!(
-        "<img src=\"{}\" alt=\"{}\"",
-        html_attr(src),
-        html_attr(alt)
-    );
+    let mut out = format!("<img src=\"{}\" alt=\"{}\"", html_attr(src), html_attr(alt));
     if let Some(w) = width {
         out.push_str(&format!(" width=\"{}\"", w.attr_value()));
     }
@@ -203,10 +199,7 @@ mod tests {
             img_tag("a b.png", "x & \"y\"", Some(Width::Px(320))),
             "<img src=\"a b.png\" alt=\"x &amp; &quot;y&quot;\" width=\"320\">"
         );
-        assert_eq!(
-            Width::Percent(10_000).attr_value(),
-            "100%"
-        );
+        assert_eq!(Width::Percent(10_000).attr_value(), "100%");
         assert_eq!(Width::Percent(2500).attr_value(), "25%");
     }
 
