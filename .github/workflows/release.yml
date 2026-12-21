@@ -297,16 +297,19 @@ jobs:
 
   release:
     name: Publish Release
-    # 只依赖 `core`，不依赖 `build`。
+    # 等待 `core` 与 `build` 全部结束，但用 `!cancelled()` 保证任一安装包
+    # 平台失败时仍继续发布 core：
     #
-    # `needs: [build, core]` 时，任一安装包平台失败（Windows 上的 Inno Setup
-    # 是最常见的）就会把整个发布跳过——**即使 macOS/Linux 的产物已经构建
-    # 成功**。而 core 才能让远端终端活过窗口关闭、并自动更新；它比安装包
-    # 的优先级高得多。安装包缺一个平台不该阻塞 core 的发布。
+    # - 只 `needs: [core]` 时，发布会在 macOS/Windows/Linux 安装包还没上传
+    #   完之前就结束，Release 里只剩 core 归档（v0.1.4 就是这样丢了安装包）；
+    # - 只 `needs: [build, core]` 时，任一安装包失败（Windows 上的 Inno Setup
+    #   是最常见的）又会把整个发布跳过——即使 core 和别的平台都成功了。
     #
-    # 代价是 `files: dist/*` 只发布实际存在的产物（`fail_on_unmatched_files`
+    # `!cancelled()` 让本任务在依赖失败时也运行：core 缺失会在下面显式报错，
+    # 安装包则 `files: dist/*` 只发布实际存在的产物（`fail_on_unmatched_files`
     # 已关闭），用户看到的就是当前能构建出来的那些。
-    needs: [core]
+    needs: [build, core]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
