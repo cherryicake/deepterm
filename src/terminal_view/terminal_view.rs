@@ -928,7 +928,7 @@ fn read_installed_state_offline(
 ///
 /// 复制 / 重连本地标签都走这里，保证「新会话起点 = 源标签当前目录」在
 /// 两类会话上语义一致（见 `handle_tab_duplicate` / `reconnect_terminal`）。
-fn plan_local_session_startup(
+pub(crate) fn plan_local_session_startup(
     command: &str,
     args: &[String],
     working_directory: Option<PathBuf>,

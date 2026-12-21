@@ -299,6 +299,28 @@ pub struct Panel {
     pub broadcast_enabled: bool,
 }
 
+/// 本地终端启动参数与起点目录的统一规划。
+///
+/// 未指定目录时落到用户家目录：从 Finder 启动的 GUI 与经 launchd 拉起的
+/// 守护进程自身 cwd 都可能是 `/`，直接把 `None` 透传给 PTY 会让 shell
+/// 停在根目录。命令型标签（picker 里的 zsh/bash/fish 等）与普通本地标签
+/// 都走这里；WSL 例外，由 [`crate::terminal_view::terminal_view::plan_local_session_startup`]
+/// 把 Linux 目录翻译进 `--cd` 参数，进程 cwd 保持 `None`。
+fn plan_local_terminal_startup(
+    command: Option<&str>,
+    args: &[String],
+    working_directory: Option<PathBuf>,
+) -> (Vec<String>, Option<PathBuf>) {
+    match command {
+        Some(command) => crate::terminal_view::terminal_view::plan_local_session_startup(
+            command,
+            args,
+            working_directory,
+        ),
+        None => (args.to_vec(), working_directory.or_else(dirs::home_dir)),
+    }
+}
+
 impl Panel {
     /// 创建 Panel 的通用字段初始化（避免每个 new_* 重复写 is_hovered 等）
     fn new_common(
@@ -484,6 +506,8 @@ impl Panel {
         command: Option<&str>,
         args: &[String],
     ) -> Entity<TerminalView> {
+        let (args, working_directory) =
+            plan_local_terminal_startup(command, args, working_directory);
         // 新建终端时的初始网格。
         //
         // 这里以前硬编码 80×24，于是守护进程按 80 列建 PTY；首帧布局发现
@@ -495,14 +519,20 @@ impl Panel {
         let (cols, rows) = TerminalView::grid_size_hint()
             .or_else(|| TerminalView::grid_size_from_active_window(cx))
             .unwrap_or((80, 24));
-        match TerminalView::new_persistent(cx, working_directory.clone(), command, args, cols, rows)
-        {
+        match TerminalView::new_persistent(
+            cx,
+            working_directory.clone(),
+            command,
+            &args,
+            cols,
+            rows,
+        ) {
             Ok(view) => view,
             Err(e) => {
                 log::warn!("守护进程不可用（{e}），退回进程内终端");
                 match command {
                     Some(command) => {
-                        TerminalView::new_with_command(cx, command, args, working_directory)
+                        TerminalView::new_with_command(cx, command, &args, working_directory)
                     }
                     None => TerminalView::new_with_working_directory(cx, working_directory),
                 }
@@ -1864,6 +1894,36 @@ impl Render for Panel {
                     )
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod local_startup_tests {
+    use super::plan_local_terminal_startup;
+    use std::path::PathBuf;
+
+    /// picker 里的本地 shell（zsh/bash/fish 等）与普通本地标签在未指定
+    /// 目录时都应落到用户家目录，而不是 GUI/守护进程自身的 cwd（可能是 `/`）。
+    #[test]
+    fn local_terminals_without_cwd_default_to_home() {
+        let home = dirs::home_dir();
+        assert!(home.is_some(), "测试环境应能解析用户家目录");
+
+        let (args, cwd) = plan_local_terminal_startup(None, &[], None);
+        assert!(args.is_empty());
+        assert_eq!(cwd, home);
+
+        let (args, cwd) = plan_local_terminal_startup(Some("/bin/zsh"), &[], None);
+        assert!(args.is_empty());
+        assert_eq!(cwd, home);
+    }
+
+    #[test]
+    fn explicit_cwd_is_preserved() {
+        let (args, cwd) =
+            plan_local_terminal_startup(Some("/bin/zsh"), &[], Some(PathBuf::from("/tmp/project")));
+        assert!(args.is_empty());
+        assert_eq!(cwd, Some(PathBuf::from("/tmp/project")));
     }
 }
 

@@ -142,6 +142,19 @@ pub fn handle_request(registry: &Registry, request: &Value) -> Value {
     }
 }
 
+/// 解析 spawn 请求的起点目录。
+///
+/// 守护进程经 launchd 拉起时自身 cwd 可能是 `/`。客户端没报目录时若直接
+/// 交给 PTY，shell 会停在根目录；默认落到用户家目录。
+fn requested_working_directory(request: &Value) -> Option<std::path::PathBuf> {
+    request
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .map(Into::into)
+        .or_else(dirs::home_dir)
+}
+
 /// 起一个终端。与 `handle_request` 分开是因为它要创建资源，失败路径更啰嗦。
 pub fn handle_spawn(registry: &Registry, request: &Value) -> Value {
     let shell_program = request
@@ -158,7 +171,7 @@ pub fn handle_spawn(registry: &Registry, request: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    let cwd = request.get("cwd").and_then(Value::as_str).map(Into::into);
+    let cwd = requested_working_directory(request);
     // 客户端报来的数字不可信：`as u16` 会把 65536 截成 0，而下面的
     // `Registry::spawn` 会照着这个 0 建出一个 0×0 的网格。越界一律退回
     // 默认值，而不是截断成另一个合法但错误的尺寸。
@@ -385,5 +398,18 @@ mod tests {
     #[test]
     fn a_default_shell_is_available() {
         assert!(default_shell_program().is_some(), "本机应能找到默认 shell");
+    }
+
+    /// spawn 请求缺 cwd（或为空）时默认落到用户家目录，而不是守护进程
+    /// 自身的 cwd——经 launchd 拉起时那是 `/`。
+    #[test]
+    fn spawn_without_cwd_defaults_to_the_home_directory() {
+        let home = dirs::home_dir();
+        assert!(home.is_some(), "测试环境应能解析用户家目录");
+        assert_eq!(requested_working_directory(&json!({})), home);
+        assert_eq!(requested_working_directory(&json!({"cwd": ""})), home);
+
+        let explicit = requested_working_directory(&json!({"cwd": "/tmp/project"}));
+        assert_eq!(explicit, Some(std::path::PathBuf::from("/tmp/project")));
     }
 }
