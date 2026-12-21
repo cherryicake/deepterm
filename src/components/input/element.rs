@@ -1,11 +1,11 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AvailableSpace, Bounds, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior, Hsla, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, Point, ShapedLine,
-    SharedString, Size, Style, TextAlign, TextRun, TextStyle, TextStyleRefinement, UnderlineStyle,
-    Window, fill, point, px, relative, size,
+    App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior,
+    Hsla, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, Point,
+    ShapedLine, SharedString, Size, Style, TextAlign, TextRun, TextStyle, TextStyleRefinement,
+    UnderlineStyle, Window, fill, point, px, relative, size,
 };
 use ropey::Rope;
 use smallvec::SmallVec;
@@ -125,6 +125,30 @@ const FOLD_ICON_CLOSED: &str = "icons/chevron_right.svg";
 /// (`line_height * 0.55`, see zed's `prepaint_crease_toggles`).
 fn fold_icon_size(line_height: Pixels) -> Pixels {
     px(14.).min(line_height * 0.55)
+}
+
+/// 正文区的裁剪矩形：从行号栏右缘到编辑器右缘。
+///
+/// 横向滚动时正文（含选区、高亮、缩进参考线、光标、折叠占位符）会随
+/// `scroll_offset.x` 向左平移；若不裁剪，正文会滑到行号栏下方，被后画的行号
+/// 盖住（截图中表现为代码与行号重叠）。行号栏本身、背景高亮与滚动条不走
+/// 这个 mask。
+fn text_content_mask(
+    input_bounds: Bounds<Pixels>,
+    line_number_width: Pixels,
+) -> ContentMask<Pixels> {
+    ContentMask {
+        bounds: Bounds::new(
+            point(
+                input_bounds.origin.x + line_number_width,
+                input_bounds.origin.y,
+            ),
+            size(
+                (input_bounds.size.width - line_number_width).max(px(0.)),
+                input_bounds.size.height,
+            ),
+        ),
+    }
 }
 
 /// Horizontal padding inside the `⋯` placeholder pill, approximating zed's
@@ -686,8 +710,11 @@ impl TextElement {
                     // cursor is out of right
                     bounds.size.width - line_number_width - safety_margin - cursor_pos.x
                 } else if scroll_offset.x + cursor_pos.x < px(0.) {
-                    // cursor is out of left
-                    scroll_offset.x - cursor_pos.x
+                    // cursor is out of left：把偏移拉回到
+                    // `-cursor_pos.x + safety_margin`，与 `InputState::scroll_to`
+                    // 同一套公式。旧写法 `scroll_offset.x - cursor_pos.x` 会在
+                    // 已经右滚时继续把偏移推得更负，正文越压越深进行号栏。
+                    (-cursor_pos.x + safety_margin).min(px(0.))
                 } else {
                     scroll_offset.x
                 };
@@ -3355,6 +3382,10 @@ impl TextElement {
         // Paint multi line text
         let line_height = window.line_height();
         let origin = bounds.origin;
+        // 正文层（正文、选区、高亮、缩进线、折叠占位符、光标）的裁剪区：
+        // 横向滚动后 `bounds.origin.x` 已左移，必须把正文限制在行号栏右侧，
+        // 否则会滑到行号栏下方。行号/行号栏背景在正文之后绘制，不在此 mask 内。
+        let text_clip = text_content_mask(input_bounds, prepaint.last_layout.line_number_width);
 
         let invisible_top_padding = prepaint.last_layout.visible_top;
         let active_line_color = cx.theme().highlight_theme.style.editor_active_line;
@@ -3416,32 +3447,34 @@ impl TextElement {
         }
 
         // Paint selections
-        if window.is_window_active()
-            && let Some(path) = prepaint.selection_path.take()
-        {
-            window.paint_path(path, cx.theme().selection);
-        }
-
-        // Paint search matches (below the text, above the background): every
-        // match gets a faint selection color, the current one a stronger one.
-        for (path, is_active) in prepaint.search_match_paths.iter() {
-            window.paint_path(path.clone(), cx.theme().selection.opacity(0.45));
-            if *is_active {
-                window.paint_path(path.clone(), cx.theme().selection);
+        window.with_content_mask(Some(text_clip), |window| {
+            if window.is_window_active()
+                && let Some(path) = prepaint.selection_path.take()
+            {
+                window.paint_path(path, cx.theme().selection);
             }
-        }
 
-        // Paint matching brackets：柔和的 accent 底色标记配对括号
-        let bracket_fill = cx.theme().accent.opacity(0.22);
-        for path in prepaint.bracket_paths.drain(..) {
-            window.paint_path(path, bracket_fill);
-        }
+            // Paint search matches (below the text, above the background): every
+            // match gets a faint selection color, the current one a stronger one.
+            for (path, is_active) in prepaint.search_match_paths.iter() {
+                window.paint_path(path.clone(), cx.theme().selection.opacity(0.45));
+                if *is_active {
+                    window.paint_path(path.clone(), cx.theme().selection);
+                }
+            }
 
-        // Paint word occurrences：光标处词的全文件出现，淡选区色
-        let occurrence_fill = cx.theme().selection.opacity(0.24);
-        for path in prepaint.occurrence_paths.drain(..) {
-            window.paint_path(path, occurrence_fill);
-        }
+            // Paint matching brackets：柔和的 accent 底色标记配对括号
+            let bracket_fill = cx.theme().accent.opacity(0.22);
+            for path in prepaint.bracket_paths.drain(..) {
+                window.paint_path(path, bracket_fill);
+            }
+
+            // Paint word occurrences：光标处词的全文件出现，淡选区色
+            let occurrence_fill = cx.theme().selection.opacity(0.24);
+            for path in prepaint.occurrence_paths.drain(..) {
+                window.paint_path(path, occurrence_fill);
+            }
+        });
 
         // Paint indent guides — VS Code style: grid-aligned, whitespace-interpolated, active-block highlighted
         if state.indent_guides
@@ -3725,10 +3758,12 @@ impl TextElement {
                             && buffer_line >= active_start
                             && buffer_line < active_end;
                         let color = if is_active { active_color } else { base_color };
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, line_y), size(px(1.), line_h)),
-                            color,
-                        ));
+                        window.with_content_mask(Some(text_clip), |window| {
+                            window.paint_quad(fill(
+                                Bounds::new(point(x, line_y), size(px(1.), line_h)),
+                                color,
+                            ));
+                        });
                     }
                     gy += line_h;
                 }
@@ -3753,26 +3788,30 @@ impl TextElement {
         let mut fold_click_targets: Vec<(usize, Bounds<Pixels>)> = Vec::new();
         let fold_placeholder_bg = cx.theme().text.opacity(0.055);
 
-        for (i, line) in prepaint.last_layout.lines.iter().enumerate() {
-            offset_y += line_height * prepaint.last_layout.git_insert_delta(i) as f32;
-            let line_y = origin.y + offset_y;
-            let p = point(
-                origin.x + prepaint.last_layout.line_number_width + (scroll_offset),
-                line_y,
-            );
+        window.with_content_mask(Some(text_clip), |window| {
+            for (i, line) in prepaint.last_layout.lines.iter().enumerate() {
+                offset_y += line_height * prepaint.last_layout.git_insert_delta(i) as f32;
+                let line_y = origin.y + offset_y;
+                let p = point(
+                    origin.x + prepaint.last_layout.line_number_width + (scroll_offset),
+                    line_y,
+                );
 
-            // Paint the actual line
-            line.paint(
-                p,
-                line_height,
-                text_align,
-                Some(prepaint.last_layout.content_width),
-                window,
-                cx,
-            );
+                // Paint the actual line
+                #[cfg(test)]
+                record_text_paint_mask(window.content_mask().bounds);
+                line.paint(
+                    p,
+                    line_height,
+                    text_align,
+                    Some(prepaint.last_layout.content_width),
+                    window,
+                    cx,
+                );
 
-            offset_y += line.size(line_height).height;
-        }
+                offset_y += line.size(line_height).height;
+            }
+        });
 
         // LSP 悬浮浮层：按 Zed 的 `layout_hover_popovers` 定位。
         //
@@ -3788,40 +3827,42 @@ impl TextElement {
         // end of each folded header line — zed's fold placeholder replaces the
         // folded range, keeping the closing delimiter visible on the same
         // display row (`fn main() {⋯}`).
-        for placeholder in &prepaint.fold_placeholders {
-            let Some(pill_bounds) = placeholder.pill_bounds else {
-                continue;
-            };
-            window.paint_quad(fill(pill_bounds, fold_placeholder_bg).corner_radii(px(2.)));
-            _ = placeholder.ellipsis.paint(
-                point(
-                    pill_bounds.origin.x + FOLD_PLACEHOLDER_PADDING,
-                    pill_bounds.origin.y,
-                ),
-                line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-            // Clicking the placeholder unfolds this fold (zed's
-            // `FoldPlaceholder::fold_element` on_click → unfold_ranges).
-            fold_click_targets.push((placeholder.row, pill_bounds));
-            if let Some(hitbox) = placeholder.hitbox.as_ref() {
-                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
-            }
-
-            if let Some(tail) = placeholder.tail.as_ref() {
-                _ = tail.paint(
-                    point(pill_bounds.right(), pill_bounds.origin.y),
+        window.with_content_mask(Some(text_clip), |window| {
+            for placeholder in &prepaint.fold_placeholders {
+                let Some(pill_bounds) = placeholder.pill_bounds else {
+                    continue;
+                };
+                window.paint_quad(fill(pill_bounds, fold_placeholder_bg).corner_radii(px(2.)));
+                _ = placeholder.ellipsis.paint(
+                    point(
+                        pill_bounds.origin.x + FOLD_PLACEHOLDER_PADDING,
+                        pill_bounds.origin.y,
+                    ),
                     line_height,
                     TextAlign::Left,
                     None,
                     window,
                     cx,
                 );
+                // Clicking the placeholder unfolds this fold (zed's
+                // `FoldPlaceholder::fold_element` on_click → unfold_ranges).
+                fold_click_targets.push((placeholder.row, pill_bounds));
+                if let Some(hitbox) = placeholder.hitbox.as_ref() {
+                    window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+                }
+
+                if let Some(tail) = placeholder.tail.as_ref() {
+                    _ = tail.paint(
+                        point(pill_bounds.right(), pill_bounds.origin.y),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
             }
-        }
+        });
 
         // Paint blinking cursor (Zed `CursorLayout::paint` + VSCode cursorStyle).
         // 闪烁不透明度由 `cursor_opacity` 给出（相位末尾淡出/淡入）；透明度
@@ -3833,7 +3874,9 @@ impl TextElement {
             && cursor_opacity > 0.0
             && let Some(mut cursor_layout) = prepaint.cursor_bounds_with_scroll()
         {
-            cursor_layout.paint_with_opacity(cursor_opacity, window, cx);
+            window.with_content_mask(Some(text_clip), |window| {
+                cursor_layout.paint_with_opacity(cursor_opacity, window, cx);
+            });
         }
 
         // Paint line numbers
@@ -4083,14 +4126,16 @@ impl TextElement {
                     deleted_color,
                 ));
                 // 被删除的旧行文本（只读展示，从正文左缘起画）。
-                _ = text_line.paint(
-                    point(text_x, row_y),
-                    line_height,
-                    TextAlign::Left,
-                    Some(prepaint.last_layout.content_width),
-                    window,
-                    cx,
-                );
+                window.with_content_mask(Some(text_clip), |window| {
+                    _ = text_line.paint(
+                        point(text_x, row_y),
+                        line_height,
+                        TextAlign::Left,
+                        Some(prepaint.last_layout.content_width),
+                        window,
+                        cx,
+                    );
+                });
             }
         }
         // Paint fold icons (only visible on hover or for current line)
@@ -4131,17 +4176,19 @@ impl TextElement {
                     cx,
                 );
                 // 文本（与正文同起点）
-                _ = sticky.text.paint(
-                    point(
-                        input_bounds.origin.x + prepaint.last_layout.line_number_width,
-                        y,
-                    ),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                window.with_content_mask(Some(text_clip), |window| {
+                    _ = sticky.text.paint(
+                        point(
+                            input_bounds.origin.x + prepaint.last_layout.line_number_width,
+                            y,
+                        ),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
                 sticky_click_targets.push((sticky.buffer_line, sticky.bounds));
             }
         }
@@ -5205,6 +5252,24 @@ pub(crate) fn take_layout_lines_calls() -> usize {
     LAYOUT_LINES_CALLS.with(|count| count.replace(0))
 }
 
+// 测试探针：正文行绘制时生效的内容裁剪区（`line.paint` 前记录）。
+// 用来验证横向滚动时正文确实被裁到行号栏右侧。
+#[cfg(test)]
+thread_local! {
+    static TEXT_PAINT_MASKS: std::cell::RefCell<Vec<Bounds<Pixels>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_text_paint_mask(bounds: Bounds<Pixels>) {
+    TEXT_PAINT_MASKS.with(|slot| slot.borrow_mut().push(bounds));
+}
+
+#[cfg(test)]
+pub(crate) fn take_text_paint_masks() -> Vec<Bounds<Pixels>> {
+    TEXT_PAINT_MASKS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
+
 #[cfg(test)]
 mod tests {
     // `Entity<T: Render>` 的 `into_any_element()` 来自 gpui 的 blanket
@@ -5212,6 +5277,20 @@ mod tests {
     use super::*;
     use gpui::IntoElement as _;
     use std::time::Duration;
+
+    #[test]
+    fn text_content_mask_starts_after_line_number_gutter() {
+        let input = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(120.)));
+        let mask = text_content_mask(input, px(50.));
+        assert_eq!(mask.bounds.left(), px(60.));
+        assert_eq!(mask.bounds.right(), px(310.));
+        assert_eq!(mask.bounds.top(), px(20.));
+        assert_eq!(mask.bounds.bottom(), px(140.));
+
+        // 行号栏比元素还宽时宽度收敛为 0，不产生反向矩形。
+        let narrow = text_content_mask(input, px(400.));
+        assert_eq!(narrow.bounds.size.width, px(0.));
+    }
 
     #[test]
     fn measure_guide_xs_pure_spaces_matches_fallback_formula() {
@@ -5716,6 +5795,164 @@ mod tests {
                  而不是把光标放到 gutter 底下的某一列"
             );
         });
+    }
+
+    /// 横向滚动时正文必须裁剪在行号栏右侧。
+    ///
+    /// 回归背景：正文绘制没有内容裁剪，向右滚动后文本滑到行号栏底下，
+    /// 又被后画的行号盖住，截图上表现为代码与行号重叠。
+    #[gpui::test]
+    fn horizontally_scrolled_text_is_clipped_to_gutter_right(cx: &mut gpui::TestAppContext) {
+        use crate::components::input::InputState;
+        use gpui::{AppContext as _, VisualTestContext};
+
+        struct Host {
+            state: gpui::Entity<InputState>,
+        }
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                crate::components::input::EditorInput::new(&self.state)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+        });
+
+        let long = "x".repeat(400);
+        let text = format!("{long}\nsecond line\n");
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut s = InputState::new(window, cx)
+                    .multi_line(true)
+                    .code_editor("text".to_string());
+                s.set_text(&text, cx);
+                s
+            });
+            Host { state }
+        });
+        let state = host.read_with(cx, |h, _| h.state.clone());
+        let viewport = size(px(600.0), px(200.0));
+        let draw = |cx: &mut VisualTestContext, step: Duration| {
+            cx.executor().advance_clock(step);
+            cx.draw(point(px(0.0), px(0.0)), viewport, |_, _| {
+                TextElement::new(state.clone())
+            })
+        };
+
+        draw(cx, Duration::from_millis(16));
+        // 向右滚 300px：正文左移，行号栏固定不动。
+        state.update_in(cx, |state, _window, cx| {
+            state.update_scroll_offset(Some(point(px(-300.0), px(0.0))), cx);
+        });
+        let _ = take_text_paint_masks();
+        draw(cx, Duration::from_millis(16));
+
+        let offset_x = state.read_with(cx, |s, _| s.scroll_handle.offset().x);
+        assert!(
+            offset_x <= px(-1.),
+            "长行内容应能横向滚动，实际 offset.x = {offset_x}"
+        );
+
+        let (input, gutter) = state.read_with(cx, |s, _| {
+            let layout = s.last_layout.as_ref().expect("首帧后应有排版结果");
+            (s.input_bounds, layout.line_number_width)
+        });
+        assert!(gutter > px(1.), "代码编辑器应预留行号栏宽度，实际 {gutter}");
+        let masks = take_text_paint_masks();
+        assert!(!masks.is_empty(), "应记录到正文行绘制时的内容裁剪区");
+        let expected_left = input.left() + gutter;
+        for mask in masks {
+            assert!(
+                mask.left() >= expected_left - px(0.5),
+                "正文裁剪区左缘不得越过行号栏右缘: mask={mask:?}, expected_left={expected_left}"
+            );
+            assert!(
+                mask.right() <= input.right() + px(0.5),
+                "正文裁剪区不应超出编辑器右缘: mask={mask:?}, input={input:?}"
+            );
+        }
+    }
+
+    /// 光标从右侧滚回行首附近时，横向偏移应回拉到光标位置，
+    /// 而不是把当前偏移继续叠加得更负（导致正文更深地压进行号栏、光标出界）。
+    #[gpui::test]
+    fn cursor_returning_left_does_not_compound_horizontal_scroll(cx: &mut gpui::TestAppContext) {
+        use crate::components::input::InputState;
+        use gpui::{AppContext as _, VisualTestContext};
+
+        struct Host {
+            state: gpui::Entity<InputState>,
+        }
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                crate::components::input::EditorInput::new(&self.state)
+            }
+        }
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+        });
+
+        let long = "x".repeat(400);
+        let text = format!("{long}\nsecond line\n");
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut s = InputState::new(window, cx)
+                    .multi_line(true)
+                    .code_editor("text".to_string());
+                s.set_text(&text, cx);
+                s
+            });
+            Host { state }
+        });
+        let state = host.read_with(cx, |h, _| h.state.clone());
+        let viewport = size(px(600.0), px(200.0));
+        let draw = |cx: &mut VisualTestContext, step: Duration| {
+            cx.executor().advance_clock(step);
+            cx.draw(point(px(0.0), px(0.0)), viewport, |_, _| {
+                TextElement::new(state.clone())
+            })
+        };
+
+        draw(cx, Duration::from_millis(16));
+        state.update_in(cx, |state, _window, cx| {
+            state.update_scroll_offset(Some(point(px(-300.0), px(0.0))), cx);
+        });
+        draw(cx, Duration::from_millis(16));
+        assert!(
+            state.read_with(cx, |s, _| s.scroll_handle.offset().x) <= px(-1.),
+            "前置条件：应先处于横向滚动状态"
+        );
+
+        // 把光标移到长行第 2 列（行首附近）：下一帧 layout_cursor 应把
+        // 偏移拉回到 -cursor_pos.x + 安全边距，而不是 -300 - cursor_pos.x。
+        state.update_in(cx, |state, _window, cx| {
+            state.selected_range = (2..2).into();
+            state.update_preferred_column();
+            cx.notify();
+        });
+        draw(cx, Duration::from_millis(16));
+
+        let offset_x = state.read_with(cx, |s, _| s.scroll_handle.offset().x);
+        assert!(
+            offset_x > px(-60.),
+            "光标回到行首附近后横向偏移应被拉回，不应继续叠加: offset.x = {offset_x}"
+        );
+        assert!(
+            offset_x <= px(0.),
+            "横向偏移不应为正（正文不能越过左边界）: offset.x = {offset_x}"
+        );
     }
 
     /// 内容横向溢出时底部出现横向滚动条（Zed `scrollbar.axes.horizontal`），
