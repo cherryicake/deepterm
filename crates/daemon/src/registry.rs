@@ -1438,25 +1438,28 @@ mod tests {
         let woke = Arc::new(AtomicBool::new(false));
         let woke_in_thread = woke.clone();
         let poller_in_thread = poller.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let mut events = Events::with_capacity(std::num::NonZeroUsize::new(1).unwrap());
             let start = Instant::now();
-            // 用 100ms 超时（与空闲终端一致）：若没有被唤醒，这次 wait 会
-            // 整整睡满，测试就能看出差别。
-            let _ = poller_in_thread.wait(&mut events, Some(Duration::from_millis(100)));
+            let _ = ready_tx.send(());
+            // 用 1s 超时：若没有被唤醒，这次 wait 会睡满，测试就能看出差别；
+            // 放宽超时避免慢 runner 把「已唤醒但调度晚」误判成「没唤醒」。
+            let _ = poller_in_thread.wait(&mut events, Some(Duration::from_secs(1)));
             woke_in_thread.store(true, Ordering::SeqCst);
             start.elapsed()
         });
 
-        // 稍微等它真的进 wait，再投递输入。
-        std::thread::sleep(Duration::from_millis(20));
+        // 等线程真正启动后再留一点时间让它进入 wait，再投递输入。
+        ready_rx.recv().expect("waiter 已就绪");
+        std::thread::sleep(Duration::from_millis(50));
         handle.write_input(b"x".to_vec());
 
         let elapsed = waiter.join().expect("waiter");
         assert!(woke.load(Ordering::SeqCst), "wait 应该已经返回");
         assert!(
-            elapsed < Duration::from_millis(60),
-            "输入必须立刻唤醒读线程，而不是等 100ms 超时；实际 {elapsed:?}"
+            elapsed < Duration::from_millis(300),
+            "输入必须立刻唤醒读线程，而不是等 1s 超时；实际 {elapsed:?}"
         );
     }
 

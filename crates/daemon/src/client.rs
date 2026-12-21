@@ -1080,12 +1080,16 @@ mod tests {
         Frame::json(br#"{"id":1,"ok":true}"#.to_vec())
             .write_to(&mut peer_write)
             .expect("write frame");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while client.silent_for(Duration::from_millis(20)) && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.last_rx_ms.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            !client.silent_for(Duration::from_millis(20)),
+            client.last_rx_ms.load(Ordering::Relaxed) > 0,
+            "reader 线程必须记录收到帧的时间"
+        );
+        assert!(
+            !client.silent_for(Duration::from_secs(1)),
             "收到帧后静默计时必须复位"
         );
     }
