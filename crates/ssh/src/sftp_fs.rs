@@ -470,8 +470,48 @@ impl BlockingSftpSession {
         mode: u32,
         cancelled: &AtomicBool,
     ) -> anyhow::Result<u64> {
+        self.upload_file_from_local_with_permissions_inner(
+            local_path,
+            remote_path,
+            mode,
+            cancelled,
+            None,
+        )
+    }
+
+    /// 同 [`Self::upload_file_from_local_with_permissions`]，但给整次上传设总时限。
+    ///
+    /// SFTP 的 response timeout 是按请求计的：链路半死时每个数据块都可能
+    /// 拖满 300 秒，调用方看起来像永远卡住（远端 core 更新就是这样一直停在
+    /// 「正在更新」）。部署这类有明确超时预算的调用用这个入口。
+    pub fn upload_file_from_local_with_permissions_timeout(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        mode: u32,
+        cancelled: &AtomicBool,
+        timeout: Duration,
+    ) -> anyhow::Result<u64> {
+        self.upload_file_from_local_with_permissions_inner(
+            local_path,
+            remote_path,
+            mode,
+            cancelled,
+            Some(timeout),
+        )
+    }
+
+    fn upload_file_from_local_with_permissions_inner(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        mode: u32,
+        cancelled: &AtomicBool,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<u64> {
         let mut local_file = File::open(local_path)?;
-        sftp_block_on!({
+        let rt = crate::shared_runtime::shared_ssh_runtime();
+        let upload = async {
             let attrs = FileAttributes {
                 permissions: Some(mode),
                 ..FileAttributes::empty()
@@ -509,7 +549,15 @@ impl BlockingSftpSession {
             remote_file.flush().await?;
             remote_file.shutdown().await?;
             Ok(transferred)
-        })
+        };
+        match timeout {
+            Some(limit) => rt.block_on(async {
+                tokio::time::timeout(limit, upload)
+                    .await
+                    .map_err(|_| anyhow!("上传超时（{} 秒）", limit.as_secs()))?
+            }),
+            None => rt.block_on(upload),
+        }
     }
 
     pub fn download_file_to_local_with_cancel_and_progress(

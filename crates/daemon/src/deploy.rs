@@ -49,6 +49,9 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+/// SFTP 上传远端 core 的总时限：按请求计的 SFTP timeout 在链路半死时会
+/// 逐块拖满 300 秒，没有总时限会让机器监督线程永久卡在更新中。
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// 远端 shell 命令（`uname`、`mkdir`、探针、停旧 core）的时间上限。
 ///
 /// 这些命令都是毫秒级；给 30 秒是留给"远端刚启动、负载很高"的情况。
@@ -355,11 +358,12 @@ pub fn ensure_remote_core(
 
     let temp_path = format!("{install_path}.new-{}", uuid::Uuid::new_v4());
     let cancelled = AtomicBool::new(false);
-    let uploaded = sftp.upload_file_from_local_with_permissions(
+    let uploaded = sftp.upload_file_from_local_with_permissions_timeout(
         extracted.path(),
         &temp_path,
         0o700,
         &cancelled,
+        UPLOAD_TIMEOUT,
     );
     let uploaded = match uploaded {
         Ok(uploaded) => uploaded,
