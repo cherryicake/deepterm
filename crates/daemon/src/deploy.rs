@@ -26,11 +26,18 @@ use sha2::{Digest, Sha256};
 
 use ssh::SshConnectionConfig;
 use ssh::sftp_fs::BlockingSftpSession;
+use ssh::system_proxy::{self, ProxyKind, SystemProxy};
 
 /// 远端固定安装目录（相对 `$HOME`）。
 const INSTALL_DIR: &str = ".local/share/deepterm";
 const CORE_BINARY: &str = "deepcore";
 const MANIFEST_FILE: &str = "deepcore-manifest.json";
+/// 本地下载缓存目录（相对 `support::path::deepterm_config_dir()`）。
+const CORE_CACHE_DIR: &str = "core-cache";
+
+/// 多台机器同时升级时串行下载 core 归档：拿到锁后复查缓存，避免对同一个
+/// release 附件并发拉取多份。
+static ARCHIVE_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 发布 manifest 的环境变量覆盖。
 ///
@@ -314,38 +321,9 @@ pub fn ensure_remote_core(
         });
     }
 
-    let manifest_bytes = fetch_url(&manifest_url(), MAX_MANIFEST_BYTES)
-        .map_err(|e| format!("下载 core manifest 失败: {e}"))?;
-    let manifest = CoreManifest::parse(&manifest_bytes)?;
-    if manifest.version != core_version() {
-        return Err(format!(
-            "远端需要版本 {}，但应用内置版本是 {}；请先更新 DeepTerm",
-            manifest.version,
-            core_version()
-        ));
-    }
+    let manifest = fetch_manifest()?;
     let artifact = manifest.artifact_for(target)?.clone();
-
-    let archive = fetch_url(&artifact.url, MAX_ARCHIVE_BYTES)
-        .map_err(|e| format!("下载 {} core 失败: {e}", target.key()))?;
-    if let Some(size) = artifact.size
-        && archive.len() as u64 != size
-    {
-        return Err(format!(
-            "{} 归档大小不符：manifest {size} 字节，实际 {} 字节",
-            target.key(),
-            archive.len()
-        ));
-    }
-    let actual_sha = sha256_hex(&archive);
-    if !actual_sha.eq_ignore_ascii_case(&artifact.sha256) {
-        return Err(format!(
-            "{} 归档 SHA-256 校验失败：期望 {}，实际 {}",
-            target.key(),
-            artifact.sha256,
-            actual_sha
-        ));
-    }
+    let archive = load_or_fetch_archive(&artifact, target)?;
 
     let extracted = extract_core_binary(&archive)?;
     let expected_size = std::fs::metadata(extracted.path())
@@ -718,6 +696,195 @@ fn is_core_entry(path: &Path) -> bool {
     )
 }
 
+fn cache_dir() -> Option<PathBuf> {
+    Some(
+        support::path::deepterm_config_dir()
+            .join(CORE_CACHE_DIR)
+            .join(format!("v{}", core_version())),
+    )
+}
+
+fn manifest_cache_path() -> Option<PathBuf> {
+    cache_dir().map(|dir| dir.join(MANIFEST_FILE))
+}
+
+fn archive_cache_path(target: CoreTarget) -> Option<PathBuf> {
+    cache_dir().map(|dir| dir.join(format!("deepcore-{}.tar.gz", target.key())))
+}
+
+fn store_cache_file(path: &Path, bytes: &[u8], what: &str) {
+    if let Err(e) = support::fs_atomic::atomic_write_private(path, bytes, true) {
+        log::warn!("写入本地 {what} 缓存失败（{}）: {e}", path.display());
+    } else {
+        log::info!("已缓存 {what} 到 {}", path.display());
+    }
+}
+
+/// 取当前版本的发布 manifest。
+///
+/// 优先走网络（manifest 很小，且发布 tag 下的 manifest 可能被重建）；网络失败
+/// 时回退到本地缓存，避免已经下载过一次的机器因为临时断网反复更新失败。
+fn fetch_manifest() -> Result<CoreManifest, String> {
+    match fetch_url(&manifest_url(), MAX_MANIFEST_BYTES) {
+        Ok(bytes) => {
+            let manifest = CoreManifest::parse(&bytes)?;
+            if manifest.version != core_version() {
+                return Err(format!(
+                    "远端需要版本 {}，但应用内置版本是 {}；请先更新 DeepTerm",
+                    manifest.version,
+                    core_version()
+                ));
+            }
+            if let Some(path) = manifest_cache_path() {
+                store_cache_file(&path, &bytes, "core manifest");
+            }
+            Ok(manifest)
+        }
+        Err(fetch_error) => {
+            if let Some(path) = manifest_cache_path()
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Ok(manifest) = CoreManifest::parse(&bytes)
+                && manifest.version == core_version()
+            {
+                log::warn!(
+                    "下载 core manifest 失败（{fetch_error}），改用本地缓存 {}",
+                    path.display()
+                );
+                return Ok(manifest);
+            }
+            Err(format!("下载 core manifest 失败: {fetch_error}"))
+        }
+    }
+}
+
+fn validate_archive(
+    archive: &[u8],
+    artifact: &CoreArtifact,
+    target: CoreTarget,
+) -> Result<(), String> {
+    if let Some(size) = artifact.size
+        && archive.len() as u64 != size
+    {
+        return Err(format!(
+            "{} 归档大小不符：manifest {size} 字节，实际 {} 字节",
+            target.key(),
+            archive.len()
+        ));
+    }
+    let actual_sha = sha256_hex(archive);
+    if !actual_sha.eq_ignore_ascii_case(&artifact.sha256) {
+        return Err(format!(
+            "{} 归档 SHA-256 校验失败：期望 {}，实际 {}",
+            target.key(),
+            artifact.sha256,
+            actual_sha
+        ));
+    }
+    Ok(())
+}
+
+/// 优先使用本地已校验过的归档缓存，未命中再下载并落盘。
+///
+/// 远端 core 由**本机下载、校验、再经 SFTP 上传**，远端不需要访问外网。
+/// 缓存让同一版本在多台机器之间只下载一次，也能在网络抖动时复用已下载的
+/// 归档。缓存内容必须每次按当前 manifest 的 SHA-256 复核，损坏或不匹配
+/// 一律重新下载。
+fn load_or_fetch_archive(artifact: &CoreArtifact, target: CoreTarget) -> Result<Vec<u8>, String> {
+    let cache_path = archive_cache_path(target);
+    if let Some(path) = cache_path.as_deref()
+        && let Ok(bytes) = std::fs::read(path)
+        && validate_archive(&bytes, artifact, target).is_ok()
+    {
+        log::info!("复用本地缓存的 core 归档: {}", path.display());
+        return Ok(bytes);
+    }
+
+    let _guard = ARCHIVE_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(path) = cache_path.as_deref()
+        && let Ok(bytes) = std::fs::read(path)
+        && validate_archive(&bytes, artifact, target).is_ok()
+    {
+        log::info!("复用本地缓存的 core 归档: {}", path.display());
+        return Ok(bytes);
+    }
+
+    let archive = fetch_url(&artifact.url, MAX_ARCHIVE_BYTES)
+        .map_err(|e| format!("下载 {} core 失败: {e}", target.key()))?;
+    validate_archive(&archive, artifact, target)?;
+    if let Some(path) = cache_path.as_deref() {
+        store_cache_file(path, &archive, "core 归档");
+    }
+    Ok(archive)
+}
+
+/// 从 URL 里取出主机名（用于系统代理例外判断）。
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host.starts_with("127.")
+        || host.to_ascii_lowercase().ends_with(".local")
+}
+
+/// 把检测到的系统代理转成 `ureq` 可用的代理 URI。
+///
+/// SOCKS5 用 `socks5h` 让代理端解析域名，避免本机 DNS 被污染时仍然连不上。
+fn ureq_proxy_url(proxy: &SystemProxy) -> String {
+    let scheme = match proxy.kind {
+        ProxyKind::Socks5 => "socks5h",
+        ProxyKind::HttpConnect => "http",
+    };
+    let host = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
+        format!("[{}]", proxy.host)
+    } else {
+        proxy.host.clone()
+    };
+    format!("{scheme}://{host}:{}", proxy.port)
+}
+
+/// 下载发布文件时使用系统代理（与应用内 SSH 的「系统代理」检测同源）。
+///
+/// 此前 `ureq` 只读进程环境变量，看不到 macOS「系统设置 → 网络 → 代理」里
+/// 配置的代理；直连 github.com 在受限网络下会超时，导致远端 core 永远停在
+/// "正在更新"。回环地址与命中例外列表的目标仍然直连。
+fn system_proxy_for_url(url: &str) -> Option<ureq::Proxy> {
+    let host = url_host(url)?;
+    if is_loopback_host(&host) {
+        return None;
+    }
+    let proxy = system_proxy::detect()?;
+    if proxy.bypasses(&host) {
+        log::debug!("下载 {url}: {host} 命中系统代理例外列表，直连");
+        return None;
+    }
+    let spec = ureq_proxy_url(&proxy);
+    match ureq::Proxy::new(&spec) {
+        Ok(proxy) => {
+            log::info!("下载 {url} 经系统代理 {spec}");
+            Some(proxy)
+        }
+        Err(e) => {
+            log::warn!("系统代理地址 {spec} 无法用于下载（{e}），改为直连");
+            None
+        }
+    }
+}
+
 fn fetch_url(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     if let Some(path) = url.strip_prefix("file://") {
         let decoded = percent_decode_file_path(path)?;
@@ -732,13 +899,14 @@ fn fetch_url(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
         return Err(format!("不支持的 URL: {url}"));
     }
 
-    let response = ureq::get(url)
+    let mut config = ureq::get(url)
         .config()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
-        .max_redirects(5)
-        .build()
-        .call()
-        .map_err(|e| e.to_string())?;
+        .max_redirects(5);
+    if let Some(proxy) = system_proxy_for_url(url) {
+        config = config.proxy(Some(proxy));
+    }
+    let response = config.build().call().map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
@@ -1000,5 +1168,82 @@ mod tests {
     #[test]
     fn shell_quoting_survives_single_quotes() {
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn url_host_extracts_authority_host_for_proxy_bypass() {
+        assert_eq!(
+            url_host("https://github.com/cherryicake/deepterm/releases/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            url_host("https://user@example.com:8443/x").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(url_host("http://[::1]:8080/x").as_deref(), Some("::1"));
+        assert_eq!(url_host("not a url"), None);
+    }
+
+    #[test]
+    fn ureq_proxy_url_maps_detected_proxy_kinds() {
+        let socks = SystemProxy {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7893,
+            exceptions: vec![],
+        };
+        assert_eq!(ureq_proxy_url(&socks), "socks5h://127.0.0.1:7893");
+        assert!(ureq::Proxy::new(&ureq_proxy_url(&socks)).is_ok());
+
+        let http = SystemProxy {
+            kind: ProxyKind::HttpConnect,
+            host: "::1".into(),
+            port: 8080,
+            exceptions: vec![],
+        };
+        assert_eq!(ureq_proxy_url(&http), "http://[::1]:8080");
+        assert!(ureq::Proxy::new(&ureq_proxy_url(&http)).is_ok());
+    }
+
+    #[test]
+    fn loopback_hosts_bypass_system_proxy() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "printer.local",
+        ] {
+            assert!(is_loopback_host(host), "{host} 应直连");
+        }
+        for host in ["github.com", "192.168.1.10", "example.local.com"] {
+            assert!(!is_loopback_host(host), "{host} 不应被当成回环");
+        }
+    }
+
+    #[test]
+    fn archive_validation_rejects_size_and_sha_mismatch() {
+        let target = CoreTarget::LinuxX86_64;
+        let body = b"archive-bytes";
+        let valid = CoreArtifact {
+            url: "https://example.test/deepcore.tar.gz".into(),
+            sha256: sha256_hex(body),
+            size: Some(body.len() as u64),
+        };
+        assert!(validate_archive(body, &valid, target).is_ok());
+
+        let bad_size = CoreArtifact {
+            size: Some(body.len() as u64 + 1),
+            ..valid.clone()
+        };
+        let err = validate_archive(body, &bad_size, target).unwrap_err();
+        assert!(err.contains("大小不符"), "{err}");
+
+        let bad_sha = CoreArtifact {
+            sha256: "0".repeat(64),
+            ..valid
+        };
+        let err = validate_archive(body, &bad_sha, target).unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
     }
 }

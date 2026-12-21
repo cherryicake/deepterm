@@ -29,6 +29,10 @@ use super::protocol::{Frame, Kind};
 
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// 远端 core 自动更新失败后的重试退避：失败后至少等 30 秒再试，避免在受限
+/// 网络下每次几十秒超时后又立刻重试，让界面一直卡在「正在更新远端 core」。
+const UPDATE_RETRY_MIN: Duration = Duration::from_secs(30);
+const UPDATE_RETRY_MAX: Duration = Duration::from_secs(300);
 const LOGIN_RECONNECT_STEPS: [Duration; 3] = [
     Duration::from_secs(120),
     Duration::from_secs(300),
@@ -979,6 +983,7 @@ impl MachineRuntime {
 
     fn supervise(self: Arc<Self>) {
         let mut backoff = RECONNECT_MIN;
+        let mut update_backoff = UPDATE_RETRY_MIN;
         let mut login_step = 0usize;
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -1070,6 +1075,7 @@ impl MachineRuntime {
                         match self.install_core(&machine, false, LinkKind::Installing) {
                             Ok(()) => {
                                 backoff = RECONNECT_MIN;
+                                update_backoff = UPDATE_RETRY_MIN;
                                 login_step = 0;
                                 self.sleep_or_stop(RECONNECT_MIN);
                                 continue;
@@ -1079,8 +1085,8 @@ impl MachineRuntime {
                                     format!("远端没有 deepcore，自动安装失败: {install_error}");
                                 self.set_down(LinkKind::InstallFailed, message.clone());
                                 log::warn!("机器 {} {message}", machine.name);
-                                self.sleep_or_stop(backoff);
-                                backoff = (backoff * 2).min(RECONNECT_MAX);
+                                self.sleep_or_stop(update_backoff);
+                                update_backoff = (update_backoff * 2).min(UPDATE_RETRY_MAX);
                                 continue;
                             }
                         }
@@ -1117,6 +1123,7 @@ impl MachineRuntime {
                 match self.install_core(&machine, false, LinkKind::Updating) {
                     Ok(()) => {
                         backoff = RECONNECT_MIN;
+                        update_backoff = UPDATE_RETRY_MIN;
                         login_step = 0;
                         self.sleep_or_stop(RECONNECT_MIN);
                         continue;
@@ -1128,8 +1135,8 @@ impl MachineRuntime {
                         );
                         self.set_down(LinkKind::Incompatible, message.clone());
                         log::warn!("机器 {} {message}", machine.name);
-                        self.sleep_or_stop(backoff);
-                        backoff = (backoff * 2).min(RECONNECT_MAX);
+                        self.sleep_or_stop(update_backoff);
+                        update_backoff = (update_backoff * 2).min(UPDATE_RETRY_MAX);
                         continue;
                     }
                 }
@@ -1185,6 +1192,7 @@ impl MachineRuntime {
             // 隧道断了，`plan` 会复用已装好的规则，不会重复请求监听。
             self.refresh_port_forwards();
             backoff = RECONNECT_MIN;
+            update_backoff = UPDATE_RETRY_MIN;
             login_step = 0;
             let mut next_status = Instant::now() + STATUS_REFRESH;
             let mut next_port_forward = Instant::now() + PORT_FORWARD_REFRESH;

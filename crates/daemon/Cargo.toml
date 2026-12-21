@@ -32,7 +32,7 @@ tokio.workspace = true
 dirs.workspace = true
 libc.workspace = true
 tar = "0.4"
-ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 
 [target.'cfg(unix)'.dependencies]
 russh = "0.61.1"
