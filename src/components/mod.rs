@@ -9,6 +9,7 @@ pub mod macos_select;
 pub mod menu;
 pub mod modal;
 pub mod notification;
+pub mod prompt;
 pub mod spinner;
 pub mod stepper;
 pub mod tooltip;
@@ -48,4 +49,5 @@ pub fn init(cx: &mut App) {
     input::init(cx);
     menu::init(cx);
     modal::init(cx);
+    prompt::init(cx);
 }

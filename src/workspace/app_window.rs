@@ -19,10 +19,9 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     AnimationExt, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, WeakEntity, Window, actions, div, px, svg,
+    SharedString, Styled, Subscription, WeakEntity, Window, actions, div, px,
 };
 
-use crate::assets::Icon;
 use crate::components::macos_select::{MacosSelect, SelectPopupPosition};
 use crate::components::notification::{NotificationKind, NotificationManager};
 use crate::editor::{Editor, FileTreeEditorState, FileTreeKey};
@@ -805,11 +804,8 @@ impl AppWindow {
                             });
                         }
                     });
-                    _this.show_notification(
-                        "提交成功",
-                        crate::components::notification::NotificationKind::Success,
-                        cx,
-                    );
+                    // 提交成功不再弹全局成功通知：Git 面板与编辑器行标记
+                    // 已经即时更新，常规成功路径无需打扰。
                 }
                 SidebarEvent::GitRepoChanged => {
                     let editor = editor_for_open.clone();
@@ -1999,85 +1995,49 @@ impl Render for AppWindow {
             root = root.child(modal);
         }
 
-        // 全局通知 Toast（单条：最新一条覆盖旧的）
+        // 全局通知（macOS 通知中心风格横幅；单条：最新一条覆盖旧的）
         if let Some(notification) = self.notification_manager.read(cx).current() {
-            let theme = cx.theme().ui;
+            let ui = cx.theme().ui;
+            let is_dark = cx.theme().appearance.is_dark();
             let id = notification.id;
-            let entity = self.notification_manager.clone();
-            let (bg_color, icon_color, icon) = match notification.kind {
-                NotificationKind::Error => {
-                    (theme.error_background, theme.error, Icon::XmarkCircleFill)
-                }
-                NotificationKind::Warning => (
-                    theme.warning_background,
-                    theme.warning,
-                    Icon::EllipsisCircleFill,
-                ),
-                NotificationKind::Success => (
-                    theme.success_background,
-                    theme.success,
-                    Icon::PlusCircleFull,
-                ),
-                NotificationKind::Info => (theme.notification_background, theme.text, Icon::Bell),
-            };
-
+            let kind = notification.kind;
+            let title: SharedString = match kind {
+                NotificationKind::Error => "操作失败",
+                NotificationKind::Warning => "注意",
+                NotificationKind::Success => "已完成",
+                NotificationKind::Info => "提示",
+            }
+            .into();
             let entity_hover = self.notification_manager.clone();
+            let entity_close = self.notification_manager.clone();
+            let banner = crate::components::notification::notification_banner(
+                "global-notification",
+                ("notification-dismiss", id),
+                ui,
+                is_dark,
+                kind,
+                title,
+                notification.message.clone(),
+                move |_event, _window, cx| {
+                    cx.update_entity(&entity_close, |manager, cx| {
+                        manager.dismiss(id);
+                        cx.notify();
+                    });
+                },
+            );
             let toast = div()
-                .id("global-notification")
+                .id(("notification-hover", id))
                 .absolute()
                 .top(px(12.0))
-                .left(px(12.0))
                 .right(px(12.0))
                 .flex()
-                .justify_center()
+                .justify_end()
                 .on_hover(move |hovered, _window, cx| {
                     cx.update_entity(&entity_hover, |manager, _cx| {
                         manager.set_hovered(id, *hovered);
                     });
                 })
-                .child(
-                    div()
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(bg_color)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            svg()
-                                .size(px(18.0))
-                                .text_color(icon_color)
-                                .path(icon.path()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(theme.text)
-                                .child(notification.message.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("notification-dismiss")
-                                .cursor_pointer()
-                                .on_click(move |_event, _window, cx| {
-                                    cx.update_entity(&entity, |manager, cx| {
-                                        manager.dismiss(id);
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    svg()
-                                        .size(px(16.0))
-                                        .text_color(theme.text_muted)
-                                        .path(Icon::WindowClose.path()),
-                                ),
-                        ),
-                )
+                .child(banner)
                 .into_any_element();
             root = root.child(toast);
         }

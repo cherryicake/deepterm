@@ -1217,15 +1217,16 @@ impl GitRepository {
         let t_theirs = format!("/tmp/{tag}-theirs");
         let qpath = shell_quote(path);
         // `:2:{qpath}` 依赖 shell 相邻引号片段拼接为同一个词，路径含空格/引号都安全。
+        // `umask 077` 确保 /tmp 下的 base/ours/theirs 只有本人可读；
+        // 无论 git 命令成功与否都清理临时文件（原 `&& rm` 在失败时不会执行）。
         let command = format!(
-            "cd {root} && \
+            "umask 077; cd {root} && \
              (git show :1:{qpath} > {t_base} 2>/dev/null || : > {t_base}) && \
              git show :2:{qpath} > {t_ours} && \
              git show :3:{qpath} > {t_theirs} && \
              git merge-file --union {t_ours} {t_base} {t_theirs} && \
              cp {t_ours} {qpath} && \
-             git add -- {qpath} && \
-             rm -f {t_base} {t_ours} {t_theirs}",
+             git add -- {qpath}; rc=$?; rm -f {t_base} {t_ours} {t_theirs}; exit $rc",
             root = shell_quote(&self.root),
             qpath = qpath,
             t_base = shell_quote(&t_base),
@@ -1556,10 +1557,10 @@ impl GitRepository {
                     std::process::id(),
                     uuid::Uuid::new_v4()
                 );
-                sftp_fs::write_file_string(config, &tmp, patch)
+                sftp_fs::write_file_string_private(config, &tmp, patch)
                     .map_err(|e| format!("暂存失败：{e}"))?;
                 let command = format!(
-                    "cd {} && git apply --cached --unidiff-zero {} && rm -f {}",
+                    "cd {} && git apply --cached --unidiff-zero {}; rc=$?; rm -f {}; exit $rc",
                     shell_quote(&self.root),
                     shell_quote(&tmp),
                     shell_quote(&tmp)

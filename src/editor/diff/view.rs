@@ -433,19 +433,16 @@ impl DiffView {
         .detach();
     }
 
-    fn notify_success(&self, cx: &mut Context<Self>, message: &str, refresh_marks: bool) {
-        let message = message.to_string();
+    /// 操作成功后只刷新 Git 行变更标记，不弹成功通知——
+    /// 常规操作成功无需打扰，冲突/失败才需要提示用户。
+    fn refresh_marks_after_action(&self, cx: &mut Context<Self>, refresh_marks: bool) {
+        if !refresh_marks {
+            return;
+        }
         let path = self.path.clone();
         if let Some(editor) = self.editor.upgrade() {
             editor.update(cx, |ed, cx| {
-                ed.show_notification(
-                    message,
-                    crate::components::notification::NotificationKind::Success,
-                    cx,
-                );
-                if refresh_marks {
-                    ed.refresh_git_marks_for_path(&path, cx);
-                }
+                ed.refresh_git_marks_for_path(&path, cx);
             });
         }
     }
@@ -511,7 +508,7 @@ impl DiffView {
                     view.staging_hunk = None;
                     match result {
                         Ok(()) => {
-                            view.notify_success(cx, "已暂存该块", true);
+                            view.refresh_marks_after_action(cx, true);
                             super::super::git_repository::invalidate_remote_diff_cache(
                                 view.repo.root(),
                                 &path,
@@ -548,7 +545,7 @@ impl DiffView {
                     view.staging_file = false;
                     match result {
                         Ok(()) => {
-                            view.notify_success(cx, "已暂存该文件", true);
+                            view.refresh_marks_after_action(cx, true);
                             view.refresh_base(cx);
                         }
                         Err(err) => view.notify_error(cx, format!("暂存失败：{err}")),
@@ -960,7 +957,7 @@ impl DiffView {
                                 view.saved_text = updated.clone();
                                 view.new_text = updated;
                                 view.refresh(cx);
-                                view.notify_success(cx, "已还原该块", true);
+                                view.refresh_marks_after_action(cx, true);
                             }
                             Err(e) => {
                                 view.notify_error(cx, format!("还原失败：{e}"));

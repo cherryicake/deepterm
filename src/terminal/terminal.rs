@@ -2479,10 +2479,11 @@ impl Terminal {
     ///   在跑，关闭会杀掉它；shell 在提示符时直接关，不阻塞。
     /// - 远程（旧 SSH）：SSH 仍连接且远端不在 shell 提示符（OSC 133 标记位）。
     /// - **挂接式（远端 core / 守护进程）**：PTY 不在本进程，既没有 master fd
-    ///   也没有子进程 pid，前两条判据都不成立。这里改用守护进程推来的
-    ///   `remote_process_name`——它由 `Kind::Meta` 每 500 毫秒实测一次，非空
-    ///   就代表前台不是 shell、确实有程序在跑。漏掉这一支的后果是关闭远端
-    ///   面板时**静默**杀掉里面正在跑的任务，连一句确认都没有。
+    ///   也没有子进程 pid，前两条判据都不成立。这里改用 `foreground_argv`
+    ///   （守护进程 `Kind::Meta` 每 500ms 实测）与 `remote_process_name`
+    ///   （壳集成 `OSC 1337;Proc=` 事件）。注意壳集成回到提示符时会主动上报
+    ///   **shell 自身的名字**（`Proc=zsh`），那表示「前台是 shell」而非有程序
+    ///   在跑——判定时必须把 shell 名排除，否则空闲终端关闭也会误弹确认框。
     /// - Windows：暂无前台进程组检测手段，不阻塞（后续可补 Job Object）。
     pub fn needs_close_confirmation(&self) -> bool {
         if self.is_remote() {
@@ -2504,14 +2505,39 @@ impl Terminal {
         }
     }
 
-    /// 挂接式终端的前台是否有程序（由守护进程的 `Kind::Meta` 实测得出）。
+    /// 挂接式终端的前台是否有程序（由守护进程的 `Kind::Meta` / 壳集成得出）。
     ///
-    /// `remote_process_name` 为 `None` 表示"前台就是 shell"或"守护进程还没报"
-    /// ——两种都按"没有需要保护的程序"处理，避免刚 attach 就弹确认框。
+    /// 三个信号按优先级判断：
+    /// 1. `remote_process_name` 等于 shell 自己的名字 → 明确是「回到 shell」，
+    ///    直接返回 false（壳集成 `OSC 1337;Proc=zsh` 的语义，也是本地持久
+    ///    终端空闲时关闭误弹确认框的根因；同时能立刻压掉尚未刷新的旧 argv）；
+    /// 2. `foreground_argv` 非空 → 守护进程实测到前台程序；
+    /// 3. `remote_process_name` 非空（非 shell 名）→ 壳集成上报的前台程序。
+    ///
+    /// `None` 表示"前台就是 shell"或"守护进程还没报"——两种都按"没有需要
+    /// 保护的程序"处理，避免刚 attach 就弹确认框。
     fn attached_has_foreground_program(&self) -> bool {
+        let is_shell_name = |name: &str| self.shell_name().is_some_and(|shell| shell == name);
+
+        if let Some(name) = self.remote_process_name.as_deref()
+            && !name.is_empty()
+            && is_shell_name(name)
+        {
+            return false;
+        }
+
+        if self
+            .foreground_argv
+            .as_ref()
+            .and_then(|argv| argv.first())
+            .is_some_and(|name| !name.is_empty() && !is_shell_name(name))
+        {
+            return true;
+        }
+
         self.remote_process_name
             .as_deref()
-            .is_some_and(|name| !name.is_empty())
+            .is_some_and(|name| !name.is_empty() && !is_shell_name(name))
     }
 
     /// 终端承载的进程是否仍在运行。
@@ -2914,7 +2940,7 @@ impl Terminal {
     ///   所以走 [`Self::apply_detected_agent`] 而不是这里。
     /// - 远程：没有 pgrp 概念，壳集成回到提示符时会**重新上报 shell 自己的 basename**
     ///   （`crates/vt/assets/shell-integration/zsh/deepterm-integration:126` 发 `OSC 1337;Proc=zsh`），
-    ///   所以 `remote_process_name` 永远不会变回 `None`，只会被覆盖成 shell 名；
+    ///   解析时会把 shell 名归一化成 `remote_process_name = None`；
     ///   这是**事件驱动**、结论明确，所以直接调这里。
     ///
     /// 值不变时不发事件（检测按 TTL 周期性跑，重复结果很多）。
@@ -3748,13 +3774,21 @@ impl Terminal {
         }
 
         if let Some(proc) = Self::parse_remote_process_osc(osc_content) {
-            if self.remote_process_name.as_deref() != Some(proc.as_str()) {
+            // 壳集成的 precmd 会在回到提示符时上报 shell 自身的 basename
+            // （`OSC 1337;Proc=zsh`），语义是「没有前台程序」而不是「前台
+            // 跑着 zsh」。以前直接存成 `Some("zsh")`，导致挂接式本地/远端
+            // 终端在空闲提示符下关标签也被 `needs_close_confirmation` 拦截。
+            let is_shell = self.shell_name().is_some_and(|shell| shell == proc);
+            let next_proc = (!is_shell).then_some(proc);
+            if is_shell || self.remote_process_name != next_proc {
                 // 远程检测是**纯字符串比较、无 fork**，所以就地同步执行，不必
                 // 走 `TerminalView` 那套异步缓存（那套存在的理由是本地检测要
                 // sysctl / 读 /proc）。顺带也不用等 2 秒 TTL。
-                let agent =
-                    CLIAgent::detect_from_argv_with(std::slice::from_ref(&proc), &HashMap::new());
-                self.remote_process_name = Some(proc);
+                let agent = next_proc.as_deref().and_then(|proc| {
+                    let argv = [proc.to_string()];
+                    CLIAgent::detect_from_argv_with(&argv, &HashMap::new())
+                });
+                self.remote_process_name = next_proc;
                 self.set_foreground_agent(agent, cx);
             }
             return true;
@@ -7024,6 +7058,54 @@ mod tests {
             // 回到 shell（守护进程报 None）→ 不再确认。
             t.remote_process_name = None;
             assert!(!t.needs_close_confirmation(), "回到 shell 后直接关闭即可");
+        });
+    }
+
+    /// 回归：本地持久终端（PTY 在守护进程里，本进程视为 `Attached`）空闲时
+    /// 关闭不得弹确认框。
+    ///
+    /// 根因是壳集成 `precmd` 每个提示符都会发 `OSC 1337;Proc=zsh`；它表示
+    /// 「回到 shell」，但过去被原样存进 `remote_process_name`，于是
+    /// `attached_has_foreground_program` 把 shell 名当成前台程序，导致关闭
+    /// 没有运行任何命令的本地终端也弹确认框。
+    #[gpui::test]
+    fn attached_shell_prompt_does_not_require_close_confirmation(cx: &mut TestAppContext) {
+        let terminal = cx.new(|_| {
+            let mut t = Terminal::create_error_terminal();
+            t.terminal_type = TerminalType::Attached {
+                address: "local/t1".into(),
+            };
+            t.shell_program = Some("/bin/zsh".into());
+            t
+        });
+
+        terminal.update(cx, |t, cx| {
+            // 壳集成回到提示符上报 shell 自己：不应当成前台程序。
+            t.handle_pty_data(b"\x1b]1337;Proc=zsh\x07", false, cx);
+            assert_eq!(
+                t.remote_process_name(),
+                None,
+                "shell 名必须归一化为无前台程序"
+            );
+            assert!(
+                !t.needs_close_confirmation(),
+                "本地持久终端空闲时关闭不应弹确认框"
+            );
+
+            // 真正运行前台程序时必须确认。
+            t.handle_pty_data(b"\x1b]1337;Proc=nvim\x07", false, cx);
+            assert_eq!(t.remote_process_name(), Some("nvim"));
+            assert!(
+                t.needs_close_confirmation(),
+                "前台跑着 nvim 时关闭必须确认，不能静默杀掉"
+            );
+
+            // 程序退出回到 shell：立刻恢复为无需确认，无需等待下一拍 Meta。
+            t.handle_pty_data(b"\x1b]1337;Proc=zsh\x07", false, cx);
+            assert!(
+                !t.needs_close_confirmation(),
+                "回到 shell 后应立刻恢复为无需确认"
+            );
         });
     }
 

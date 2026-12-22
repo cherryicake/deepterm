@@ -1211,9 +1211,13 @@ pub fn copy_remote_file_between_sessions(
 
     match transferred {
         Ok(bytes) => {
+            let dst_mode = source_permissions
+                .map(|mode| mode & 0o7777)
+                .unwrap_or(0o600);
+            let _ = destination_session.set_permissions(&temporary_path, dst_mode);
             destination_session.rename(&temporary_path, destination_path)?;
-            if let Some(mode) = source_permissions {
-                let _ = destination_session.set_permissions(destination_path, mode);
+            if source_permissions.is_some() {
+                let _ = destination_session.set_permissions(destination_path, dst_mode);
             }
             Ok(TransferSummary::one_file(bytes))
         }

@@ -714,8 +714,8 @@ pub struct TerminalView {
     /// Last scroll direction: -1 = up, 1 = down, 0 = none.
     last_scroll_direction: i32,
     // ── Toast notification ─────────────────────────────────────────────────
-    /// 当前显示的 Toast 消息（错误提示等）
-    toast_message: Option<String>,
+    /// 当前显示的错误 Toast：(标题, 消息)
+    toast_message: Option<(String, String)>,
     /// Toast 自动隐藏任务
     toast_hide_task: Option<Task<()>>,
     /// 信息型 Toast（OSC 9/777 通知）：(标题, 正文)，与错误 Toast 分离。
@@ -776,7 +776,7 @@ pub struct TerminalView {
     /// 判定要读盘（远程还要开 SFTP 会话），所以走后台线程；这个集合防止同一
     /// agent 被重复派活——`AgentChanged` 在 agent 干活时每个工具调用都发。
     hook_install_checks_in_flight: std::collections::HashSet<CLIAgent>,
-    /// 本视图所在窗口的句柄，「装 hook」提示要用**系统原生弹窗**（NSAlert）。
+    /// 本视图所在窗口的句柄，「装 hook」提示要用 `Window::prompt` 弹窗。
     ///
     /// GPUI 的 `Window::prompt` 必须拿得到 `&mut Window`，而本视图的事件订阅
     /// 回调（`AgentChanged`）里没有 window，只有 render 时才有——所以 render
@@ -784,11 +784,6 @@ pub struct TerminalView {
     /// `AgentChanged` 会重试（「已问过」在真正弹窗时才记，见
     /// `maybe_prompt_hook_install`）。
     window_handle: Option<gpui::AnyWindowHandle>,
-    /// CodeBuddy 的「暂不支持」提示框。
-    ///
-    /// 安装提示已改成系统弹窗（不需要实体），这个保留应用内弹窗：它没有
-    /// 安装按钮，只是长解释文案，系统弹窗放不下也不合适。
-    hook_unsupported_modal: Entity<crate::components::modal::ModalState>,
 }
 
 /// SSH 连接状态检查结果
@@ -1438,7 +1433,6 @@ impl TerminalView {
             hook_installed_checked: std::collections::HashMap::new(),
             hook_install_checks_in_flight: std::collections::HashSet::new(),
             window_handle: None,
-            hook_unsupported_modal: crate::components::modal::ModalState::entity(cx),
         }
     }
 
@@ -1864,7 +1858,6 @@ impl TerminalView {
                 hook_installed_checked: std::collections::HashMap::new(),
                 hook_install_checks_in_flight: std::collections::HashSet::new(),
                 window_handle: None,
-                hook_unsupported_modal: crate::components::modal::ModalState::entity(cx),
             };
 
             // 订阅 SshConnectView 的重新连接事件并存储订阅
@@ -3612,8 +3605,28 @@ impl TerminalView {
         // 模块文档），写配置也不会有状态点。给它弹安装窗是在骗用户。
         if agent == CLIAgent::CodeBuddy {
             if self.hook_prompt_answered.insert(agent) {
-                self.hook_unsupported_modal
-                    .update(cx, |state, cx| state.open(cx));
+                if let Some(handle) = self.window_handle {
+                    let name = agent.display_name();
+                    let title = format!("{name} 暂不支持状态指示");
+                    let detail = format!(
+                        "deepterm 可以读取 agent 上报的状态事件，但 {name} 的 hook 目前无法把这类事件发出来。\n\n这只是 {name} 的限制，不是你的配置问题——标签上仍会显示 {name} 的图标，只是不会有工作状态点。"
+                    );
+                    let clicked = handle.update(cx, |_, window, cx| {
+                        window.prompt(
+                            gpui::PromptLevel::Info,
+                            &title,
+                            Some(&detail),
+                            &["知道了"],
+                            cx,
+                        )
+                    });
+                    if let Ok(receiver) = clicked {
+                        cx.spawn(async move |_, _cx| {
+                            let _ = receiver.await;
+                        })
+                        .detach();
+                    }
+                }
             }
             return;
         }
@@ -4136,6 +4149,10 @@ impl TerminalView {
         } else {
             format!("{message}；注意：{}", warnings.join("；"))
         };
+        // 纯成功无需弹窗（静默完成）；只有失败/部分失败/警告才提示用户。
+        if kind == NotificationKind::Success {
+            return;
+        }
         self.show_terminal_toast("端口转发".to_string(), text, kind, cx);
     }
 
@@ -4147,11 +4164,11 @@ impl TerminalView {
         let Some(status) = self.terminal.read(cx).port_forward_status().cloned() else {
             return;
         };
-        let kind = if status.ok {
-            crate::components::notification::NotificationKind::Success
-        } else {
-            crate::components::notification::NotificationKind::Error
-        };
+        if status.ok {
+            // 成功静默；失败才提示。
+            return;
+        }
+        let kind = crate::components::notification::NotificationKind::Error;
         self.show_terminal_toast("端口转发".to_string(), status.message, kind, cx);
     }
 
@@ -4184,7 +4201,7 @@ impl TerminalView {
         use crate::components::notification::NotificationKind;
         match kind {
             NotificationKind::Error => {
-                self.toast_message = Some(message);
+                self.toast_message = Some((title, message));
                 self.toast_hide_task = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(6)).await;
                     this.update(cx, |this, cx| {
@@ -5734,7 +5751,7 @@ impl TerminalView {
     /// 显示 Toast 错误通知
     fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
-        self.toast_message = Some(message);
+        self.toast_message = Some(("操作失败".to_string(), message));
 
         // 取消之前的隐藏任务
         self.toast_hide_task.take();
@@ -5753,111 +5770,79 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// 渲染 Toast 通知条
-    fn render_toast(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
-        let theme = cx.theme().ui;
+    /// 渲染错误 Toast（macOS 通知中心风格横幅）
+    fn render_toast(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some((title, message)) = self.toast_message.clone() else {
+            return div().into_any_element();
+        };
+        let ui = cx.theme().ui;
         let is_dark = cx.theme().appearance.is_dark();
-
+        let weak = cx.entity().downgrade();
+        let banner = crate::components::notification::notification_banner(
+            "terminal-error-toast",
+            "terminal-error-toast-dismiss",
+            ui,
+            is_dark,
+            crate::components::notification::NotificationKind::Error,
+            title.into(),
+            message.into(),
+            move |_event, _window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.toast_message = None;
+                        this.toast_hide_task = None;
+                        cx.notify();
+                    });
+                }
+            },
+        );
         div()
             .absolute()
             .top(px(8.0))
-            .left(px(0.0))
-            .right(px(0.0))
+            .left(px(8.0))
+            .right(px(8.0))
             .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.error.opacity(if is_dark { 0.15 } else { 0.1 }))
-                    .border_1()
-                    .border_color(theme.error.opacity(0.3))
-                    .child(
-                        gpui::svg()
-                            .size(px(16.0))
-                            .text_color(theme.error)
-                            .path(crate::assets::Icon::WindowClose.path()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text)
-                            .child(self.toast_message.clone().unwrap_or_default()),
-                    ),
-            )
+            .justify_end()
+            .child(banner)
+            .into_any_element()
     }
 
-    /// 渲染信息型 Toast（OSC 9/777 终端通知）：顶部居中的通知卡片。
+    /// 渲染信息型 Toast（OSC 9/777 终端通知）：macOS 通知中心风格横幅。
     fn render_info_toast(
         &self,
         title: &str,
         body: &str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let theme = cx.theme().ui;
+        let ui = cx.theme().ui;
         let is_dark = cx.theme().appearance.is_dark();
-        let title_shared: SharedString = title.to_string().into();
-        let body_shared: SharedString = body.to_string().into();
-        let body_element = if body.is_empty() {
-            None
-        } else {
-            Some(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(body_shared),
-            )
-        };
-
+        let weak = cx.entity().downgrade();
+        let banner = crate::components::notification::notification_banner(
+            "terminal-info-toast",
+            "terminal-info-toast-dismiss",
+            ui,
+            is_dark,
+            crate::components::notification::NotificationKind::Info,
+            title.to_string().into(),
+            body.to_string().into(),
+            move |_event, _window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.info_toast = None;
+                        this.info_toast_hide_task = None;
+                        cx.notify();
+                    });
+                }
+            },
+        );
         div()
             .absolute()
             .top(px(8.0))
-            .left(px(0.0))
-            .right(px(0.0))
+            .left(px(8.0))
+            .right(px(8.0))
             .flex()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .max_w(px(400.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme
-                        .elevated_background
-                        .opacity(if is_dark { 0.92 } else { 0.97 }))
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                gpui::svg()
-                                    .size(px(14.0))
-                                    .flex_none()
-                                    .text_color(theme.text_muted)
-                                    .path(crate::assets::Icon::Bell.path()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .text_ellipsis()
-                                    .child(title_shared),
-                            ),
-                    )
-                    .when_some(body_element, |this, body| this.child(body)),
-            )
+            .justify_end()
+            .child(banner)
             .into_any_element()
     }
 
@@ -6942,116 +6927,6 @@ impl Render for TerminalView {
                     .when_some(self.ssh_connect_view.clone(), |this, connect_view| {
                         this.child(div().absolute().inset_0().child(connect_view))
                     }),
-            )
-            // Hook「暂不支持」弹窗。挂在终端根部的**兄弟节点**上（而不是嵌在
-            // 终端内容里），这样 `Modal` 的遮罩能盖住整个视图；否则它在
-            // 终端元素的层叠上下文里，遮罩范围会被终端内容裁掉。
-            // （装 hook 的提示已改为系统原生弹窗，不走这里。）
-            //
-            // 返回的是 `tuple` 而不是单个元素：GPUI 的 `Render` 要求单一类型，
-            // 用 `(a, b)` 表达「两个并列的兄弟」是既有惯例。
-            .when(self.hook_unsupported_modal.read(cx).is_rendered(), |this| {
-                this.child(self.render_hook_prompts(cx))
-            })
-    }
-}
-
-impl TerminalView {
-    /// 「暂不支持」提示框的容器。
-    ///
-    /// 用 `relative` + `absolute inset_0` 的经典遮罩组合，与
-    /// `workspace::render_close_confirm_body` 的挂法一致：`Modal` 自己负责
-    /// 遮罩与居中，这里只提供一个铺满的定位容器。
-    fn render_hook_prompts(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().absolute().inset_0().when(
-            self.hook_unsupported_modal.read(cx).is_rendered(),
-            |this| {
-                let state = self.hook_unsupported_modal.read(cx);
-                let view = cx.entity().downgrade();
-                this.child(
-                    crate::components::modal::Modal::new("terminal-hook-unsupported")
-                        .closing(state.is_closing())
-                        .epoch(state.epoch())
-                        .width(px(440.0))
-                        .on_close(move |window, cx| {
-                            let _ = window;
-                            if let Some(view) = view.upgrade() {
-                                view.update(cx, |this, cx| {
-                                    this.hook_unsupported_modal
-                                        .update(cx, |state, cx| state.close(cx));
-                                });
-                            }
-                        })
-                        .child(self.render_hook_unsupported_body(cx)),
-                )
-            },
-        )
-    }
-
-    /// CodeBuddy 的「暂不支持」提示框（**没有安装按钮**）。
-    ///
-    /// 刻意不提供安装：CodeBuddy 的 hook 无法发出 OSC 序列（见
-    /// `agent::hooks` 的模块文档），装上也不会有状态点。给一个装了没用的按钮
-    /// 比不给按钮更糟——用户会以为是自己配错了。
-    ///
-    /// 名字从 `display_name()` 取而不是写字面量：当前只有 CodeBuddy 走这条路，
-    /// 但文案里出现两处硬编码的 `CodeBuddy` 意味着将来若有第二个不可装的 agent，
-    /// 弹窗会指着它说 CodeBuddy。
-    fn render_hook_unsupported_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::components::button::{Button, Sizable, Size as ButtonSize};
-        let theme = cx.theme().ui;
-        let (agent, _) = self.agent_tab_state(cx);
-        let name = agent.unwrap_or(CLIAgent::CodeBuddy).display_name();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(format!("{name} 暂不支持状态指示")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_muted)
-                            .line_height(gpui::relative(1.5))
-                            .child(format!(
-                                "deepterm 可以读取 agent 上报的状态事件，但 {name} 的 \
-                                 hook 目前无法把这类事件发出来。"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_muted)
-                            .line_height(gpui::relative(1.5))
-                            .child(format!(
-                                "这不是你的配置问题——装上 hook 也不会有状态点。\
-                                 标签上仍会显示 {name} 的图标，只是不会有工作状态点。"
-                            )),
-                    ),
-            )
-            .child(
-                div().flex().gap(px(8.0)).justify_end().child(
-                    Button::new("hook-unsupported-ok")
-                        .label("知道了")
-                        .rounded(px(10.0))
-                        .with_size(ButtonSize::Small)
-                        .px(px(14.0))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.hook_unsupported_modal
-                                .update(cx, |state, cx| state.close(cx));
-                        })),
-                ),
             )
     }
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::{
     App, Context, CursorStyle, Element, Entity, FocusHandle, GlobalElementId, InteractiveElement,
     IntoElement, LayoutId, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
-    SharedString, Style, Styled, Subscription, Window, div, px, relative,
+    SharedString, Style, Styled, Subscription, Window, div, px,
 };
 use gpui::{EventEmitter, actions, prelude::*};
 
@@ -21,10 +21,7 @@ fn get_broadcast_queue() -> &'static Mutex<Vec<(String, String, BroadcastMsg)>> 
 
 use crate::agent::AgentStatus;
 use crate::assets::Icon;
-use crate::components::button::{
-    Button, ButtonVariants, Icon as MenuIcon, Sizable, Size as ButtonSize,
-};
-use crate::components::modal::Modal;
+use crate::components::button::Icon as MenuIcon;
 use crate::file_manager::{FileEndpoint, TransferStatusReporter, TransferTaskState};
 use crate::ssh::SshConnectionConfig;
 use crate::ssh::platform::{RemoteOS, guess_os_from_text};
@@ -267,10 +264,6 @@ pub struct Workspace {
     pub(crate) next_transfer_id: usize,
     /// 文件传输任务状态
     pub(crate) transfer_tasks: Vec<TransferTaskState>,
-    /// 关闭确认弹窗状态：仅当待关闭终端有存活前台进程时弹出
-    close_confirm: Entity<crate::components::modal::ModalState>,
-    /// 待确认的关闭目标（确认后真正执行）
-    pending_close: Option<PendingClose>,
     /// 已关闭 tab 的 undo 栈（cmd-shift-t 恢复）；上限 10，逐出时 kill 其终端
     closed_tabs: VecDeque<ClosedTab>,
 }
@@ -503,8 +496,6 @@ impl Workspace {
                 window_size: std::cell::Cell::new(None),
                 next_transfer_id: 1,
                 transfer_tasks: Vec::new(),
-                close_confirm: crate::components::modal::ModalState::entity(cx),
-                pending_close: None,
                 closed_tabs: VecDeque::new(),
             };
 
@@ -657,8 +648,6 @@ impl Workspace {
                 window_size: std::cell::Cell::new(None),
                 next_transfer_id: 1,
                 transfer_tasks: Vec::new(),
-                close_confirm: crate::components::modal::ModalState::entity(cx),
-                pending_close: None,
                 closed_tabs: VecDeque::new(),
             };
 
@@ -1496,11 +1485,14 @@ impl Workspace {
 
     /// 处理关闭panel事件（带确认拦截）
     fn handle_panel_close(&mut self, panel_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // 关闭确认：该终端有存活前台进程时先弹窗
+        // 关闭确认：该终端有存活前台进程时先弹系统确认框
         if self.panel_needs_confirmation(panel_id, cx) {
-            self.pending_close = Some(PendingClose::Panel(panel_id.to_string()));
-            self.close_confirm.update(cx, |state, cx| state.open(cx));
-            cx.notify();
+            self.prompt_close_confirmation(
+                "当前分屏面板",
+                PendingClose::Panel(panel_id.to_string()),
+                window,
+                cx,
+            );
             return;
         }
         self.do_panel_close(panel_id, window, cx);
@@ -2567,11 +2559,14 @@ impl Workspace {
 
     /// 处理关闭tab事件
     fn handle_tab_close(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // 关闭确认：tab 内任一终端有存活前台进程时先弹窗，确认后再真正关闭。
+        // 关闭确认：tab 内任一终端有存活前台进程时先弹系统确认框，确认后再真正关闭。
         if self.tab_needs_confirmation(tab_id, cx) {
-            self.pending_close = Some(PendingClose::Tab(tab_id.to_string()));
-            self.close_confirm.update(cx, |state, cx| state.open(cx));
-            cx.notify();
+            self.prompt_close_confirmation(
+                "当前标签页",
+                PendingClose::Tab(tab_id.to_string()),
+                window,
+                cx,
+            );
             return;
         }
         self.do_tab_close(tab_id, window, cx);
@@ -2686,24 +2681,41 @@ impl Workspace {
         self.closed_tabs.push_back(closed);
     }
 
-    /// 确认关闭：执行挂起目标。
-    fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_close.take() else {
-            self.close_confirm.update(cx, |state, cx| state.close(cx));
-            return;
-        };
-        self.close_confirm.update(cx, |state, cx| state.close(cx));
-        match pending {
-            PendingClose::Tab(tab_id) => self.do_tab_close(&tab_id, window, cx),
-            PendingClose::Panel(panel_id) => self.do_panel_close(&panel_id, window, cx),
-        }
-    }
-
-    /// 取消关闭：丢弃挂起目标（终端继续运行）。
-    fn cancel_pending_close(&mut self, cx: &mut Context<Self>) {
-        self.pending_close = None;
-        self.close_confirm.update(cx, |state, cx| state.close(cx));
-        cx.notify();
+    /// 关闭终端前的确认框（`Window::prompt`，由 components::prompt 渲染为
+    /// 符合 macOS HIG 的偏上方 alert 弹窗）。
+    fn prompt_close_confirmation(
+        &self,
+        target_desc: &'static str,
+        pending: PendingClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = format!("{target_desc}中仍有前台进程在运行，关闭后进程将被终止。");
+        let receiver = window.prompt(
+            gpui::PromptLevel::Warning,
+            "关闭终端？",
+            Some(&message),
+            &["关闭", "取消"],
+            cx,
+        );
+        let window_handle = window.window_handle();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let answer = receiver.await.unwrap_or(1);
+            if answer != 0 {
+                return;
+            }
+            let _ = cx.update_window(window_handle, |_view, window, cx| {
+                let Some(workspace) = weak.upgrade() else {
+                    return;
+                };
+                workspace.update(cx, |this, cx| match pending {
+                    PendingClose::Tab(tab_id) => this.do_tab_close(&tab_id, window, cx),
+                    PendingClose::Panel(panel_id) => this.do_panel_close(&panel_id, window, cx),
+                });
+            });
+        })
+        .detach();
     }
 
     /// 重开最近关闭的 tab（undo）：进程与滚动区原样恢复。
@@ -3216,91 +3228,8 @@ impl Render for Workspace {
                     settings.terminal_font_size = default_size;
                 });
             }))
-            // 关闭确认弹窗（有存活前台进程时）
-            .when(self.close_confirm.read(cx).is_rendered(), |this| {
-                let state = self.close_confirm.read(cx);
-                // Modal::on_close 是普通闭包（无 listener）：经 WeakEntity 回工作区取消挂起
-                let workspace = cx.entity().downgrade();
-                this.child(
-                    Modal::new("workspace-close-confirm")
-                        .closing(state.is_closing())
-                        .epoch(state.epoch())
-                        .width(px(420.0))
-                        .on_close(move |_window, cx| {
-                            if let Some(workspace) = workspace.upgrade() {
-                                workspace.update(cx, |this, cx| {
-                                    this.cancel_pending_close(cx);
-                                });
-                            }
-                        })
-                        .child(self.render_close_confirm_body(cx)),
-                )
-            })
-    }
-}
-
-impl Workspace {
-    /// 关闭确认弹窗内容：标题 + 正文 + 按钮。
-    fn render_close_confirm_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().ui;
-        let target_desc = match &self.pending_close {
-            Some(PendingClose::Panel(_)) => "当前分屏面板",
-            _ => "当前标签页",
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child("关闭终端？"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_muted)
-                            .line_height(relative(1.5))
-                            .child(format!(
-                                "{}中仍有前台进程在运行，关闭后进程将被终止。",
-                                target_desc
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .justify_end()
-                    .child(
-                        Button::new("close-confirm-cancel")
-                            .label("取消")
-                            .rounded(px(10.0))
-                            .with_size(ButtonSize::Small)
-                            .px(px(14.0))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.cancel_pending_close(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("close-confirm-ok")
-                            .label("关闭")
-                            .danger()
-                            .rounded(px(10.0))
-                            .with_size(ButtonSize::Small)
-                            .px(px(14.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_pending_close(window, cx);
-                            })),
-                    ),
-            )
+        // 关闭确认（有存活前台进程时）走统一的 Window::prompt 弹窗渲染器
+        // （components::prompt），不再在窗口根节点渲染自绘 Modal。
     }
 }
 

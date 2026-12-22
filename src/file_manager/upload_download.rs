@@ -447,9 +447,13 @@ pub fn upload_local_file_to_remote_path(
     // create 带 TRUNCATE：上次传输残留的同名 .deepterm-part 直接被
     // 覆盖，无需先 exists 一次（省一次每文件往返）。
     let temporary_path = temporary_remote_path(destination_path);
+    let temp_mode = source_permissions
+        .map(|mode| mode & 0o7777)
+        .unwrap_or(0o600);
     let result = session.upload_file_from_local_with_cancel_and_progress(
         source_path,
         &temporary_path,
+        temp_mode,
         cancelled,
         progress,
     );

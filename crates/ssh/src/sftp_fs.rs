@@ -59,12 +59,28 @@ pub struct RemoteFileEntry {
     pub modified_at: Option<std::time::SystemTime>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteFileMetadata {
     pub kind: RemoteFileKind,
     pub size: u64,
     pub modified_at: Option<std::time::SystemTime>,
     pub permissions: Option<u32>,
+}
+
+/// 远端文件的轻量状态快照（用于保存时检测外部修改）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFileStamp {
+    pub size: u64,
+    pub modified_at: Option<std::time::SystemTime>,
+}
+
+impl From<&RemoteFileMetadata> for RemoteFileStamp {
+    fn from(meta: &RemoteFileMetadata) -> Self {
+        Self {
+            size: meta.size,
+            modified_at: meta.modified_at,
+        }
+    }
 }
 
 /// SFTP 通道的 russh handler。
@@ -417,12 +433,32 @@ impl BlockingSftpSession {
         &mut self,
         local_path: &Path,
         remote_path: &str,
+        mode: u32,
         cancelled: &AtomicBool,
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> anyhow::Result<u64> {
         let mut local_file = File::open(local_path)?;
         sftp_block_on!({
-            let mut remote_file = self.sftp.create(remote_path).await?;
+            let attrs = FileAttributes {
+                permissions: Some(mode & 0o7777),
+                ..FileAttributes::empty()
+            };
+            let mut remote_file = self
+                .sftp
+                .open_with_flags_and_attributes(
+                    remote_path,
+                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                    attrs,
+                )
+                .await?;
+            // 初始 attrs 只在新建文件时生效；上传临时文件路径是确定性的
+            // `.<name>.deepterm-part`，可能残留旧文件且权限更宽。写入前显式
+            // 收紧一次，避免私钥等内容在传输窗口内对其他用户可读。
+            let strict_attrs = FileAttributes {
+                permissions: Some(mode & 0o7777),
+                ..FileAttributes::empty()
+            };
+            self.sftp.set_metadata(remote_path, strict_attrs).await?;
             let mut transferred = 0;
             let mut buffer = vec![0; Self::TRANSFER_BUFFER_SIZE];
 
@@ -864,18 +900,36 @@ impl BlockingSftpSession {
     }
 
     /// 原子写远程文件：先写同目录临时文件再 rename，避免崩溃产生半截文件。
+    ///
+    /// 保留原文件权限位，临时/备份文件都用随机后缀：
+    /// - 原文件存在时沿用其 mode，不存在时用 `0600`（不按远端 umask 放宽）；
+    /// - 临时文件创建时直接带目标权限，`EXCLUDE` 防止撞名/跟随预置链接；
+    /// - 覆盖失败回退路径的备份文件固定 `0600`，恢复后还原原权限。
     pub fn write_file_bytes_atomic(&mut self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        let tmp = {
-            let pid = std::process::id();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            format!("{path}.tmp.{pid}-{nanos}")
-        };
+        let original = self.metadata(path).ok();
+        let target_mode = original
+            .as_ref()
+            .and_then(|m| m.permissions)
+            .map(|mode| mode & 0o7777)
+            .unwrap_or(0o600);
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let tmp = format!("{path}.deepterm-tmp-{nonce}");
 
         let write_ok = sftp_block_on!({
-            let mut file = self.sftp.create(tmp.clone()).await?;
+            // 临时文件始终以 0600 创建，写完再收紧/恢复成原权限，
+            // 避免写一半时按远端 umask 暴露内容，也兼容原文件无写位的情况。
+            let attrs = FileAttributes {
+                permissions: Some(0o600),
+                ..FileAttributes::empty()
+            };
+            let mut file = self
+                .sftp
+                .open_with_flags_and_attributes(
+                    tmp.clone(),
+                    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+                    attrs,
+                )
+                .await?;
             file.write_all(bytes).await?;
             file.flush().await?;
             file.sync_all().await?;
@@ -884,6 +938,12 @@ impl BlockingSftpSession {
         });
 
         if let Err(e) = write_ok {
+            let _ = self.remove_file(&tmp);
+            return Err(e);
+        }
+        // 部分服务端会忽略 open 携带的初始属性，rename 前再显式收紧一次；
+        // 失败就不落位，避免把原权限文件替换成默认权限版本。
+        if let Err(e) = self.set_permissions(&tmp, target_mode) {
             let _ = self.remove_file(&tmp);
             return Err(e);
         }
@@ -915,29 +975,25 @@ impl BlockingSftpSession {
 
         // 目标已存在（覆盖保存）。先把原文件复制为同目录备份，再删目标、重命名；
         // 重命名失败时用备份恢复原文件。绝不进入「原文件已删且新内容也丢」的状态。
-        let bak = format!(
-            "{path}.deepterm-bak.{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let copied = self.copy_remote_file_streamed(path, &bak);
+        let bak = format!("{path}.deepterm-bak-{nonce}");
+        let copied = self.copy_remote_file_streamed(path, &bak, 0o600);
         if let Err(e) = copied {
-            anyhow::bail!(
-                "写入 {path} 失败: {first_err}；覆盖前备份原文件也失败: {e}；已中止写入，新内容保留在 {tmp}"
-            );
+            // 备份可能在复制中途失败并留下半截文件（0600）；与 tmp 一并清理。
+            let _ = self.remove_file(&bak);
+            let _ = self.remove_file(&tmp);
+            anyhow::bail!("写入 {path} 失败: {first_err}；覆盖前备份原文件也失败: {e}；已中止写入");
         }
 
         // 备份就绪：删除旧目标并落位新内容。
         let remove_result = self.remove_file(path);
         if let Err(e) = remove_result {
             let _ = self.remove_file(&bak);
-            anyhow::bail!("写入 {path} 失败: {first_err}；删除旧文件失败: {e}；新内容保留在 {tmp}");
+            let _ = self.remove_file(&tmp);
+            anyhow::bail!("写入 {path} 失败: {first_err}；删除旧文件失败: {e}");
         }
         match self.rename(&tmp, path) {
             Ok(()) => {
+                let _ = self.set_permissions(path, target_mode);
                 let _ = self.remove_file(&bak);
                 Ok(())
             }
@@ -945,6 +1001,9 @@ impl BlockingSftpSession {
                 // 落位失败：恢复原文件；tmp（新内容）与 bak（旧内容）都保留，
                 // 用户可手动恢复任意一份。
                 let restore = self.rename(&bak, path);
+                if restore.is_ok() {
+                    let _ = self.set_permissions(path, target_mode);
+                }
                 if let Err(restore_err) = restore {
                     anyhow::bail!(
                         "写入 {path} 失败: {first_err}; retry: {e}；恢复原文件也失败: {restore_err}；\
@@ -960,10 +1019,26 @@ impl BlockingSftpSession {
 
     /// 同目录内的流式复制（256KB 分块），供原子写的覆盖前备份使用。
     /// 全程不把文件完整读入内存，大文件也只占固定缓冲。
-    fn copy_remote_file_streamed(&mut self, src: &str, dst: &str) -> anyhow::Result<u64> {
+    fn copy_remote_file_streamed(
+        &mut self,
+        src: &str,
+        dst: &str,
+        mode: u32,
+    ) -> anyhow::Result<u64> {
         sftp_block_on!({
             let mut input = self.sftp.open(src).await?;
-            let mut output = self.sftp.create(dst.to_string()).await?;
+            let attrs = FileAttributes {
+                permissions: Some(mode),
+                ..FileAttributes::empty()
+            };
+            let mut output = self
+                .sftp
+                .open_with_flags_and_attributes(
+                    dst.to_string(),
+                    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+                    attrs,
+                )
+                .await?;
             let mut buffer = vec![0u8; Self::TRANSFER_BUFFER_SIZE];
             let mut total: u64 = 0;
             loop {
@@ -978,6 +1053,45 @@ impl BlockingSftpSession {
             output.sync_all().await?;
             output.shutdown().await?;
             Ok::<u64, anyhow::Error>(total)
+        })
+    }
+
+    /// 以 `0600` 写入新建的远程临时文本文件（补丁等），不继承 umask。
+    ///
+    /// 使用 `EXCLUDE` 拒绝覆盖已存在文件（防预置链接/旧残留），并在打开后
+    /// 再显式 `set_metadata` 收紧权限——部分服务端会忽略 OPEN 携带的 attrs。
+    pub fn write_file_string_private(&mut self, path: &str, content: &str) -> anyhow::Result<()> {
+        sftp_block_on!({
+            let mut file = self
+                .sftp
+                .open_with_flags_and_attributes(
+                    path,
+                    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+                    FileAttributes {
+                        permissions: Some(0o600),
+                        ..FileAttributes::empty()
+                    },
+                )
+                .await?;
+            if let Err(e) = self
+                .sftp
+                .set_metadata(
+                    path,
+                    FileAttributes {
+                        permissions: Some(0o600),
+                        ..FileAttributes::empty()
+                    },
+                )
+                .await
+            {
+                let _ = self.sftp.remove_file(path).await;
+                return Err(e.into());
+            }
+            file.write_all(content.as_bytes()).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            file.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
         })
     }
 
@@ -1529,6 +1643,10 @@ pub fn metadata(config: &SshConnectionConfig, path: &str) -> anyhow::Result<Remo
     with_cached_session(config, |session| session.metadata(path))
 }
 
+pub fn exists(config: &SshConnectionConfig, path: &str) -> anyhow::Result<bool> {
+    with_cached_session(config, |session| session.exists(path))
+}
+
 pub fn read_dir(config: &SshConnectionConfig, path: &str) -> anyhow::Result<Vec<RemoteFileEntry>> {
     with_cached_session(config, |session| session.read_dir(path))
 }
@@ -1540,6 +1658,17 @@ pub fn write_file_string(
     content: &str,
 ) -> anyhow::Result<()> {
     with_cached_session(config, |session| session.write_file_string(path, content))
+}
+
+/// 以 `0600` 写入新建的远端临时文件（补丁、源码 diff 等）。
+pub fn write_file_string_private(
+    config: &SshConnectionConfig,
+    path: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    with_cached_session(config, |session| {
+        session.write_file_string_private(path, content)
+    })
 }
 
 /// 原子写远程文件（见 `BlockingSftpSession::write_file_bytes_atomic`）

@@ -392,6 +392,10 @@ struct EditorFile {
     saving: bool,
     /// 关闭确认弹窗已打开：防止重复弹窗。
     close_prompt_pending: bool,
+    /// 远端文件保存时的冲突确认弹窗已打开：防止重复弹窗。
+    save_conflict_pending: bool,
+    /// 远端文件最近一次加载/保存时的 metadata 快照，用于保存前检测外部修改。
+    remote_stamp: Option<crate::ssh::sftp_fs::RemoteFileStamp>,
     /// 上一次脏检查时的 InputState::text_version（O(1) 闸门，避免每次光标移动全量比较）。
     last_checked_text_version: u64,
     /// 当前标签页是否显示未保存标记。
@@ -523,6 +527,7 @@ pub(crate) struct LoadedText {
     pub text: String,
     pub encoding: FileEncoding,
     pub read_only: bool,
+    pub remote_stamp: Option<crate::ssh::sftp_fs::RemoteFileStamp>,
 }
 
 /// 编辑器允许打开的最大文件（字节）。超过则拒绝，避免一次分配过大导致 OOM。
@@ -560,6 +565,7 @@ pub(crate) fn load_local_text(path: &Path) -> Result<LoadedText, String> {
         text: decoded.text,
         encoding: decoded.encoding,
         read_only,
+        remote_stamp: None,
     })
 }
 
@@ -573,13 +579,15 @@ pub(crate) fn load_remote_text(
     // `metadata` 走 SFTP 会话缓存，仅一次往返；与本地 `load_local_text` 的
     // `metadata` 粗筛对称。>512KB 的大文件后续走流水线读取（见 sftp_fs）。
     log::info!("remote-open: metadata start {path}");
-    if let Ok(meta) = crate::ssh::sftp_fs::metadata(config, path)
-        && meta.size > MAX_EDITOR_FILE_BYTES as u64
-    {
-        return Err(format!(
-            "文件过大（{} MB），超过 {MAX_EDITOR_FILE_MB} MB 限制",
-            meta.size / (1024 * 1024)
-        ));
+    let mut remote_stamp = None;
+    if let Ok(meta) = crate::ssh::sftp_fs::metadata(config, path) {
+        if meta.size > MAX_EDITOR_FILE_BYTES as u64 {
+            return Err(format!(
+                "文件过大（{} MB），超过 {MAX_EDITOR_FILE_MB} MB 限制",
+                meta.size / (1024 * 1024)
+            ));
+        }
+        remote_stamp = Some(crate::ssh::sftp_fs::RemoteFileStamp::from(&meta));
     }
     log::info!("remote-open: read start {path}");
     let bytes = crate::ssh::sftp_fs::read_file_bytes(config, path)
@@ -600,6 +608,7 @@ pub(crate) fn load_remote_text(
         text: decoded.text,
         encoding: decoded.encoding,
         read_only: false,
+        remote_stamp,
     })
 }
 
@@ -1739,6 +1748,8 @@ impl Editor {
             is_loading: false,
             saving: false,
             close_prompt_pending: false,
+            save_conflict_pending: false,
+            remote_stamp: None,
             last_checked_text_version: 0,
             dirty: is_dirty,
             content: if let Some(live) = live {
@@ -1949,8 +1960,8 @@ impl Editor {
                             // 大文件（如日志）在外部变更重载时若直接全量读，
                             // 会把整个文件拉进内存（打开时的 20MB 限制
                             // 管不到这条重载路径）。
-                            if let Ok(meta) =
-                                crate::ssh::sftp_fs::metadata(&config, &path_for_task)
+                            let pre_meta = crate::ssh::sftp_fs::metadata(&config, &path_for_task).ok();
+                            if let Some(meta) = &pre_meta
                                 && meta.size > MAX_EDITOR_FILE_BYTES as u64
                             {
                                 return Err(format!(
@@ -1958,6 +1969,9 @@ impl Editor {
                                     meta.size / (1024 * 1024)
                                 ));
                             }
+                            let stamp = pre_meta
+                                .as_ref()
+                                .map(crate::ssh::sftp_fs::RemoteFileStamp::from);
                             let bytes =
                                 crate::ssh::sftp_fs::read_file_bytes(&config, &path_for_task)
                                     .map_err(|e| e.to_string())?
@@ -1965,7 +1979,7 @@ impl Editor {
                             if crate::ssh::sftp_fs::is_binary_bytes(&bytes) {
                                 return Err("内容为二进制".to_string());
                             }
-                            Ok(crate::editor::encoding::decode_bytes(&bytes))
+                            Ok((crate::editor::encoding::decode_bytes(&bytes), stamp))
                         })
                         .await
                 } else {
@@ -1985,17 +1999,23 @@ impl Editor {
                             if crate::ssh::sftp_fs::is_binary_bytes(&bytes) {
                                 return Err("内容为二进制".to_string());
                             }
-                            Ok(crate::editor::encoding::decode_bytes(&bytes))
+                            Ok((crate::editor::encoding::decode_bytes(&bytes), None))
                         })
                         .await
                 };
 
                 match loaded {
-                    Ok(decoded) => {
+                    Ok((decoded, remote_stamp)) => {
                         let content = decoded.text;
                         let encoding = decoded.encoding;
                         let _ = weak.update(cx, |this, cx| {
-                            this.apply_external_reload(&path, content, encoding, cx);
+                            this.apply_external_reload(
+                                &path,
+                                content,
+                                encoding,
+                                remote_stamp,
+                                cx,
+                            );
                             cx.notify();
                         });
                     }
@@ -2034,6 +2054,7 @@ impl Editor {
         path: &str,
         content: String,
         encoding: FileEncoding,
+        remote_stamp: Option<crate::ssh::sftp_fs::RemoteFileStamp>,
         cx: &mut Context<Self>,
     ) {
         // 影子 `InputState` 是 250ms 防抖同步的，而下面的「有没有本地修改」判据
@@ -2076,6 +2097,7 @@ impl Editor {
                 let changed = self.open_files[file_ix].original_content != content;
                 self.open_files[file_ix].original_content = content.clone();
                 self.open_files[file_ix].encoding = encoding;
+                self.open_files[file_ix].remote_stamp = remote_stamp.clone();
                 self.open_files[file_ix].dirty = false;
                 if changed {
                     self.open_files[file_ix]
@@ -2118,7 +2140,7 @@ impl Editor {
                 tab_bar.modify_tab(tab_id.as_ref(), |tab| tab.is_modified = true, cx);
             });
 
-            // 已有弹窗（关闭确认 / 其他重载确认）挂着：不叠加原生弹窗，
+            // 已有弹窗（关闭确认 / 其他重载确认）挂着：不叠加确认弹窗，
             // 保持脏标记，等下一次事件再试。
             if self.any_prompt_pending() {
                 self.open_files[file_ix].pending_reload = false;
@@ -2138,6 +2160,7 @@ impl Editor {
             // 冲突分支把磁盘内容交给弹窗回调使用；克隆一份避免移走循环体
             // 后续 tab 仍在使用的 `content`。
             let prompt_content = content.clone();
+            let prompt_stamp = remote_stamp.clone();
             cx.spawn(async move |_, cx| {
                 let answer = match cx.update_window(window_handle, |_view, window, cx| {
                     window.prompt(
@@ -2168,6 +2191,7 @@ impl Editor {
                         // 重新加载：丢弃本地修改，采用磁盘内容与编码。
                         this.open_files[file_ix].original_content = prompt_content.clone();
                         this.open_files[file_ix].encoding = encoding;
+                        this.open_files[file_ix].remote_stamp = prompt_stamp;
                         this.open_files[file_ix].dirty = false;
                         this.open_files[file_ix].editor_state.update(cx, |state, cx| {
                             state.set_text(prompt_content.clone(), cx);
@@ -2202,11 +2226,11 @@ impl Editor {
         }
     }
 
-    /// 任一标签页的原生确认弹窗（关闭确认 / 重载确认）是否已打开。
+    /// 任一标签页的确认弹窗（关闭确认 / 重载确认）是否已打开。
     fn any_prompt_pending(&self) -> bool {
         self.open_files
             .iter()
-            .any(|f| f.close_prompt_pending || f.reload_prompt_pending)
+            .any(|f| f.close_prompt_pending || f.reload_prompt_pending || f.save_conflict_pending)
     }
 
     fn watch_file(path: &Path, cx: &mut Context<Self>) {
@@ -2786,6 +2810,7 @@ impl Editor {
             };
             file.original_content = content.clone();
             file.encoding = encoding;
+            file.remote_stamp = None;
             file.dirty = false;
             file.pending_reload = false;
             let tab_id = id.clone();
@@ -2800,7 +2825,6 @@ impl Editor {
                 live.update(cx, |view, cx| view.set_text(&content, cx));
             }
         }
-        self.show_notification(format!("已重新加载 {path}"), NotificationKind::Success, cx);
         cx.notify();
     }
 
@@ -5539,6 +5563,8 @@ impl Editor {
             is_loading: false,
             saving: false,
             close_prompt_pending: false,
+            save_conflict_pending: false,
+            remote_stamp: None,
             last_checked_text_version: 0,
             dirty: false,
             content: TabContent::LspLog(view),
@@ -5597,6 +5623,8 @@ impl Editor {
             is_loading: false,
             saving: false,
             close_prompt_pending: false,
+            save_conflict_pending: false,
+            remote_stamp: None,
             last_checked_text_version: 0,
             dirty: false,
             content: TabContent::Problems(view),
@@ -6704,6 +6732,8 @@ impl Editor {
             is_loading: false,
             saving: false,
             close_prompt_pending: false,
+            save_conflict_pending: false,
+            remote_stamp: None,
             last_checked_text_version: 0,
             dirty: false,
             content: TabContent::Diff {
@@ -6767,6 +6797,8 @@ impl Editor {
             is_loading: false,
             saving: false,
             close_prompt_pending: false,
+            save_conflict_pending: false,
+            remote_stamp: None,
             last_checked_text_version: 0,
             dirty: false,
             content: TabContent::Diff {
@@ -6961,6 +6993,7 @@ impl Editor {
                                 file.original_content = loaded.text.clone();
                                 file.encoding = loaded.encoding;
                                 file.read_only = loaded.read_only;
+                                file.remote_stamp = loaded.remote_stamp.clone();
                                 file.is_loading = false;
                                 // 加载完成：尚未编辑，不显示未保存标记。
                                 file.dirty = false;
@@ -7292,11 +7325,14 @@ impl Editor {
                                     return None;
                                 }
                                 let decoded = crate::editor::encoding::decode_bytes(&bytes);
-                                Some((decoded.text, decoded.encoding))
+                                let stamp = crate::ssh::sftp_fs::metadata(&ssh_config, &path)
+                                    .ok()
+                                    .map(|meta| crate::ssh::sftp_fs::RemoteFileStamp::from(&meta));
+                                Some((decoded.text, decoded.encoding, stamp))
                             }
                         })
                         .await;
-                    let Some((fresh_text, fresh_enc)) = fetched else {
+                    let Some((fresh_text, fresh_enc, fresh_stamp)) = fetched else {
                         return;
                     };
                     let _ = weak.update(cx, |this, cx| {
@@ -7322,6 +7358,7 @@ impl Editor {
                         if should_update {
                             file.original_content = fresh_text.clone();
                             file.encoding = fresh_enc;
+                            file.remote_stamp = fresh_stamp;
                             file.editor_state
                                 .update(cx, |st, cx| st.set_text(fresh_text.clone(), cx));
                             if let Some(live) = file.live() {
@@ -7859,6 +7896,8 @@ impl Editor {
             is_loading,
             saving: false,
             close_prompt_pending: false,
+            save_conflict_pending: false,
+            remote_stamp: None,
             last_checked_text_version: 0,
             dirty: false,
             content: if let Some(image) = image {
@@ -8202,20 +8241,13 @@ impl Editor {
             return false;
         }
         let state = file.editor_state.read(cx);
-        // 普通编辑器：直接与基线逐字节比较，不构造 `value()` 的全文副本。
-        // 同长度替换（改写字符、替换选中内容、撤销回原样）是每键都会走到的
-        // 路径，10 MB 文件就是每键一次 10 MB 分配 + 拷贝。
-        if file.live().is_none() {
-            return !state.text_equals(&file.original_content);
-        }
-        // live 标签比较的是**影子 `InputState` 的文本**，不是 `LiveMarkdownView`
-        // 的 buffer：恢复标签页时 live 视图是用草稿内容构造的，它自己的
-        // `original` 就是那份草稿（因此 `is_dirty()` 恒为 false），真正的
-        // 磁盘基线在 `file.original_content` 上。
+        // 保存时 `save_text_to_file` 会按原文件风格统一 `\r\n` / `\n`，因此
+        // 行尾字节差异不算未保存修改。普通编辑器若按精确字节比较，在 CRLF
+        // 文件里按 Enter（`InputState` 插入 `\n`）保存后，混合行尾缓冲区与
+        // 归一化后的基线永远不相等，标签会一直显示未保存。
         //
-        // 口径差异：影子文本是归一化（剥 `\r`）的，基线保留原始行尾，所以按
-        // 「忽略 `\r`」比较（`content_matches_baseline` 的 live 分支）。
-        // 这里直接流式比较 `Rope` 与基线，不先 `to_string()` 复制整份文档。
+        // `text_eq_ignoring_cr` 自带逐字节相等的快路径，不构造 `value()` 的
+        // 全文副本；live 标签也走同一口径（其影子文本本来就剥掉了 `\r`）。
         !state.text_eq_ignoring_cr(&file.original_content)
     }
 
@@ -8687,6 +8719,16 @@ impl Editor {
     /// 保存失败时绝不关闭标签页，也绝不清除脏标记：编辑器内容必须保留，
     /// 并通过通知提示用户重试，避免静默丢数据。
     fn save_file_by_id(&mut self, tab_id: &str, cx: &mut Context<Self>, close_after_save: bool) {
+        self.save_file_by_id_inner(tab_id, cx, close_after_save, false);
+    }
+
+    fn save_file_by_id_inner(
+        &mut self,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+        close_after_save: bool,
+        skip_conflict_check: bool,
+    ) {
         // 影子 InputState 可能是防抖滞后的：保存前先落盘最新文本。
         self.flush_all_live_shadows(cx);
         let idx = self.open_files.iter().position(|f| f.id.as_ref() == tab_id);
@@ -8705,7 +8747,10 @@ impl Editor {
             return;
         }
 
-        if self.open_files[idx].saving || self.open_files[idx].is_loading {
+        if self.open_files[idx].saving
+            || self.open_files[idx].save_conflict_pending
+            || self.open_files[idx].is_loading
+        {
             return;
         }
 
@@ -8715,9 +8760,10 @@ impl Editor {
             .value()
             .to_string();
         let original = self.open_files[idx].original_content.clone();
-        // live 标签的文本按模型口径（剥 `\r`）与基线比较：行尾差异不算修改，
-        // 不该触发一次空写盘。
-        if content_matches_baseline(&text, &original, self.open_files[idx].live().is_some()) {
+        let is_live = self.open_files[idx].live().is_some();
+        // 编辑器缓冲区与基线按「忽略行尾字节差异」比较：保存本就会统一行尾，
+        // CRLF 文件里按 Enter（插入 `\n`）或粘贴另一种行尾不该触发空写盘。
+        if content_matches_baseline(&text, &original, true) {
             // 无修改：无需写入磁盘。
             return;
         }
@@ -8726,9 +8772,10 @@ impl Editor {
         cx.notify();
 
         let path = self.open_files[idx].path.clone();
-        let label = self.open_files[idx].label.clone();
         let ssh_config = self.open_files[idx].ssh_config.clone();
         let file_encoding = self.open_files[idx].encoding;
+        let expected_stamp = self.open_files[idx].remote_stamp.clone();
+        let window_handle = self.window_handle;
         let weak = cx.entity().downgrade();
         let tab_id = tab_id.to_string();
 
@@ -8737,56 +8784,252 @@ impl Editor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    save_text_to_file(&path, ssh_config.as_ref(), &original, &text, file_encoding)
+                    if let Some(config) = ssh_config.as_ref()
+                        && !skip_conflict_check
+                    {
+                        match check_remote_save_conflict(
+                            config,
+                            &path,
+                            &original,
+                            is_live,
+                            expected_stamp.as_ref(),
+                        ) {
+                            Ok(Some(conflict)) => {
+                                return SaveAttemptOutcome::Conflict(conflict);
+                            }
+                            Ok(None) => {}
+                            Err(e) => return SaveAttemptOutcome::Failed(e),
+                        }
+                    }
+                    match save_text_to_file(
+                        &path,
+                        ssh_config.as_ref(),
+                        &original,
+                        &text,
+                        file_encoding,
+                    ) {
+                        Ok(written) => {
+                            let remote_stamp = ssh_config.as_ref().and_then(|config| {
+                                crate::ssh::sftp_fs::metadata(config, &path)
+                                    .ok()
+                                    .map(|meta| {
+                                        crate::ssh::sftp_fs::RemoteFileStamp::from(&meta)
+                                    })
+                            });
+                            SaveAttemptOutcome::Saved {
+                                written,
+                                remote_stamp,
+                            }
+                        }
+                        Err(e) => SaveAttemptOutcome::Failed(e),
+                    }
                 })
                 .await;
             let _ = weak
                 .update(cx, |this, cx| {
-                    let Some(file) = this.open_files.iter_mut().find(|f| f.id.as_ref() == tab_id)
+                    // live 标签的影子文本有 250ms 防抖同步；保存完成前用户若刚
+                    // 编辑过，必须先把 live 文档最新文本落进影子，否则下面的
+                    // still_dirty 会读到旧文本并误判为已保存（甚至关闭丢改动）。
+                    this.flush_all_live_shadows(cx);
+                    let Some(ix) =
+                        this.open_files.iter().position(|f| f.id.as_ref() == tab_id)
                     else {
                         return;
                     };
-                    file.saving = false;
+                    this.open_files[ix].saving = false;
                     match result {
-                        Ok(written) => {
-                            // 磁盘基线更新为实际写入的内容：脏标记清除，
-                            // 且随后的 watcher 事件（本地 notify / 远程轮询）
-                            // 会走「无变化重载」路径，不会覆盖编辑器内容。
-                            file.original_content = written.clone();
-                            file.dirty = false;
-                            // LSP：didSave 让服务器重读磁盘（构建脚本/宏展开
-                            // 之类依赖文件内容的分析会跟着更新）。放在这里
-                            // 是因为下面就要调 `&mut self` 的方法，`file`
-                            // 的可变借用到此为止。
-                            if let Some(session) = file.lsp.as_ref() {
-                                let text = file.editor_state.read(cx).text().clone();
-                                session.on_saved(&text);
+                        SaveAttemptOutcome::Saved {
+                            written,
+                            remote_stamp,
+                        } => {
+                            // 磁盘基线更新为实际写入的内容。保存期间用户可能又
+                            // 编辑了：此时必须保持脏标记，并把磁盘基线推进到
+                            // 刚写入的内容；否则会把新编辑误标成“已保存”，
+                            // 关闭标签时甚至丢掉它们。
+                            //
+                            // 比较时忽略行尾差异：`written` 已按文件原始行尾
+                            // 归一化，而缓冲区可能混有 Enter 插入的 `\n`。
+                            let still_dirty = {
+                                let state = this.open_files[ix].editor_state.read(cx);
+                                !state.text_eq_ignoring_cr(&written)
+                            };
+                            {
+                                let file = &mut this.open_files[ix];
+                                file.original_content = written.clone();
+                                file.remote_stamp = remote_stamp;
+                                file.dirty = still_dirty;
+                                if let Some(live) = file.live()
+                                    && !still_dirty
+                                {
+                                    live.update(cx, |view, _cx| view.mark_saved());
+                                }
+                                if let Some(session) = file.lsp.as_ref() {
+                                    // didSave 反映磁盘内容（刚写入的文本），
+                                    // 不是保存期间可能继续变化的编辑器缓冲区。
+                                    let saved_rope = ropey::Rope::from(written.as_str());
+                                    session.on_saved(&saved_rope);
+                                }
+                                if let Some(config) = &file.ssh_config {
+                                    crate::file_manager::file_tree_cache::RemoteFileTreeCache::global()
+                                        .lock()
+                                        .insert_file_content(
+                                            config,
+                                            std::path::Path::new(&file.path),
+                                            written,
+                                            file_encoding,
+                                            true,
+                                        );
+                                }
                             }
-                            if let Some(live) = file.live() {
-                                live.update(cx, |view, _cx| view.mark_saved());
-                            }
-                            if let Some(config) = &file.ssh_config {
-                                crate::file_manager::file_tree_cache::RemoteFileTreeCache::global()
-                                    .lock()
-                                    .insert_file_content(
-                                        config,
-                                        std::path::Path::new(&file.path),
-                                        written,
-                                        file_encoding,
-                                        true,
-                                    );
-                            }
-                            let msg = format!("已保存 {label}");
-                            this.sync_tab_modified(&tab_id, false, cx);
-                            // 保存后工作区变化：重算 Git 行变更标记
+                            this.sync_tab_modified(&tab_id, still_dirty, cx);
                             this.refresh_git_marks(&tab_id, cx);
-                            this.show_notification(msg, NotificationKind::Success, cx);
-                            if close_after_save {
+                            if close_after_save && !still_dirty {
                                 this.close_file_direct(&tab_id, cx);
                                 return;
                             }
                         }
-                        Err(e) => {
+                        SaveAttemptOutcome::Conflict(conflict) => {
+                            if this.open_files[ix].save_conflict_pending {
+                                cx.notify();
+                                return;
+                            }
+                            this.open_files[ix].save_conflict_pending = true;
+                            let Some(handle) = window_handle else {
+                                this.open_files[ix].save_conflict_pending = false;
+                                this.show_notification(
+                                    "远端文件已被修改，无法弹出确认框；请手动重新打开文件后再保存"
+                                        .to_string(),
+                                    NotificationKind::Warning,
+                                    cx,
+                                );
+                                cx.notify();
+                                return;
+                            };
+                            let weak_prompt = cx.entity().downgrade();
+                            let prompt_tab_id = tab_id.clone();
+                            cx.spawn(async move |_, cx| {
+                                let (title, detail, answers): (&str, String, &[&str]) =
+                                    if conflict.deleted {
+                                        (
+                                            "远端文件已不存在",
+                                            "该文件在远端已被删除或移动。仍要保存并重新创建它吗？"
+                                                .to_string(),
+                                            &["重新保存", "取消"],
+                                        )
+                                    } else if conflict.remote_text.is_some() {
+                                        (
+                                            "文件已被其他程序修改",
+                                            "该文件在远端已被其他程序修改，而本地还有未保存的修改。\n\n选择“覆盖保存”会覆盖远端修改；选择“重新加载”会丢弃本地修改并载入远端内容。"
+                                                .to_string(),
+                                            &["覆盖保存", "重新加载", "取消"],
+                                        )
+                                    } else {
+                                        (
+                                            "文件已被其他程序修改",
+                                            "该文件在远端已被修改，且内容不是可重新加载的文本。\n\n仍要覆盖保存吗？"
+                                                .to_string(),
+                                            &["覆盖保存", "取消"],
+                                        )
+                                    };
+                                let answer = match cx.update_window(handle, |_view, window, cx| {
+                                    window.prompt(
+                                        gpui::PromptLevel::Warning,
+                                        title,
+                                        Some(&detail),
+                                        answers,
+                                        cx,
+                                    )
+                                }) {
+                                    Ok(receiver) => receiver.await.unwrap_or(usize::MAX),
+                                    Err(_) => usize::MAX,
+                                };
+                                let _ = weak_prompt.update(cx, |this, cx| {
+                                    let Some(file_ix) = this
+                                        .open_files
+                                        .iter()
+                                        .position(|f| f.id.as_ref() == prompt_tab_id.as_str())
+                                    else {
+                                        return;
+                                    };
+                                    this.open_files[file_ix].save_conflict_pending = false;
+                                    if conflict.deleted {
+                                        if answer == 0 {
+                                            this.save_file_by_id_inner(
+                                                &prompt_tab_id,
+                                                cx,
+                                                close_after_save,
+                                                true,
+                                            );
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    } else if conflict.remote_text.is_some() {
+                                        match answer {
+                                            0 => this.save_file_by_id_inner(
+                                                &prompt_tab_id,
+                                                cx,
+                                                close_after_save,
+                                                true,
+                                            ),
+                                            1 => {
+                                                let Some(remote_text) = conflict.remote_text.clone() else {
+                                                    return;
+                                                };
+                                                this.open_files[file_ix].original_content =
+                                                    remote_text.clone();
+                                                this.open_files[file_ix].encoding =
+                                                    conflict.remote_encoding;
+                                                this.open_files[file_ix].remote_stamp =
+                                                    conflict.remote_stamp.clone();
+                                                this.open_files[file_ix].dirty = false;
+                                                this.open_files[file_ix]
+                                                    .editor_state
+                                                    .update(cx, |state, cx| {
+                                                        state.set_text(remote_text.clone(), cx);
+                                                    });
+                                                if let Some(live) =
+                                                    this.open_files[file_ix].live().cloned()
+                                                {
+                                                    live.update(cx, |view, cx| {
+                                                        view.set_text(&remote_text, cx);
+                                                    });
+                                                }
+                                                if let Some(config) =
+                                                    this.open_files[file_ix].ssh_config.clone()
+                                                {
+                                                    crate::file_manager::file_tree_cache::RemoteFileTreeCache::global()
+                                                        .lock()
+                                                        .insert_file_content(
+                                                            &config,
+                                                            std::path::Path::new(
+                                                                &this.open_files[file_ix].path,
+                                                            ),
+                                                            remote_text,
+                                                            conflict.remote_encoding,
+                                                            true,
+                                                        );
+                                                }
+                                                this.sync_tab_modified(&prompt_tab_id, false, cx);
+                                                this.refresh_git_marks(&prompt_tab_id, cx);
+                                                cx.notify();
+                                            }
+                                            _ => cx.notify(),
+                                        }
+                                    } else if answer == 0 {
+                                        this.save_file_by_id_inner(
+                                            &prompt_tab_id,
+                                            cx,
+                                            close_after_save,
+                                            true,
+                                        );
+                                    } else {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        SaveAttemptOutcome::Failed(e) => {
                             this.show_notification(
                                 format!("保存失败: {e}"),
                                 NotificationKind::Error,
@@ -8817,7 +9060,7 @@ impl Editor {
             if self.file_is_dirty(&self.open_files[index], cx)
                 && !self.open_files[index].close_prompt_pending
             {
-                // 已有其它标签页的确认框在弹出：原生弹窗不可叠加，
+                // 已有其它标签页的确认框在弹出：确认弹窗不可叠加，
                 // 本次不弹、也不关闭，等用户处理完当前弹窗后再试。
                 if self.any_prompt_pending() {
                     return;
@@ -10000,6 +10243,79 @@ pub(crate) fn normalize_line_endings(text: &str, line_ending: LineEnding) -> Str
         LineEnding::Unix => unified,
         LineEnding::Windows => unified.replace('\n', "\r\n"),
     }
+}
+
+struct RemoteSaveConflict {
+    /// `None` = 远端已删除或变成二进制，无法提供可重新加载的文本。
+    remote_text: Option<String>,
+    remote_encoding: FileEncoding,
+    remote_stamp: Option<crate::ssh::sftp_fs::RemoteFileStamp>,
+    deleted: bool,
+}
+
+enum SaveAttemptOutcome {
+    Saved {
+        written: String,
+        remote_stamp: Option<crate::ssh::sftp_fs::RemoteFileStamp>,
+    },
+    Conflict(RemoteSaveConflict),
+    Failed(String),
+}
+
+/// 保存远端文件前做乐观并发检查：`expected` 与当前 metadata 不一致时，
+/// 再读一次远端内容确认是否真的被外部改过（仅 touch 改 mtime 不算冲突）。
+fn check_remote_save_conflict(
+    config: &SshConnectionConfig,
+    path: &str,
+    original: &str,
+    is_live: bool,
+    expected: Option<&crate::ssh::sftp_fs::RemoteFileStamp>,
+) -> Result<Option<RemoteSaveConflict>, String> {
+    let meta = match crate::ssh::sftp_fs::metadata(config, path) {
+        Ok(meta) => meta,
+        Err(meta_err) => {
+            // 文件被删除时 SFTP metadata 会失败；用 exists 区分“删了”和其他网络错误。
+            match crate::ssh::sftp_fs::exists(config, path) {
+                Ok(false) => {
+                    return Ok(Some(RemoteSaveConflict {
+                        remote_text: None,
+                        remote_encoding: FileEncoding::Utf8,
+                        remote_stamp: None,
+                        deleted: true,
+                    }));
+                }
+                _ => return Err(format!("检查远端文件状态失败: {meta_err}")),
+            }
+        }
+    };
+    let current = crate::ssh::sftp_fs::RemoteFileStamp::from(&meta);
+    if expected == Some(&current) {
+        return Ok(None);
+    }
+    // `expected` 为 None 表示打开路径没有记录到快照（缓存命中秒开、手动重载
+    // 等），此时不能直接跳过检查，而是读取远端内容与本地基线比对：内容一致
+    // 就当作无外部修改，不一致则走冲突确认。
+    let bytes = crate::ssh::sftp_fs::read_file_bytes(config, path)
+        .map_err(|e| format!("读取远端文件以确认冲突失败: {e}"))?
+        .unwrap_or_default();
+    if crate::ssh::sftp_fs::is_binary_bytes(&bytes) {
+        return Ok(Some(RemoteSaveConflict {
+            remote_text: None,
+            remote_encoding: FileEncoding::Utf8,
+            remote_stamp: Some(current),
+            deleted: false,
+        }));
+    }
+    let decoded = crate::editor::encoding::decode_bytes(&bytes);
+    if content_matches_baseline(&decoded.text, original, is_live) {
+        return Ok(None);
+    }
+    Ok(Some(RemoteSaveConflict {
+        remote_text: Some(decoded.text),
+        remote_encoding: decoded.encoding,
+        remote_stamp: Some(current),
+        deleted: false,
+    }))
 }
 
 /// 将文本写入本地或远程文件，返回实际写入的内容（用于更新磁盘基线）。
