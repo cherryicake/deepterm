@@ -1,4 +1,4 @@
-//! macOS 风格的应用内确认弹窗（`Window::prompt` 的渲染器）。
+//! macOS 原生样式确认弹窗（`Window::prompt` 的渲染器）。
 //!
 //! # 为什么不直接用平台原生 NSAlert
 //!
@@ -8,8 +8,13 @@
 //! 这个位置。GPUI 暴露的 macOS `Window::prompt` 固定调用
 //! `beginSheetModalForWindow`，无法控制落点。
 //!
-//! 因此这里通过 `App::set_prompt_builder` 接管 `Window::prompt`：
-//! - 视觉对齐 macOS alert：材质卡片、语义图标块、标题 + 说明、右侧默认按钮；
+//! 因此这里通过 `App::set_prompt_builder` 接管 `Window::prompt`，按 NSAlert
+//! 的原生外观自绘：
+//! - 不透明窗口底色（`windowBackgroundColor` 语义），不使用侧边栏的半透明
+//!   玻璃材质，避免下层终端/编辑器内容透出来；
+//! - 左侧按级别显示语义图标块（信息/警告/错误）+ 右侧 13px 半粗标题 / 12px 说明文字；
+//! - 原生 push button：默认按钮 accent 实底、次要按钮白/灰实底 + 细描边，
+//!   26px 高、6px 圆角、最小宽度 68px，仅键盘方向键切换时显示焦点环；
 //! - 位置按 HIG 放在窗口偏上方（[`PROMPT_TOP_FRACTION`]）；
 //! - 键盘行为保持确认/取消语义：Return 触发默认按钮，Escape 触发取消按钮；
 //! - 仍返回 GPUI 的 `PromptHandle` / `PromptResponse`，调用方代码无需改动。
@@ -19,17 +24,15 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, App, AppContext as _, BoxShadow, ClickEvent, Context,
-    EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, PromptButton, PromptHandle, PromptLevel, PromptResponse, Render,
-    RenderablePromptHandle, SharedString, Styled, Window, actions, deferred, div, point, px,
-    relative, svg,
+    EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, PromptButton, PromptHandle, PromptLevel, PromptResponse,
+    Render, RenderablePromptHandle, SharedString, StatefulInteractiveElement, Styled, Window,
+    actions, div, point, px, relative, rgb, svg,
 };
 
 use crate::assets::Icon;
 use crate::components::animation::easing;
-use crate::components::button::{Button, ButtonVariants, Sizable, Size as ButtonSize};
-use crate::sidebar_view::style::{border_color, glass_bg};
-use crate::theme::ActiveTheme;
+use crate::theme::{ActiveTheme, UiTheme};
 
 const CONTEXT: &str = "MacosPrompt";
 
@@ -80,6 +83,7 @@ pub fn macos_prompt_renderer(
         detail: detail.map(|text| SharedString::from(text.to_string())),
         actions,
         selected,
+        keyboard_nav: false,
         focus: cx.focus_handle(),
     });
     handle.with_view(view, window, cx)
@@ -92,6 +96,9 @@ pub struct MacosPrompt {
     actions: Vec<PromptButton>,
     /// 当前键盘选中的按钮（按 actions 原始索引；初始为默认按钮）。
     selected: usize,
+    /// 是否已用方向键在按钮间切换过。原生弹窗打开时默认按钮为实底
+    /// accent，不画焦点环；只有键盘导航时才显示焦点环。
+    keyboard_nav: bool,
     focus: FocusHandle,
 }
 
@@ -126,6 +133,7 @@ impl MacosPrompt {
         if self.actions.len() <= 1 {
             return;
         }
+        self.keyboard_nav = true;
         let current = self.selected.min(self.actions.len() - 1);
         self.selected = if current + 1 < self.actions.len() {
             current + 1
@@ -139,6 +147,7 @@ impl MacosPrompt {
         if self.actions.len() <= 1 {
             return;
         }
+        self.keyboard_nav = true;
         let current = self.selected.min(self.actions.len() - 1);
         self.selected = if current > 0 {
             current - 1
@@ -181,6 +190,100 @@ impl Focusable for MacosPrompt {
     }
 }
 
+/// 原生 NSAlert 窗口底色：不透明，暗色下略亮于面板底色形成浮起层次，
+/// 亮色下略压暗以区分白色应用背景。绝不能用侧边栏的半透明玻璃材质，
+/// 否则下层终端/编辑器内容会透出来。
+fn prompt_panel_bg(ui: UiTheme, is_dark: bool) -> Hsla {
+    let delta = if is_dark { 0.055 } else { -0.012 };
+    Hsla {
+        l: (ui.panel_background.l + delta).clamp(0.0, 1.0),
+        a: 1.0,
+        ..ui.panel_background
+    }
+}
+
+fn prompt_panel_shadows(is_dark: bool) -> Vec<BoxShadow> {
+    let black: Hsla = rgb(0x000000).into();
+    let white: Hsla = rgb(0xFFFFFF).into();
+    vec![
+        // 贴近窗口的收紧阴影
+        BoxShadow {
+            color: black.opacity(if is_dark { 0.28 } else { 0.14 }),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(8.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        },
+        // 大范围柔和投影
+        BoxShadow {
+            color: black.opacity(if is_dark { 0.42 } else { 0.20 }),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(-4.0),
+            inset: false,
+        },
+        // 顶部 1px 内高光，模拟系统弹窗的受光边缘
+        BoxShadow {
+            color: white.opacity(if is_dark { 0.06 } else { 0.45 }),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: true,
+        },
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct PromptButtonColors {
+    bg: Hsla,
+    hover: Hsla,
+    active: Hsla,
+    border: Hsla,
+    fg: Hsla,
+}
+
+fn prompt_button_colors(ui: UiTheme, is_dark: bool, is_default: bool) -> PromptButtonColors {
+    if is_default {
+        PromptButtonColors {
+            bg: ui.accent,
+            hover: ui.accent_hover,
+            active: Hsla {
+                l: (ui.accent.l - 0.05).clamp(0.0, 1.0),
+                a: 1.0,
+                ..ui.accent
+            },
+            border: ui.accent,
+            fg: ui.accent_foreground,
+        }
+    } else {
+        let panel = prompt_panel_bg(ui, is_dark);
+        let (bg_l, hover_l, active_l) = if is_dark {
+            (panel.l + 0.065, panel.l + 0.095, panel.l + 0.125)
+        } else {
+            (panel.l + 0.055, panel.l + 0.030, panel.l - 0.015)
+        };
+        PromptButtonColors {
+            bg: Hsla {
+                l: bg_l.clamp(0.0, 1.0),
+                a: 1.0,
+                ..panel
+            },
+            hover: Hsla {
+                l: hover_l.clamp(0.0, 1.0),
+                a: 1.0,
+                ..panel
+            },
+            active: Hsla {
+                l: active_l.clamp(0.0, 1.0),
+                a: 1.0,
+                ..panel
+            },
+            border: ui.text.opacity(0.16),
+            fg: ui.text,
+        }
+    }
+}
+
 impl Render for MacosPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = cx.theme().ui;
@@ -195,11 +298,11 @@ impl Render for MacosPrompt {
             PromptLevel::Warning => Icon::Warning,
             PromptLevel::Critical => Icon::XmarkCircleFill,
         };
-
         let viewport = window.viewport_size();
         let top = prompt_top_offset(viewport.height);
         let default_index = default_button_index(&self.actions);
         let selected_index = self.selected_index();
+        let black: Hsla = rgb(0x000000).into();
 
         let mut buttons = Vec::with_capacity(self.actions.len());
         // HIG：默认按钮在行尾（最右），取消/次要按钮在左侧；调用方按
@@ -208,29 +311,50 @@ impl Render for MacosPrompt {
             let label = action.label().clone();
             let is_default = Some(index) == default_index;
             let is_selected = Some(index) == selected_index;
-            let button = Button::new(("macos-prompt-button", index))
-                .label(label)
-                .with_size(ButtonSize::Small)
-                .rounded(px(8.0))
-                .height(px(28.0))
+            let colors = prompt_button_colors(ui, is_dark, is_default);
+            let button = div()
+                .id(("macos-prompt-button", index))
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.0))
+                .min_w(px(68.0))
                 .px(px(14.0))
-                // 不让 Tab 把焦点带到窗口底下的控件；按钮选择由本弹窗的
-                // 左右方向键 + Enter/Space 负责。
-                .tab_stop(false)
-                .when(is_default, |button| button.primary())
-                .when(!is_default, |button| button.secondary())
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.bg)
+                .text_color(colors.fg)
+                .text_size(px(13.0))
+                .font_weight(if is_default {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .cursor_pointer()
+                .hover(move |style| style.bg(colors.hover))
+                .active(move |style| style.bg(colors.active))
+                .shadow(vec![BoxShadow {
+                    color: black.opacity(if is_dark { 0.28 } else { 0.12 }),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(1.5),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
                 .on_click(
                     cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
                         this.respond(index, cx);
                         cx.stop_propagation();
                     }),
-                );
-            if is_selected {
+                )
+                .child(label);
+            if self.keyboard_nav && is_selected {
+                // 原生焦点环：仅在键盘方向键切换按钮后出现。
                 buttons.push(
                     div()
-                        .rounded(px(10.0))
+                        .rounded(px(8.0))
                         .shadow(vec![BoxShadow {
-                            color: ui.accent.opacity(0.55),
+                            color: ui.accent.opacity(0.65),
                             offset: point(px(0.0), px(0.0)),
                             blur_radius: px(0.0),
                             spread_radius: px(2.0),
@@ -249,21 +373,21 @@ impl Render for MacosPrompt {
             .flex()
             .flex_col()
             .gap(px(18.0))
-            .w(px(420.0))
+            .w(px(440.0))
             .max_w(viewport.width * 0.9)
-            .p(px(22.0))
-            .rounded(px(14.0))
-            .bg(glass_bg(ui, is_dark))
+            .p(px(20.0))
+            .rounded(px(13.0))
+            .bg(prompt_panel_bg(ui, is_dark))
             .border_1()
-            .border_color(border_color(ui, is_dark))
-            .shadow(ui.liquid_glass_shadows(is_dark, false))
+            .border_color(ui.text.opacity(if is_dark { 0.12 } else { 0.14 }))
+            .shadow(prompt_panel_shadows(is_dark))
             .text_color(ui.text)
             .occlude()
             .child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(14.0))
+                    .gap(px(16.0))
                     .child(
                         div()
                             .flex_none()
@@ -281,10 +405,10 @@ impl Render for MacosPrompt {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .line_height(relative(1.35))
                                     .child(self.message.clone()),
@@ -292,7 +416,7 @@ impl Render for MacosPrompt {
                             .when_some(self.detail.clone(), |this, detail| {
                                 this.child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(12.0))
                                         .line_height(relative(1.45))
                                         .text_color(ui.text_muted)
                                         .child(detail),
@@ -300,11 +424,18 @@ impl Render for MacosPrompt {
                             }),
                     ),
             )
-            .child(div().flex().justify_end().gap(px(8.0)).children(buttons));
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(buttons),
+            );
 
         let backdrop = ui
             .overlay_background
-            .opacity(if is_dark { 0.35 } else { 0.25 });
+            .opacity(if is_dark { 0.28 } else { 0.16 });
         let panel = panel.with_animation(
             ("macos-prompt-panel-anim", 0u64),
             Animation::new(Duration::from_millis(PROMPT_ENTER_MS)).with_easing(gpui::linear),
@@ -315,51 +446,84 @@ impl Render for MacosPrompt {
             },
         );
 
-        deferred(
-            div()
-                .id("macos-prompt-overlay")
-                .track_focus(&self.focus)
-                .key_context(CONTEXT)
-                .on_action(cx.listener(|this: &mut Self, _: &Confirm, _window, cx| {
-                    this.confirm(cx);
-                }))
-                .on_action(cx.listener(|this: &mut Self, _: &Cancel, _window, cx| {
-                    this.cancel(cx);
-                }))
-                .on_action(cx.listener(|this: &mut Self, _: &SelectLeft, _window, cx| {
-                    this.select_left(cx);
-                }))
-                .on_action(
-                    cx.listener(|this: &mut Self, _: &SelectRight, _window, cx| {
-                        this.select_right(cx);
-                    }),
-                )
-                .absolute()
-                .inset_0()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(top)
-                .occlude()
-                .child(
-                    div()
-                        .id("macos-prompt-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .bg(backdrop)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                )
-                .child(panel),
-        )
-        .with_priority(200)
+        // 提示视图本身由 GPUI 作为独立 root 在普通内容之后绘制，不要再包一层
+        // `deferred(...)`：`Window::draw_roots` 先 prepaint 主根与 deferred draws，
+        // 之后才 prepaint prompt root，而此时 prompt 里新登记的 deferred child
+        // 不会再被 prepaint，下一帧 paint 时会触发
+        // "must call prepaint before paint" panic（关闭运行中终端弹确认框即崩）。
+        div()
+            .id("macos-prompt-overlay")
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this: &mut Self, _: &Confirm, _window, cx| {
+                this.confirm(cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &Cancel, _window, cx| {
+                this.cancel(cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &SelectLeft, _window, cx| {
+                this.select_left(cx);
+            }))
+            .on_action(
+                cx.listener(|this: &mut Self, _: &SelectRight, _window, cx| {
+                    this.select_right(cx);
+                }),
+            )
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(top)
+            .occlude()
+            .child(
+                div()
+                    .id("macos-prompt-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .bg(backdrop)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            )
+            .child(panel)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PromptHost;
+
+    impl Render for PromptHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    /// 回归：prompt view 是独立 root，渲染时若再包裹 `deferred(...)`，其
+    /// 子元素不会进入 `prepaint_deferred_draws`，下一帧 paint 会 panic
+    /// （must call prepaint before paint）。关闭运行中终端弹确认框曾触发。
+    #[gpui::test]
+    fn prompt_root_paints_without_deferred_prepaint_panic(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::components::init(cx);
+        });
+        let (_host, mut vcx) = cx.add_window_view(|_window, _cx| PromptHost);
+        vcx.update(|window, cx| {
+            let _receiver = window.prompt(
+                PromptLevel::Warning,
+                "关闭终端？",
+                Some("当前标签页中仍有前台进程在运行，关闭后进程将被终止。"),
+                &["关闭", "取消"],
+                cx,
+            );
+        });
+        vcx.refresh().expect("第一帧应能绘制 prompt");
+        vcx.refresh().expect("第二帧应能继续绘制 prompt");
+    }
 
     #[test]
     fn prompt_position_follows_hig_upper_area() {
