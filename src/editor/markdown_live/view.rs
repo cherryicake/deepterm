@@ -6334,41 +6334,39 @@ fn measure_table_cell(
     (line_width, widest)
 }
 
-/// Winc-style edge fade for a horizontally scrollable table: a quadratic
-/// opacity ramp from `bg` at the clipped edge to transparent over 24px.
+/// Winc-style edge fade for a horizontally scrollable table: a soft gradient
+/// from `bg` at the clipped edge to transparent inward over [`TABLE_FADE`].
+///
+/// The overlay covers only the outermost 24px strip; at the clipped edge it
+/// must be fully `bg`, fading to transparent toward the table interior.
 fn table_fade_overlay(left: bool, strength: f32, bg: Hsla) -> gpui::AnyElement {
-    gpui::canvas(
-        move |_bounds: gpui::Bounds<Pixels>, _window: &mut Window, _cx: &mut gpui::App| {},
-        move |bounds: gpui::Bounds<Pixels>, _state, window: &mut Window, _cx: &mut gpui::App| {
-            const STEPS: usize = 12;
-            let step = bounds.size.width / STEPS as f32;
-            for i in 0..STEPS {
-                let t = (i as f32 + 0.5) / STEPS as f32;
-                let dist = if left { t } else { 1.0 - t };
-                let factor = (1.0 - dist).powi(2) * strength;
-                if factor <= 0.001 {
-                    continue;
-                }
-                let x = if left {
-                    bounds.origin.x + step * i as f32
-                } else {
-                    bounds.origin.x + bounds.size.width - step * (i + 1) as f32
-                };
-                let strip = gpui::Bounds::new(
-                    gpui::point(x, bounds.origin.y),
-                    gpui::size(step + px(0.5), bounds.size.height),
-                );
-                window.paint_quad(gpui::fill(strip, bg.opacity(factor)));
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .bottom_0()
-    .w(px(TABLE_FADE))
-    .when(left, |this| this.left_0())
-    .when(!left, |this| this.right_0())
-    .into_any_element()
+    // 90° runs left → right (CSS convention: 0° top, 90° right).
+    let clear = bg.opacity(0.0);
+    let edge = bg.opacity(strength);
+    let fade = if left {
+        // Left edge: opaque `bg` at x=0, transparent inward (to the right).
+        gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(edge, 0.0),
+            gpui::linear_color_stop(clear, 1.0),
+        )
+    } else {
+        // Right edge: transparent inward (left), opaque `bg` at the clip edge.
+        gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(clear, 0.0),
+            gpui::linear_color_stop(edge, 1.0),
+        )
+    };
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(TABLE_FADE))
+        .bg(fade)
+        .when(left, |this| this.left_0())
+        .when(!left, |this| this.right_0())
+        .into_any_element()
 }
 
 /// Winc's compact table toolbar, drawn above the active table (or pinned over
