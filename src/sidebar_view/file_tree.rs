@@ -126,38 +126,56 @@ impl GitStatusSnapshot {
         by_path: Arc<HashMap<String, crate::editor::git_status::FileStatus>>,
         ignored: Arc<HashSet<String>>,
     ) -> Self {
-        let root = Path::new(&repo_root);
-        let mut files = HashMap::with_capacity(by_path.len());
+        Self::from_repositories(vec![crate::editor::git_status::RepoStatusSnapshot {
+            root: repo_root,
+            by_path,
+            ignored,
+            ..Default::default()
+        }])
+    }
+
+    /// 合并多个仓库（含嵌套仓库）的状态快照：绝对路径为键，天然区分仓库。
+    fn from_repositories(repos: Vec<crate::editor::git_status::RepoStatusSnapshot>) -> Self {
+        let repo_root = (repos.len() == 1).then(|| repos[0].root.clone());
+        let only_by_path = (repos.len() == 1)
+            .then(|| repos[0].by_path.clone())
+            .unwrap_or_default();
+        let mut files: HashMap<PathBuf, crate::editor::git_status::FileStatus> = HashMap::new();
         let mut directories: HashMap<PathBuf, crate::editor::git_status::FileStatus> =
             HashMap::new();
-        for (relative, status) in by_path.iter() {
-            let path = root.join(relative);
-            files.insert(path.clone(), *status);
-            // 把状态沿祖先链向上折叠：每条变更只在「自己到仓库根」这一段上合并一次，
-            // 总量与变更数 × 深度成正比，而查询变成一次哈希查找。
-            for ancestor in path.ancestors().skip(1) {
-                if !ancestor.starts_with(root) || ancestor == root {
-                    break;
-                }
-                match directories.get_mut(ancestor) {
-                    Some(existing) => {
-                        if status_priority(*status) > status_priority(*existing) {
-                            *existing = *status;
-                        }
+        let mut ignored: HashSet<PathBuf> = HashSet::new();
+        for repo in repos {
+            let root = Path::new(&repo.root);
+            for (relative, status) in repo.by_path.iter() {
+                let path = root.join(relative.trim_end_matches('/'));
+                files.insert(path.clone(), *status);
+                // 把状态沿祖先链向上折叠：每条变更只在「自己到仓库根」这一段上合并一次，
+                // 总量与变更数 × 深度成正比，而查询变成一次哈希查找。
+                for ancestor in path.ancestors().skip(1) {
+                    if !ancestor.starts_with(root) || ancestor == root {
+                        break;
                     }
-                    None => {
-                        directories.insert(ancestor.to_path_buf(), *status);
+                    match directories.get_mut(ancestor) {
+                        Some(existing) => {
+                            if status_priority(*status) > status_priority(*existing) {
+                                *existing = *status;
+                            }
+                        }
+                        None => {
+                            directories.insert(ancestor.to_path_buf(), *status);
+                        }
                     }
                 }
             }
+            ignored.extend(
+                repo.ignored
+                    .iter()
+                    .map(|relative| root.join(relative.trim_end_matches('/'))),
+            );
         }
-        let ignored = ignored
-            .iter()
-            .map(|relative| root.join(relative.trim_end_matches('/')))
-            .collect();
         Self {
-            repo_root: Some(repo_root),
-            by_path,
+            repo_root,
+            by_path: only_by_path,
             files,
             directories,
             ignored,
@@ -552,6 +570,16 @@ impl SidebarFileTree {
             Some((repo_root, by_path)) => GitStatusSnapshot::new(repo_root, by_path, ignored),
             None => GitStatusSnapshot::default(),
         };
+        cx.notify();
+    }
+
+    /// 多仓库版本：接收全部仓库的状态快照，按绝对路径合并。
+    pub fn set_git_status_repositories(
+        &mut self,
+        snapshots: Vec<crate::editor::git_status::RepoStatusSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_status = GitStatusSnapshot::from_repositories(snapshots);
         cx.notify();
     }
 

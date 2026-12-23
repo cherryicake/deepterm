@@ -769,6 +769,15 @@ impl AppWindow {
                         }
                     });
                 }
+                SidebarEvent::OpenAllChanges { repo } => {
+                    let editor = editor_for_open.clone();
+                    let repo = repo.clone();
+                    window.defer(cx, move |window, cx| {
+                        if let Some(editor) = editor.upgrade() {
+                            editor.update(cx, |e, cx| e.open_all_changes_diff(repo, window, cx));
+                        }
+                    });
+                }
                 SidebarEvent::GitIndexChanged { path } => {
                     // Git 面板已经自行刷新列表，这里让编辑器重算行标记；
                     // 放弃更改还会改变工作区内容，已打开的 diff 页一并刷新。

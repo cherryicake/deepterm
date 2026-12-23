@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -21,23 +21,22 @@ use crate::assets::file_icon_or_default;
 use crate::components::input::{EditorInput, InputEvent, InputState};
 use crate::components::menu::{PopupMenu, PopupMenuItem};
 use crate::components::tooltip::Tooltip;
-use crate::editor::git_repository::{ConflictSide, GitRepository};
-use crate::editor::git_status::{DiffStat, FileStatus, Section};
+use crate::editor::git_repository::{ConflictSide, GitRepository, discover_repositories};
+use crate::editor::git_status::{BranchInfo, DiffStat, FileStatus, RepoStatusSnapshot, Section};
 use crate::file_manager::filesystem::FileSystem;
 use crate::file_manager::watcher::{FsChangeEvent, WatcherContext};
 use crate::ssh::SshConnectionConfig;
 use crate::theme::ActiveTheme;
 
 const LIST_ROW_HEIGHT: f32 = 24.0;
+/// 工作区下最多识别的仓库数（防御超大目录）。
+const MAX_DISCOVERED_REPOS: usize = 32;
 const REFRESH_DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
 /// Fallback poll for remote git status (now also watches .git/index directly,
 /// so interval can be longer than file watcher but still catch missed events).
 /// 远程 git status 需要一次完整的 SFTP/命令往返；文件系统 watcher 仍会在
 /// 变更时立即触发刷新，因此把兜底轮询从 10s 放宽到 30s，降低后台负载。
 const REMOTE_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
-/// 分支信息（分支名 + ahead/behind）节流间隔。
-/// status 兜底轮询是 30s，这里同样按 30s 节流。
-const BRANCH_INFO_TTL: Duration = Duration::from_secs(30);
 
 /// Git panel events
 ///
@@ -53,6 +52,8 @@ pub enum GitPanelEvent {
         repo: GitRepository,
         staged: bool,
     },
+    /// 打开「全部未提交更改」的合并审阅标签。
+    OpenAllChanges { repo: GitRepository },
     /// 在文件树/编辑器中打开该文件（右键菜单“打开文件”）。
     OpenFile {
         path: std::path::PathBuf,
@@ -152,6 +153,43 @@ enum IndexOp {
     Unstage,
 }
 
+/// 发现到的一个仓库（根路径 + 展示名 + 句柄）。
+#[derive(Clone)]
+struct RepoEntry {
+    root: String,
+    label: String,
+    repo: GitRepository,
+}
+
+/// 由仓库根算出在面板选择器里的展示名：workspace 内用相对路径。
+fn repo_label(workspace: Option<&std::path::Path>, root: &str) -> String {
+    let root_trimmed = root.trim_end_matches(['/', '\\']);
+    if let Some(workspace) = workspace {
+        let ws = workspace.to_string_lossy();
+        let ws = ws.trim_end_matches(['/', '\\']);
+        if root_trimmed == ws {
+            return workspace
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "当前目录".to_string());
+        }
+        if let Some(rel) = root_trimmed
+            .strip_prefix(ws)
+            .and_then(|rest| rest.strip_prefix(['/', '\\']))
+            .filter(|rest| !rest.is_empty())
+        {
+            return rel.to_string();
+        }
+    }
+    root_trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(root_trimmed)
+        .to_string()
+}
+
 /// Git panel component
 pub struct GitPanel {
     focus_handle: FocusHandle,
@@ -185,8 +223,6 @@ pub struct GitPanel {
     branch_name: Option<String>,
     /// ahead/behind 计数与上游名（`(领先, 落后, upstream)`，None = 尚未取回）。
     branch_status: Option<(u32, u32, Option<String>)>,
-    /// 分支信息上次取回时间（节流：30s 内的重复请求直接复用现值）。
-    branch_info_fetched_at: Option<Instant>,
     /// 提交输入框（懒创建：需要 Window，只能在有窗口的回调中初始化）。
     commit_editor: Option<Entity<InputState>>,
     commit_subscription: Option<Subscription>,
@@ -208,6 +244,14 @@ pub struct GitPanel {
     workspace_generation: u64,
     /// Extra remote watches for `.git/index` and `.git/HEAD` to notice stage/commit quickly.
     remote_git_watched: Vec<std::path::PathBuf>,
+    /// 当前工作区下发现的所有仓库（含嵌套仓库）。
+    repos: Vec<RepoEntry>,
+    /// 当前面板操作的仓库根；None 表示尚未就绪。
+    active_root: Option<String>,
+    /// 所有仓库的最新状态快照（文件树着色 / 选择器 / 汇总用）。
+    repo_snapshots: Vec<RepoStatusSnapshot>,
+    /// 切换当前仓库的代际：与 workspace_generation 一起丢弃过期的异步结果。
+    repo_generation: u64,
 }
 
 impl GitPanel {
@@ -231,7 +275,6 @@ impl GitPanel {
             collapsed: HashSet::new(),
             branch_name: None,
             branch_status: None,
-            branch_info_fetched_at: None,
             commit_editor: None,
             commit_subscription: None,
             amend_checked: false,
@@ -248,6 +291,10 @@ impl GitPanel {
             refresh_pending: false,
             workspace_generation: 0,
             remote_git_watched: Vec::new(),
+            repos: Vec::new(),
+            active_root: None,
+            repo_snapshots: Vec::new(),
+            repo_generation: 0,
         }
     }
 
@@ -355,11 +402,14 @@ impl GitPanel {
         self.diff_stats.clear();
         self.branch_name = None;
         self.branch_status = None;
-        self.branch_info_fetched_at = None;
         self.selected_path = None;
         self.op_error = None;
         self.committing = false;
         self.amend_checked = false;
+        self.repos.clear();
+        self.active_root = None;
+        self.repo_snapshots.clear();
+        self.repo_generation += 1;
         self.close_context_menu(cx);
         self.loading = true;
         cx.notify();
@@ -449,49 +499,208 @@ impl GitPanel {
         }
 
         cx.spawn(async move |_, cx| {
-            let result = cx
+            let ssh_for_discover = ssh_config.clone();
+            let (found, discovered) = cx
                 .background_executor()
-                .spawn(async move { GitRepository::find(&path, is_local, ssh_config) })
+                .spawn(async move {
+                    let found = GitRepository::find(&path, is_local, ssh_config);
+                    let discovered =
+                        discover_repositories(&path, is_local, ssh_for_discover.as_ref());
+                    (found, discovered)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if generation != this.workspace_generation {
                     return;
                 }
                 this.loading = false;
-                match result {
-                    Ok(Some(repo)) => {
-                        this.repo = Some(repo);
-                        this.repo_error = None;
-                        // 确认是仓库后才 watch `.git/index|HEAD`（stage/commit 信号，
-                        // 无需等低频状态轮询）。非仓库目录不监听，避免轮询器每轮
-                        // 都报 `No such file`。代际已在上方校验，fs 与 workspace
-                        // 路径取当前值即为本次代际的；离开工作区时由
-                        // `set_workspace_path` 的 unwatch 分支统一释放。
-                        if !this.is_local
-                            && let (Some(fs), Some(root)) =
-                                (this.filesystem.clone(), this.workspace_path.clone())
-                        {
-                            for git_path in [root.join(".git/index"), root.join(".git/HEAD")] {
+                let (found_repo, find_error) = match found {
+                    Ok(repo) => (repo, None),
+                    Err(e) => (None, Some(e)),
+                };
+                let workspace_path = this.workspace_path.clone();
+                let mut entries: Vec<RepoEntry> = Vec::new();
+                let mut roots: Vec<String> = Vec::new();
+                let normalize = |root: &str| root.trim_end_matches(['/', '\\']).to_string();
+                if let Some(repo) = found_repo.as_ref() {
+                    let root = normalize(repo.root());
+                    roots.push(root.clone());
+                    entries.push(RepoEntry {
+                        label: repo_label(workspace_path.as_deref(), &root),
+                        root,
+                        repo: repo.clone(),
+                    });
+                }
+                let ssh_for_construct = this.ssh_config.clone();
+                for path in discovered {
+                    let root = normalize(&path.to_string_lossy());
+                    if roots.contains(&root) {
+                        continue;
+                    }
+                    let repo = GitRepository::at_root(root.clone(), ssh_for_construct.as_ref());
+                    let label = repo_label(workspace_path.as_deref(), &root);
+                    roots.push(root.clone());
+                    entries.push(RepoEntry { label, root, repo });
+                    if entries.len() >= MAX_DISCOVERED_REPOS {
+                        break;
+                    }
+                }
+                this.repos = entries;
+                this.repo_snapshots = this
+                    .repos
+                    .iter()
+                    .map(|e| RepoStatusSnapshot {
+                        root: e.root.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
+                if this.repos.is_empty() {
+                    this.repo = None;
+                    this.active_root = None;
+                    this.repo_error = find_error;
+                    // 非仓库：文件树着色快照同步清空。
+                    cx.emit(GitPanelEvent::StatusChanged);
+                } else {
+                    this.repo_error = None;
+                    // 远端仓库：watch 每个仓库的 `.git/index|HEAD`（stage/commit 信号）。
+                    // 本地已有工作区递归监听，无需额外监听。
+                    if !this.is_local
+                        && let Some(fs) = this.filesystem.clone()
+                    {
+                        let watched_roots: Vec<String> =
+                            this.repos.iter().map(|e| e.root.clone()).collect();
+                        for root in watched_roots {
+                            for rel in [".git/index", ".git/HEAD"] {
+                                let git_path = std::path::PathBuf::from(format!("{root}/{rel}"));
                                 cx.watch_remote_path(&git_path, fs.clone());
                                 this.remote_git_watched.push(git_path);
                             }
                         }
-                        this.refresh(cx);
-                        this.fetch_branch_info(false, cx);
                     }
-                    Ok(None) => {
-                        this.repo = None;
-                        this.repo_error = None;
-                        // 非仓库：文件树着色快照同步清空。
-                        cx.emit(GitPanelEvent::StatusChanged);
-                    }
-                    Err(e) => {
-                        this.repo = None;
-                        this.repo_error = Some(e);
-                        cx.emit(GitPanelEvent::StatusChanged);
-                    }
+                    let active = this
+                        .active_root
+                        .clone()
+                        .filter(|r| this.repos.iter().any(|e| &e.root == r))
+                        .or_else(|| this.repos.first().map(|e| e.root.clone()))
+                        .expect("repos is not empty");
+                    this.activate_repo(active, cx);
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 切换当前操作的仓库（多仓库列表点击）。
+    fn activate_repo(&mut self, root: String, cx: &mut Context<Self>) {
+        let normalize = |v: &str| v.trim_end_matches(['/', '\\']).to_string();
+        let root = normalize(&root);
+        let Some(entry) = self.repos.iter().find(|e| e.root == root).cloned() else {
+            return;
+        };
+        self.active_root = Some(root);
+        self.repo = Some(entry.repo);
+        self.repo_generation += 1;
+        self.repo_error = None;
+        self.loading = true;
+        self.entries.clear();
+        self.file_entries.clear();
+        self.diff_stats.clear();
+        self.ignored_paths = Arc::new(HashSet::new());
+        self.branch_name = None;
+        self.branch_status = None;
+        self.selected_path = None;
+        self.hovered_path = None;
+        self.op_error = None;
+        self.committing = false;
+        self.amend_checked = false;
+        self.collapsed.clear();
+        self.close_context_menu(cx);
+        cx.notify();
+        self.refresh(cx);
+    }
+
+    /// 切换到另一个已发现的仓库。
+    fn switch_repo(&mut self, root: String, cx: &mut Context<Self>) {
+        let normalize = |v: &str| v.trim_end_matches(['/', '\\']).to_string();
+        let root = normalize(&root);
+        if self.active_root.as_deref() == Some(root.as_str()) {
+            return;
+        }
+        if self.repos.iter().any(|e| e.root == root) {
+            self.activate_repo(root, cx);
+        }
+    }
+
+    fn set_repo_snapshot(&mut self, snapshot: RepoStatusSnapshot) {
+        if let Some(existing) = self
+            .repo_snapshots
+            .iter_mut()
+            .find(|s| s.root == snapshot.root)
+        {
+            *existing = snapshot;
+        } else {
+            self.repo_snapshots.push(snapshot);
+        }
+    }
+
+    /// 后台刷新非当前仓库的状态快照，供文件树着色与多仓库汇总。
+    fn refresh_other_snapshots(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_root.clone();
+        let targets: Vec<GitRepository> = self
+            .repos
+            .iter()
+            .filter(|e| Some(e.root.as_str()) != active.as_deref())
+            .map(|e| e.repo.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let workspace_generation = self.workspace_generation;
+        let repo_generation = self.repo_generation;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let snapshots = cx
+                .background_executor()
+                .spawn(async move {
+                    targets
+                        .into_iter()
+                        .map(|repo| {
+                            let (by_path, branch) = match repo.status_report() {
+                                Ok(report) => (
+                                    report
+                                        .entries
+                                        .iter()
+                                        .map(|entry| (entry.path.clone(), entry.status))
+                                        .collect::<HashMap<_, _>>(),
+                                    report.branch,
+                                ),
+                                Err(_) => (HashMap::new(), BranchInfo::default()),
+                            };
+                            let ignored = repo
+                                .ignored_paths()
+                                .map(|paths| paths.into_iter().collect::<HashSet<_>>())
+                                .unwrap_or_default();
+                            RepoStatusSnapshot {
+                                root: repo.root().to_string(),
+                                by_path: Arc::new(by_path),
+                                ignored: Arc::new(ignored),
+                                branch,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if workspace_generation != this.workspace_generation
+                    || repo_generation != this.repo_generation
+                {
+                    return;
+                }
+                for snapshot in snapshots {
+                    this.set_repo_snapshot(snapshot);
+                }
+                cx.emit(GitPanelEvent::StatusChanged);
             });
         })
         .detach();
@@ -544,49 +753,9 @@ impl GitPanel {
         .detach();
     }
 
-    /// 后台获取分支信息：分支名 + ahead/behind，合并为一次后台任务。
-    /// 30s 节流，`force` 用于提交、stash 等已知改变 HEAD 的操作后绕过节流。
-    fn fetch_branch_info(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !force
-            && self
-                .branch_info_fetched_at
-                .is_some_and(|at| at.elapsed() < BRANCH_INFO_TTL)
-        {
-            return;
-        }
-        let Some(repo) = self.repo.clone() else {
-            return;
-        };
-        self.branch_info_fetched_at = Some(Instant::now());
-        let weak = cx.entity().downgrade();
-        let generation = self.workspace_generation;
-        cx.spawn(async move |_, cx| {
-            let (name, status) = cx
-                .background_executor()
-                .spawn(async move {
-                    // branch_status 失败（空仓库无 HEAD 等）按“无上游”处理，
-                    // 不是面板级错误。
-                    (
-                        repo.branch_name(),
-                        repo.branch_status().unwrap_or((0, 0, None)),
-                    )
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if generation != this.workspace_generation {
-                    return;
-                }
-                this.branch_name = name;
-                this.branch_status = Some(status);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// Refresh git status
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.repo.as_ref() else {
+        let Some(repo) = self.repo.clone() else {
             self.entries.clear();
             self.file_entries.clear();
             self.diff_stats.clear();
@@ -599,61 +768,58 @@ impl GitPanel {
         self.loading = true;
         cx.notify();
 
-        let repo = repo.clone();
-        let repo_for_stats = repo.clone();
-
         let weak = cx.entity().downgrade();
-        let generation = self.workspace_generation;
+        let workspace_generation = self.workspace_generation;
+        let repo_generation = self.repo_generation;
 
         cx.spawn(async move |_, cx| {
-            // status 与 ignored 同属一次「仓库现状」查询，放一个后台任务里顺序执行：
-            // 两者互不依赖，但分两个任务只会多一次调度；它们在同一个线程上跑，
-            // 总耗时不变，而 `ignored` 走的是 `git ls-files`（几十毫秒级）。
-            let (status_result, ignored_paths) = cx
+            // status（含分支/ahead-behind）、ignored、行数统计一次后台任务完成；
+            // status 直接给出列表，numstat 在同一线程上随取随用。
+            let (report_result, ignored_paths, diff_stats) = cx
                 .background_executor()
                 .spawn(async move {
-                    let status = repo.status();
+                    let report = repo.status_report();
                     let ignored = repo
                         .ignored_paths()
                         .map(|paths| paths.into_iter().collect::<HashSet<_>>())
                         .unwrap_or_default();
-                    (status, ignored)
-                })
-                .await;
-            // 增删行数（numstat）与 status 共用同一个仓库缓存，顺带取回。
-            let diff_stats: HashMap<String, DiffStat> = cx
-                .background_executor()
-                .spawn(async move {
-                    repo_for_stats
-                        .diff_stat()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect()
+                    let diff_stats: HashMap<String, DiffStat> =
+                        repo.diff_stat().unwrap_or_default().into_iter().collect();
+                    (report, ignored, diff_stats)
                 })
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
                 this.loading = false;
-                // 刷新期间切换过工作区：丢弃过期结果，避免旧仓库状态覆盖新列表。
-                if generation != this.workspace_generation {
+                // 刷新期间切换过工作区/当前仓库：丢弃过期结果。
+                if workspace_generation != this.workspace_generation
+                    || repo_generation != this.repo_generation
+                {
                     return;
                 }
 
-                match status_result {
-                    Ok(status_entries) => {
+                match report_result {
+                    Ok(report) => {
+                        this.branch_name = report.branch.display_name();
+                        this.branch_status = Some(match report.branch.upstream.clone() {
+                            Some(upstream) => {
+                                (report.branch.ahead, report.branch.behind, Some(upstream))
+                            }
+                            None => (0, 0, None),
+                        });
                         this.diff_stats = diff_stats;
                         this.ignored_paths = Arc::new(ignored_paths);
-                        let mut file_entries: Vec<GitFileEntry> = status_entries
-                            .into_iter()
+                        let mut file_entries: Vec<GitFileEntry> = report
+                            .entries
+                            .iter()
                             .map(|entry| GitFileEntry {
-                                path: entry.path,
+                                path: entry.path.clone(),
                                 status: entry.status,
                                 section: entry.section,
                             })
                             .collect();
 
                         // VSCode 顺序：合并更改 < 已暂存的更改 < 更改，同组按路径排序。
-                        // 兼容旧 `Tracked` / `New` 变体（order 归入更改组）。
                         file_entries.sort_by(|a, b| {
                             a.section
                                 .order()
@@ -672,12 +838,37 @@ impl GitPanel {
                         {
                             this.selected_path = None;
                         }
+
+                        let by_path: Arc<HashMap<String, FileStatus>> = Arc::new(
+                            this.file_entries
+                                .iter()
+                                .map(|e| (e.path.clone(), e.status))
+                                .collect(),
+                        );
+                        let root = this
+                            .repo
+                            .as_ref()
+                            .map(|r| r.root().to_string())
+                            .unwrap_or_default();
+                        this.set_repo_snapshot(RepoStatusSnapshot {
+                            root,
+                            by_path,
+                            ignored: this.ignored_paths.clone(),
+                            branch: report.branch.clone(),
+                        });
                     }
                     Err(e) => {
                         log::warn!("Failed to get git status: {e}");
                         this.entries.clear();
                         this.file_entries.clear();
                         this.diff_stats.clear();
+                        this.ignored_paths = Arc::new(HashSet::new());
+                        if let Some(root) = this.repo.as_ref().map(|r| r.root().to_string()) {
+                            this.set_repo_snapshot(RepoStatusSnapshot {
+                                root,
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
 
@@ -705,14 +896,18 @@ impl GitPanel {
                     this.schedule_refresh(cx);
                 }
 
-                // 周期刷新顺带补分支信息（30s TTL 内自动跳过，只有跨过
-                // TTL 的那次刷新会真正发起后台任务）。
-                this.fetch_branch_info(false, cx);
+                // 非当前仓库的状态快照同步刷新（文件树着色用）。
+                this.refresh_other_snapshots(cx);
 
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 所有已发现仓库的状态快照（含当前仓库与嵌套仓库）。
+    pub fn status_snapshots(&self) -> Vec<RepoStatusSnapshot> {
+        self.repo_snapshots.clone()
     }
 
     /// 文件树着色用快照：`(仓库根, 仓库相对路径 → 状态)`。
@@ -1154,7 +1349,6 @@ impl GitPanel {
                     Ok(()) => {
                         this.op_error = None;
                         cx.emit(GitPanelEvent::RepoChanged);
-                        this.fetch_branch_info(true, cx);
                     }
                     Err(e) => {
                         this.report_op_error(format!("{error_prefix}：{e}"), cx);
@@ -1324,7 +1518,6 @@ impl GitPanel {
                         // amend 会改写 HEAD；提交也可能触发 hooks 改分支状态
                         //（如 pre-push hook、commit --fixup 流程）。分支名、
                         // ahead/behind 与提交历史一并刷新，避免显示过期。
-                        this.fetch_branch_info(true, cx);
                     }
                     Err(e) => {
                         let verb = if amend { "修正" } else { "提交" };
@@ -1572,7 +1765,156 @@ impl GitPanel {
 
     // ---- 渲染（对标 VSCode Source Control） ----
 
-    /// 顶部提交区：输入框 + Commit 分段按钮 + 修正复选框 + 行内错误。
+    /// 多仓库时在顶部列出仓库：折叠箭头、文件夹图标、仓库名、分支、改动数。
+    fn render_repo_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().ui;
+        let mut list = div()
+            .id("git-repo-list")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .px(px(6.0))
+            .pt(px(6.0))
+            .max_h(px(180.0))
+            .overflow_y_scroll();
+        for (index, entry) in self.repos.iter().enumerate() {
+            let root = entry.root.clone();
+            let active = self.active_root.as_deref() == Some(root.as_str());
+            let branch = self.repo_branch(&root);
+            let count = self.repo_change_count(&root);
+            let label = entry.label.clone();
+            let chevron = if active {
+                Icon::ChevronDownThick
+            } else {
+                Icon::ChevronRightThick
+            };
+            let row_bg = if active {
+                theme.tab_hover_background
+            } else {
+                theme.elevated_background.opacity(0.0)
+            };
+            let root_for_click = root.clone();
+            let row = div()
+                .id(("git-repo-row", index))
+                .debug_selector(move || format!("git-repo-row-{index}"))
+                .w_full()
+                .h(px(28.0))
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .bg(row_bg)
+                .hover(|s| s.bg(theme.tab_hover_background))
+                .tooltip(Tooltip::text(root.clone()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.switch_repo(root_for_click.clone(), cx);
+                    }),
+                )
+                .child(
+                    svg()
+                        .size(px(12.0))
+                        .flex_none()
+                        .text_color(theme.text_muted)
+                        .path(chevron.path()),
+                )
+                .child(
+                    svg()
+                        .size(px(15.0))
+                        .flex_none()
+                        .text_color(theme.text_muted)
+                        .path(Icon::FolderOutline.path()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(40.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.text)
+                        .child(label),
+                );
+            let row = if let Some(branch) = branch {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .max_w(px(110.0))
+                        .overflow_hidden()
+                        .child(
+                            svg()
+                                .size(px(12.0))
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .path(Icon::Git.path()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(branch),
+                        ),
+                )
+            } else {
+                row
+            };
+            let row = row.child(
+                div()
+                    .flex_none()
+                    .min_w(px(18.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(if count > 0 {
+                        count.to_string()
+                    } else {
+                        String::new()
+                    }),
+            );
+            list = list.child(row);
+        }
+        list
+    }
+
+    /// 仓库当前分支名：当前仓库优先用实时值，其余取后台状态快照。
+    fn repo_branch(&self, root: &str) -> Option<String> {
+        if self.active_root.as_deref() == Some(root)
+            && let Some(name) = self.branch_name.clone()
+        {
+            return Some(name);
+        }
+        self.repo_snapshots
+            .iter()
+            .find(|s| s.root.trim_end_matches(['/', '\\']) == root)
+            .and_then(|s| s.branch.display_name())
+    }
+
+    /// 仓库当前改动文件数。
+    fn repo_change_count(&self, root: &str) -> usize {
+        if self.active_root.as_deref() == Some(root) && !self.file_entries.is_empty() {
+            return self.file_entries.len();
+        }
+        self.repo_snapshots
+            .iter()
+            .find(|s| s.root.trim_end_matches(['/', '\\']) == root)
+            .map(|s| s.by_path.len())
+            .unwrap_or(0)
+    }
+
+    /// 顶部提交区：输入框 + Commit 分段按钮 + 修正复选框 + 行内错误。    /// 顶部提交区：输入框 + Commit 分段按钮 + 修正复选框 + 行内错误。
     fn render_commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
         let message_empty = self.commit_message(cx).trim().is_empty();
@@ -1815,6 +2157,32 @@ impl GitPanel {
                                 .child("Ctrl+Enter 提交"),
                         )
                     })
+                    .when(self.repo.is_some(), |this| {
+                        this.child(
+                            div()
+                                .id("git-review-all")
+                                .flex_none()
+                                .h(px(20.0))
+                                .px(px(6.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.tab_hover_background).text_color(theme.text))
+                                .tooltip(Tooltip::text("审核全部未提交更改"))
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("审核全部")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(repo) = this.repo.clone() {
+                                            cx.emit(GitPanelEvent::OpenAllChanges { repo });
+                                        }
+                                    }),
+                                ),
+                        )
+                    })
                     .child({
                         div()
                             .id("git-refresh")
@@ -1839,7 +2207,6 @@ impl GitPanel {
                                 cx.listener(|this, _, _, cx| {
                                     this.op_error = None;
                                     this.refresh(cx);
-                                    this.fetch_branch_info(true, cx);
                                 }),
                             )
                     }),
@@ -2435,6 +2802,9 @@ impl Render for GitPanel {
             .h_full()
             .flex()
             .flex_col()
+            .when(self.repos.len() > 1, |this| {
+                this.child(self.render_repo_list(cx))
+            })
             .child(self.render_commit_box(cx))
             .child(
                 div()

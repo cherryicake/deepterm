@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -19,6 +19,34 @@ const HEAD_TTL: Duration = Duration::from_secs(10);
 const STATUS_TTL: Duration = Duration::from_secs(5);
 /// 远端 `GitRepository::find` 结果缓存 TTL。
 const FIND_TTL: Duration = Duration::from_secs(30);
+/// 普通本地 git 命令的超时（状态、读取对象等）。
+const GIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// 提交/修正可能触发用户 hook（跑测试、格式检查），给更长超时。
+const GIT_COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// diff 单侧内容的大小上限：超过后不再整文件读入，给只读提示。
+const DIFF_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// 一次传给 git 的路径数量上限，避免大批量文件撞 argv 长度限制。
+const PATH_BATCH: usize = 256;
+
+/// 决定 `git` 作用于哪个仓库/暂存区的环境变量，启动子进程时清掉。
+///
+/// 从 git hook 或子模块里启动 DeepTerm 时这些变量会被继承，留着会让
+/// 后台 git 操作作用到另一个仓库或临时暂存区。
+const REPOSITORY_ENV: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
 
 /// status+numstat 合并命令两段输出之间的分隔标记（含前导 NUL）。
 const STATUS_NUMSTAT_MARKER: &[u8] = b"\0__DEEPTERM_NUMSTAT__\n";
@@ -42,6 +70,12 @@ pub(crate) fn git_command() -> Command {
     if let Some(path) = crate::utils::path::local_spawn_path() {
         command.env("PATH", path);
     }
+    // 后台 git 调用不继承仓库定位环境变量，且不交互、不做可选 index 加锁。
+    for key in REPOSITORY_ENV {
+        command.env_remove(key);
+    }
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
 
@@ -66,7 +100,7 @@ fn decode_bytes_to_string(bytes: &[u8]) -> String {
 }
 
 type HeadCache = HashMap<String, (Instant, Option<String>)>;
-type StatusCache = HashMap<String, (Instant, Vec<StatusEntry>, Vec<(String, DiffStat)>)>;
+type StatusCache = HashMap<String, (Instant, GitStatus, Vec<(String, DiffStat)>)>;
 /// 键 = 远端会话标识 + 起始路径；值为 find 结果。
 type FindCache = HashMap<String, (Instant, Result<Option<GitRepository>, String>)>;
 
@@ -96,7 +130,7 @@ fn bounded_insert_head(cache: &mut HeadCache, key: String, value: (Instant, Opti
 fn bounded_insert_status(
     cache: &mut StatusCache,
     key: String,
-    value: (Instant, Vec<StatusEntry>, Vec<(String, DiffStat)>),
+    value: (Instant, GitStatus, Vec<(String, DiffStat)>),
 ) {
     cache.retain(|_, (at, ..)| at.elapsed() < STATUS_TTL);
     if cache.len() >= STATUS_CACHE_CAP && !cache.contains_key(&key) {
@@ -123,10 +157,7 @@ fn find_cache() -> &'static Mutex<FindCache> {
 const FIND_CACHE_CAP: usize = 128;
 
 fn remote_repo_cache_key(config: &SshConnectionConfig, from: &str) -> String {
-    format!(
-        "{}:{}:{}@{}",
-        config.username, config.host, config.port, from
-    )
+    format!("{}\u{0}{}", connection_key(Some(config)), from)
 }
 
 /// 使远端 find 缓存失效（初始化仓库后调用，保证 find 重新探测）。
@@ -134,7 +165,7 @@ pub fn invalidate_find_cache(ssh_config: Option<&SshConnectionConfig>) {
     let Some(config) = ssh_config else {
         return;
     };
-    let prefix = format!("{}:{}:{}@", config.username, config.host, config.port);
+    let prefix = format!("{}\u{0}", connection_key(Some(config)));
     find_cache().lock().retain(|k, _| !k.starts_with(&prefix));
 }
 
@@ -179,7 +210,7 @@ impl CachedRemoteDiff {
     }
 }
 
-/// 键 = "repo_root\u{0}path"。进程级缓存，容量上限防膨胀。
+/// 键 = "连接标识\u{0}repo_root\u{0}path"。进程级缓存，容量上限防膨胀。
 const REMOTE_DIFF_CACHE_CAP: usize = 64;
 
 fn remote_diff_cache() -> &'static Mutex<HashMap<String, CachedRemoteDiff>> {
@@ -287,11 +318,14 @@ fn remote_diff_cache_insert_full(
     );
 }
 
-/// 使某远程仓库的全部 diff 缓存失效（写入文件后调用，避免 stat 未变化
-/// 但内容已变时读到旧缓存——SFTP mtime 精度可能不足一秒）。
-pub fn invalidate_remote_diff_cache(repo_root: &str, path: &str) {
-    let mut cache = remote_diff_cache().lock();
-    cache.remove(&format!("{}\u{0}{}", repo_root, path));
+/// 连接标识：本地固定为 `local`，远端为 `ssh:用户@主机:端口`。
+///
+/// 不包含密码/密钥等凭据，只用于把不同主机上的同名仓库路径区分开。
+fn connection_key(config: Option<&SshConnectionConfig>) -> String {
+    match config {
+        None => "local".to_string(),
+        Some(config) => format!("ssh:{}@{}:{}", config.username, config.host, config.port),
+    }
 }
 
 #[derive(Clone)]
@@ -307,9 +341,20 @@ pub enum GitBackend {
 
 impl GitBackend {
     fn execute(&self, args: &[&str], cwd: &str) -> Result<String, String> {
+        self.execute_with_timeout(args, cwd, GIT_DEFAULT_TIMEOUT)
+    }
+
+    fn execute_with_timeout(
+        &self,
+        args: &[&str],
+        cwd: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         match self {
-            GitBackend::Local => execute_local_git(args, cwd),
-            GitBackend::Remote { config } => execute_remote_git(config, args, cwd),
+            GitBackend::Local => execute_local_git_with_timeout(args, cwd, timeout),
+            GitBackend::Remote { config } => {
+                execute_remote_git_with_timeout(config, args, cwd, timeout)
+            }
         }
     }
 
@@ -371,7 +416,7 @@ fn classify_bytes(bytes: &[u8]) -> DiffSideContent {
 }
 
 /// status + numstat 合并拉取的结果。
-type StatusAndNumstat = (Vec<StatusEntry>, Vec<(String, DiffStat)>);
+type StatusAndNumstat = (GitStatus, Vec<(String, DiffStat)>);
 
 impl GitRepository {
     /// Find the git repository root starting from the given path.
@@ -473,36 +518,75 @@ impl GitRepository {
         }
     }
 
+    /// 直接用已知的仓库根路径构造句柄（多仓库发现后不再重复 rev-parse）。
+    pub fn at_root(root: String, ssh_config: Option<&SshConnectionConfig>) -> Self {
+        let root = root.trim_end_matches(['/', '\\']).to_string();
+        let backend = match ssh_config {
+            Some(config) => GitBackend::Remote {
+                config: Box::new(config.clone()),
+            },
+            None => GitBackend::Local,
+        };
+        Self { root, backend }
+    }
+
     /// Get the repository root path
     pub fn root(&self) -> &str {
         &self.root
+    }
+
+    /// 连接标识（本地 / `ssh:用户@主机:端口`）。
+    fn connection_key(&self) -> String {
+        match &self.backend {
+            GitBackend::Local => "local".to_string(),
+            GitBackend::Remote { config } => connection_key(Some(config)),
+        }
+    }
+
+    /// 进程级缓存键：连接 + 仓库根，不同主机上的同名路径不会串用。
+    fn cache_key(&self) -> String {
+        format!("{}\u{0}{}", self.connection_key(), self.root)
+    }
+
+    fn diff_cache_key(&self, path: &str) -> String {
+        format!("{}\u{0}{}", self.cache_key(), path)
+    }
+
+    pub(crate) fn invalidate_diff_cache(&self, path: &str) {
+        remote_diff_cache()
+            .lock()
+            .remove(&self.diff_cache_key(path));
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String, String> {
         self.backend.execute(args, &self.root)
     }
 
-    fn status_uncached(&self) -> Result<Vec<StatusEntry>, String> {
+    fn run_git_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        self.backend.execute_with_timeout(args, &self.root, timeout)
+    }
+
+    fn status_uncached(&self) -> Result<GitStatus, String> {
         let stdout = self.run_git(&[
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
+            "--branch",
             "--untracked-files=all",
-            "--no-renames",
             "-z",
             "--",
             ".",
         ])?;
-        Ok(GitStatus::parse(&stdout).entries.iter().cloned().collect())
+        Ok(GitStatus::parse(&stdout))
     }
 
     /// 远端专用：一条命令同时取 status 与 numstat，结果进共享缓存。
     /// status/numstat 两个入口都从这份缓存取，保证一次 SSH 往返。
     ///
-    /// 合并形式：`git status -z ... && printf '\0MARKER\n' && git diff --numstat HEAD`。
+    /// 合并形式：`git status --porcelain=v2 --branch -z ... && printf '\0MARKER\n' && git diff --numstat HEAD`。
     /// marker 自带前导 NUL，porcelain 输出本身以 NUL 结尾，切分稳定；
     /// numstat 输出是行分隔文本。
     fn status_and_numstat(&self) -> Result<StatusAndNumstat, String> {
-        let key = self.root.clone();
+        let key = self.cache_key();
         if let Some((at, cached_status, cached_stat)) = status_cache().lock().get(&key).cloned()
             && at.elapsed() < STATUS_TTL
         {
@@ -515,8 +599,8 @@ impl GitRepository {
             return Ok((status, numstat));
         };
         let command = format!(
-            "cd {} && git status --porcelain=v1 --untracked-files=all --no-renames -z -- . \
-             && printf '\\0__DEEPTERM_NUMSTAT__\\n' && git diff --numstat --no-renames HEAD",
+            "cd {} && GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 --branch --untracked-files=all -z -- . \
+             && printf '\\0__DEEPTERM_NUMSTAT__\\n' && (git diff --numstat --no-renames HEAD || true)",
             shell_quote(&self.root),
         );
         let raw = sftp_fs::with_cached_session(config, |session| {
@@ -532,21 +616,17 @@ impl GitRepository {
         };
         let status_text = decode_bytes_to_string(&bytes[..pos]);
         let numstat_text = decode_bytes_to_string(&bytes[pos + STATUS_NUMSTAT_MARKER.len()..]);
-        let entries: Vec<StatusEntry> = GitStatus::parse(&status_text)
-            .entries
-            .iter()
-            .cloned()
-            .collect();
+        let status = GitStatus::parse(&status_text);
         let numstat = parse_numstat(&numstat_text);
         {
             let mut cache = status_cache().lock();
             bounded_insert_status(
                 &mut cache,
                 key,
-                (Instant::now(), entries.clone(), numstat.clone()),
+                (Instant::now(), status.clone(), numstat.clone()),
             );
         }
-        Ok((entries, numstat))
+        Ok((status, numstat))
     }
 
     fn diff_stat_uncached(&self) -> Result<Vec<(String, DiffStat)>, String> {
@@ -556,16 +636,31 @@ impl GitRepository {
     }
 
     fn invalidate_status_cache(&self) {
-        status_cache().lock().remove(&self.root);
-        head_cache().lock().remove(&self.root);
+        let key = self.cache_key();
+        status_cache().lock().remove(&key);
+        head_cache().lock().remove(&key);
     }
 
-    /// Get all file statuses using `git status --porcelain=v1` (remote has 5s cache).
-    pub fn status(&self) -> Result<Vec<StatusEntry>, String> {
-        if !matches!(&self.backend, GitBackend::Remote { .. }) {
+    /// 仓库状态全量报告（含分支/ahead-behind 信息），一次调用取齐。
+    pub fn status_report(&self) -> Result<GitStatus, String> {
+        if matches!(&self.backend, GitBackend::Local) {
             return self.status_uncached();
         }
         Ok(self.status_and_numstat()?.0)
+    }
+
+    /// Get all file statuses using `git status --porcelain=v2` (remote has 5s cache).
+    pub fn status(&self) -> Result<Vec<StatusEntry>, String> {
+        if matches!(&self.backend, GitBackend::Local) {
+            return Ok(self.status_uncached()?.entries.iter().cloned().collect());
+        }
+        Ok(self
+            .status_and_numstat()?
+            .0
+            .entries
+            .iter()
+            .cloned()
+            .collect())
     }
 
     /// Get diff stat for all files using `git diff --numstat` (remote has 5s cache).
@@ -574,7 +669,7 @@ impl GitRepository {
     /// numstat 恒为空，那是合法结果而非未缓存——加了条件会让这类仓库
     /// 每次轮询都真跑一次远端命令。
     pub fn diff_stat(&self) -> Result<Vec<(String, DiffStat)>, String> {
-        if !matches!(&self.backend, GitBackend::Remote { .. }) {
+        if matches!(&self.backend, GitBackend::Local) {
             return self.diff_stat_uncached();
         }
         Ok(self.status_and_numstat()?.1)
@@ -588,18 +683,16 @@ impl GitRepository {
         let output = self
             .run_git(&[
                 "status",
-                "--porcelain=v1",
+                "--porcelain=v2",
                 "--untracked-files=all",
-                "--no-renames",
                 "-z",
                 "--",
                 path,
             ])
             .unwrap_or_default();
-        let entries = &GitStatus::parse(&output).entries;
-        // 同一路径理论只有一条（untracked 与 tracked-deleted 已在解析层合并），
-        // 但防御性取第一条。
-        entries.first().map(|e| e.status)
+        let report = GitStatus::parse(&output);
+        // 同一路径理论只有一条，但防御性取第一条。
+        report.entries.first().map(|e| e.status)
     }
 
     /// 列出被 `.gitignore` 忽略的路径（相对仓库根；目录带尾部 `/`）。
@@ -681,7 +774,7 @@ impl GitRepository {
                 let (size, mtime) = meta_res
                     .map(|meta| (meta.size, meta.modified_at))
                     .unwrap_or((u64::MAX, None));
-                let cache_key = format!("{}\u{0}{}", self.root, path);
+                let cache_key = self.diff_cache_key(path);
                 if let Some(cached) =
                     remote_diff_cache_get_pair(&cache_key, &head_commit, size, mtime)
                 {
@@ -762,7 +855,8 @@ impl GitRepository {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
         };
-        if let Some((at, cached)) = head_cache().lock().get(self.root.as_str()).cloned()
+        let cache_key = self.cache_key();
+        if let Some((at, cached)) = head_cache().lock().get(&cache_key).cloned()
             && at.elapsed() < HEAD_TTL
         {
             return cached;
@@ -777,11 +871,7 @@ impl GitRepository {
         .filter(|s| !s.is_empty());
         {
             let mut cache = head_cache().lock();
-            bounded_insert_head(
-                &mut cache,
-                self.root.clone(),
-                (Instant::now(), result.clone()),
-            );
+            bounded_insert_head(&mut cache, cache_key, (Instant::now(), result.clone()));
         }
         result
     }
@@ -813,6 +903,136 @@ impl DiffBaseContents {
             &self.head
         }
     }
+}
+
+/// 扫描工作区下的 git 仓库（含 workspace 本身、嵌套仓库与子模块/worktree）。
+///
+/// 只查 `.git` 标记，不运行 git；深度有限、跳过依赖/构建目录与隐藏目录，
+/// 避免在 node_modules/target 里做无意义的遍历。结果按路径排序，当前目录
+/// 本身若为仓库排在首位。
+pub fn discover_repositories(
+    from: &Path,
+    is_local: bool,
+    ssh_config: Option<&SshConnectionConfig>,
+) -> Vec<PathBuf> {
+    let mut roots = if is_local {
+        discover_local(from)
+    } else {
+        ssh_config
+            .map(|config| discover_remote(config, from))
+            .unwrap_or_default()
+    };
+    roots.sort();
+    roots.dedup();
+    if let Some(pos) = roots.iter().position(|p| p == from)
+        && pos > 0
+    {
+        let root = roots.remove(pos);
+        roots.insert(0, root);
+    }
+    roots
+}
+
+const DISCOVERY_DEPTH: usize = 4;
+const DISCOVERY_BUDGET: usize = 40_000;
+const DISCOVERY_SKIPPED: [&str; 9] = [
+    "node_modules",
+    "target",
+    "vendor",
+    "__pycache__",
+    ".cache",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+];
+
+fn is_repository_dir(dir: &Path) -> bool {
+    let dot = dir.join(".git");
+    match std::fs::symlink_metadata(&dot) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(meta) if meta.is_dir() => dot.join("HEAD").is_file(),
+        _ => false,
+    }
+}
+
+fn discover_local(from: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if is_repository_dir(from) {
+        found.push(from.to_path_buf());
+    }
+    let mut level = vec![from.to_path_buf()];
+    let mut budget = DISCOVERY_BUDGET;
+    for _ in 0..DISCOVERY_DEPTH {
+        let mut next = Vec::new();
+        for parent in &level {
+            if budget == 0 {
+                return found;
+            }
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if budget == 0 {
+                    return found;
+                }
+                budget -= 1;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || DISCOVERY_SKIPPED.contains(&name.as_ref()) {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_dir() || file_type.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if is_repository_dir(&path) {
+                    found.push(path.clone());
+                }
+                next.push(path);
+            }
+        }
+        level = next;
+    }
+    found
+}
+
+fn discover_remote(config: &SshConnectionConfig, from: &Path) -> Vec<PathBuf> {
+    let root = from.to_string_lossy();
+    let max_depth = DISCOVERY_DEPTH + 1;
+    let skip = DISCOVERY_SKIPPED
+        .iter()
+        .map(|name| format!("-name {}", shell_quote(name)))
+        .collect::<Vec<_>>()
+        .join(" -o ");
+    let command = format!(
+        "cd {} && find . -maxdepth {max_depth} \\( {skip} \\) -prune -o -name .git -print0 2>/dev/null",
+        shell_quote(&root)
+    );
+    let Ok(raw) = sftp_fs::with_cached_session(config, |session| {
+        session.execute_command_bytes(&command, REMOTE_GIT_TIMEOUT)
+    }) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for bytes in raw.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+        let entry = decode_bytes_to_string(bytes);
+        // 输出形如 `.git`、`./a/.git`、`./a/b/.git`。
+        let rel = entry.strip_prefix("./").unwrap_or(&entry);
+        let dir = rel
+            .strip_suffix("/.git")
+            .or_else(|| rel.strip_suffix(".git"));
+        let dir = match dir {
+            Some("") => from.to_path_buf(),
+            Some(dir) => from.join(dir.trim_end_matches('/')),
+            None => continue,
+        };
+        found.push(dir);
+    }
+    found
 }
 
 impl GitRepository {
@@ -880,7 +1100,7 @@ impl GitRepository {
                 sftp_fs::write_file_string(config, &remote_path, content)
                     .map_err(|e| format!("Failed to write remote file: {e}"))
                     .inspect(|_| {
-                        invalidate_remote_diff_cache(&self.root, path);
+                        self.invalidate_diff_cache(path);
                         self.invalidate_status_cache();
                         // Remove stale file cache; next open uses fresh size/mtime.
                         crate::file_manager::file_tree_cache::RemoteFileTreeCache::global()
@@ -912,16 +1132,32 @@ impl GitRepository {
 
     /// 读取工作区侧内容，并区分"文件不存在"与"无法作为文本展示"。
     fn read_file_content(&self, path: &str) -> Result<DiffSideContent, String> {
+        const MAX_LEN: u64 = DIFF_MAX_BYTES;
+        let too_large = || {
+            DiffSideContent::Unsupported(format!(
+                "文件过大（超过 {} MB），无法显示文本差异",
+                MAX_LEN / (1024 * 1024)
+            ))
+        };
         match &self.backend {
             GitBackend::Local => {
                 let file_path = Path::new(&self.root).join(path);
+                match std::fs::metadata(&file_path) {
+                    Ok(meta) if meta.is_dir() => {
+                        return Ok(DiffSideContent::Unsupported("子模块/嵌套仓库".to_string()));
+                    }
+                    Ok(meta) if meta.len() > MAX_LEN => return Ok(too_large()),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(DiffSideContent::Missing);
+                    }
+                    Err(e) => return Err(format!("Failed to read file: {e}")),
+                }
                 let bytes = match std::fs::read(&file_path) {
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         return Ok(DiffSideContent::Missing);
                     }
-                    // 子模块/嵌套仓库是目录（status 里已剥掉 `/` 后缀），
-                    // 与二进制文件同样按"无法文本展示"处理。
                     Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => {
                         return Ok(DiffSideContent::Unsupported("子模块/嵌套仓库".to_string()));
                     }
@@ -934,10 +1170,13 @@ impl GitRepository {
                 // 子模块/嵌套仓库是目录（status 里已剥掉 `/` 后缀），
                 // 与二进制文件同样按"无法文本展示"处理；SFTP open 目录
                 // 只会报错，提前按 metadata 分流。
-                if let Ok(meta) = sftp_fs::metadata(config, &remote_path)
-                    && meta.kind == RemoteFileKind::Directory
-                {
-                    return Ok(DiffSideContent::Unsupported("子模块/嵌套仓库".to_string()));
+                if let Ok(meta) = sftp_fs::metadata(config, &remote_path) {
+                    if meta.kind == RemoteFileKind::Directory {
+                        return Ok(DiffSideContent::Unsupported("子模块/嵌套仓库".to_string()));
+                    }
+                    if meta.size > MAX_LEN {
+                        return Ok(too_large());
+                    }
                 }
                 // Handles encoding and pipelined read for large files.
                 let bytes_opt = sftp_fs::read_file_bytes(config, &remote_path)
@@ -945,6 +1184,9 @@ impl GitRepository {
                 let Some(bytes) = bytes_opt else {
                     return Ok(DiffSideContent::Missing);
                 };
+                if bytes.len() as u64 > MAX_LEN {
+                    return Ok(too_large());
+                }
                 Ok(classify_bytes(&bytes))
             }
         }
@@ -975,13 +1217,15 @@ impl GitRepository {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args = Vec::with_capacity(1 + paths.len());
-        args.push("add");
-        args.extend(paths.iter().copied());
-        self.run_git(&args)?;
+        for chunk in paths.chunks(PATH_BATCH) {
+            let mut args = Vec::with_capacity(3 + chunk.len());
+            args.extend(["add", "--"]);
+            args.extend(chunk.iter().copied());
+            self.run_git(&args)?;
+        }
         self.invalidate_status_cache();
         for p in paths {
-            invalidate_remote_diff_cache(&self.root, p);
+            self.invalidate_diff_cache(p);
         }
         Ok(())
     }
@@ -991,15 +1235,27 @@ impl GitRepository {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args = Vec::with_capacity(2 + paths.len());
-        args.push("reset");
-        args.push("HEAD");
-        args.push("--");
-        args.extend(paths.iter().copied());
-        self.run_git(&args)?;
+        // 尚无提交的仓库没有 HEAD：`git reset HEAD` 会失败，改用
+        // `git rm --cached` 把条目从 index 移除。
+        let has_head = self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok();
+        for chunk in paths.chunks(PATH_BATCH) {
+            if has_head {
+                let mut args = Vec::with_capacity(4 + chunk.len());
+                args.extend(["reset", "-q", "HEAD", "--"]);
+                args.extend(chunk.iter().copied());
+                self.run_git(&args)?;
+            } else {
+                let mut args = Vec::with_capacity(5 + chunk.len());
+                args.extend(["rm", "--cached", "-q", "-r", "--"]);
+                args.extend(chunk.iter().copied());
+                self.run_git(&args)?;
+            }
+        }
         self.invalidate_status_cache();
         for p in paths {
-            invalidate_remote_diff_cache(&self.root, p);
+            self.invalidate_diff_cache(p);
         }
         Ok(())
     }
@@ -1009,17 +1265,19 @@ impl GitRepository {
         if paths.is_empty() {
             return Ok(());
         }
-        // `git restore` 在旧版 git 不存在，优先 restore、失败回退到 checkout。
-        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
-        args.extend(paths.iter().copied());
-        if self.run_git(&args).is_err() {
-            let mut fallback = vec!["checkout", "HEAD", "--"];
-            fallback.extend(paths.iter().copied());
-            self.run_git(&fallback)?;
+        for chunk in paths.chunks(PATH_BATCH) {
+            // `git restore` 在旧版 git 不存在，优先 restore、失败回退到 checkout。
+            let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+            args.extend(chunk.iter().copied());
+            if self.run_git(&args).is_err() {
+                let mut fallback = vec!["checkout", "HEAD", "--"];
+                fallback.extend(chunk.iter().copied());
+                self.run_git(&fallback)?;
+            }
         }
         self.invalidate_status_cache();
         for p in paths {
-            invalidate_remote_diff_cache(&self.root, p);
+            self.invalidate_diff_cache(p);
         }
         Ok(())
     }
@@ -1038,7 +1296,10 @@ impl GitRepository {
         if message.is_empty() {
             return Err("提交信息不能为空".to_string());
         }
-        self.run_git(&["commit", "--cleanup=whitespace", "-m", message])?;
+        self.run_git_with_timeout(
+            &["commit", "--cleanup=whitespace", "-m", message],
+            GIT_COMMIT_TIMEOUT,
+        )?;
         self.invalidate_status_cache();
         // HEAD 变了，所有远端 diff 缓存都可能过期；状态缓存已清，diff 缓存按需失效
         //（此处不清全量，仅靠 head_commit 指纹在下次读取时自然失效）。
@@ -1052,7 +1313,10 @@ impl GitRepository {
             return Err("提交信息不能为空".to_string());
         }
         // 与 commit 一致的 cleanup：amend 默认同样剥 # 行。
-        self.run_git(&["commit", "--amend", "--cleanup=whitespace", "-m", message])?;
+        self.run_git_with_timeout(
+            &["commit", "--amend", "--cleanup=whitespace", "-m", message],
+            GIT_COMMIT_TIMEOUT,
+        )?;
         self.invalidate_status_cache();
         Ok(())
     }
@@ -1242,7 +1506,7 @@ impl GitRepository {
             return Err(format!("无法合并两侧：{}", result.stderr.trim()));
         }
         self.invalidate_status_cache();
-        invalidate_remote_diff_cache(&self.root, path);
+        self.invalidate_diff_cache(path);
         Ok(())
     }
 
@@ -1378,7 +1642,7 @@ impl GitRepository {
                 let index_fp = index_meta_res
                     .ok()
                     .map(|meta| (meta.size, meta.modified_at));
-                let cache_key = format!("{}\u{0}{}", self.root, path);
+                let cache_key = self.diff_cache_key(path);
 
                 // 编辑器文件缓存（30s 新鲜度）命中则省一次 SFTP 读。
                 let file_cache_hit = {
@@ -1587,32 +1851,118 @@ impl GitRepository {
 }
 
 fn execute_local_git(args: &[&str], cwd: &str) -> Result<String, String> {
-    let stdout = execute_local_git_bytes(args, cwd)?;
-    Ok(String::from_utf8_lossy(&stdout).to_string())
+    execute_local_git_with_timeout(args, cwd, GIT_DEFAULT_TIMEOUT)
+}
+
+fn execute_local_git_with_timeout(
+    args: &[&str],
+    cwd: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let stdout = execute_local_git_bytes_with_timeout(args, cwd, timeout)?;
+    Ok(decode_bytes_to_string(&stdout))
 }
 
 /// 与 [`execute_local_git`] 相同，但返回未解码的原始字节（供编码探测使用）。
 fn execute_local_git_bytes(args: &[&str], cwd: &str) -> Result<Vec<u8>, String> {
-    let output = git_command()
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("Failed to run git {}: {e}", args.join(" ")))?;
+    execute_local_git_bytes_with_timeout(args, cwd, GIT_DEFAULT_TIMEOUT)
+}
 
+fn execute_local_git_bytes_with_timeout(
+    args: &[&str],
+    cwd: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let output = run_local_git_command(args, cwd, timeout)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("git {} failed: {stderr}", args.join(" ")));
+        return Err(format!("git {} failed: {}", args.join(" "), stderr.trim()));
     }
-
     Ok(output.stdout)
 }
 
-fn execute_remote_git(
+/// 运行本地 git 并收集输出；超时会结束子进程并返回错误。
+///
+/// stdout/stderr 由独立线程持续读取，避免子进程写满管道后阻塞、
+/// 超时无法生效。
+fn run_local_git_command(
+    args: &[&str],
+    cwd: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut command = git_command();
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Failed to run git {}: {e}", args.join(" ")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_pipe = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_thread = read_pipe(stdout);
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!(
+                        "git {} 超时（{} 秒）",
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to wait for git {}: {e}", args.join(" ")));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn execute_remote_git_with_timeout(
     config: &SshConnectionConfig,
     args: &[&str],
     cwd: &str,
+    timeout: Duration,
 ) -> Result<String, String> {
-    let raw = execute_remote_git_bytes(config, args, cwd)?;
+    let raw = execute_remote_git_bytes_with_timeout(config, args, cwd, timeout)?;
     // 与工作区侧同一套解码：status 里的非 UTF-8 文件名必须和文件树/编辑器
     // 的 `decode_bytes` 解法一致，否则两侧路径对不上、匹配全部失效。
     Ok(decode_bytes_to_string(&raw))
@@ -1624,14 +1974,27 @@ fn execute_remote_git_bytes(
     args: &[&str],
     cwd: &str,
 ) -> Result<Vec<u8>, String> {
-    let mut command = format!("cd {} && git", shell_quote(cwd));
+    execute_remote_git_bytes_with_timeout(config, args, cwd, GIT_DEFAULT_TIMEOUT)
+}
+
+fn execute_remote_git_bytes_with_timeout(
+    config: &SshConnectionConfig,
+    args: &[&str],
+    cwd: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut command = format!(
+        "cd {} && GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git",
+        shell_quote(cwd)
+    );
     for arg in args {
         command.push(' ');
         command.push_str(&shell_quote(arg));
     }
+    let timeout_secs = timeout.as_secs().max(1);
 
     let raw = sftp_fs::with_cached_session(config, |session| {
-        session.execute_command_bytes(&command, REMOTE_GIT_TIMEOUT)
+        session.execute_command_bytes(&command, timeout_secs)
     })
     .map_err(|e| format!("Failed to run remote git: {e}"))?;
 
@@ -2224,7 +2587,7 @@ mod tests {
     /// 合并命令输出切分（P2 回归）：marker 定位与两段解码。
     #[test]
     fn test_status_numstat_split() {
-        let status_part = "M  a.txt\0?? new.rs\0";
+        let status_part = "\x31 M. N... 100644 100644 100644 aaa bbb a.txt\0? new.rs\0";
         let numstat_part = "2\t1\ta.txt\n";
         let mut bytes = status_part.as_bytes().to_vec();
         bytes.extend_from_slice(STATUS_NUMSTAT_MARKER);
@@ -2502,5 +2865,44 @@ mod tests {
 
             cleanup(&temp);
         }
+    }
+
+    #[test]
+    fn test_discover_local_nested_repos() {
+        let temp = temp_dir("deepterm-git-discover");
+        std::fs::create_dir_all(temp.join("a/.git")).unwrap();
+        std::fs::write(temp.join("a/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(temp.join("group/b/.git")).unwrap();
+        std::fs::write(temp.join("group/b/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(temp.join("node_modules/dep/.git")).unwrap();
+        std::fs::write(
+            temp.join("node_modules/dep/.git/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        // 残缺 .git 目录（无 HEAD）不算仓库。
+        std::fs::create_dir_all(temp.join("not-a-repo/.git")).unwrap();
+
+        let found = discover_repositories(&temp, true, None);
+        assert_eq!(found, vec![temp.join("a"), temp.join("group/b")]);
+        cleanup(&temp);
+    }
+
+    #[test]
+    fn test_connection_key_separates_hosts() {
+        let local = connection_key(None);
+        assert_eq!(local, "local");
+        let mut config = SshConnectionConfig::new(
+            "host-a",
+            "dev",
+            crate::ssh::AuthMethod::Password {
+                password: "secret".into(),
+            },
+        );
+        let key_a = connection_key(Some(&config));
+        config.host = "host-b".into();
+        let key_b = connection_key(Some(&config));
+        assert_ne!(key_a, key_b, "不同主机必须使用不同缓存键");
+        assert!(!key_a.contains("secret"), "缓存键不得包含凭据");
     }
 }

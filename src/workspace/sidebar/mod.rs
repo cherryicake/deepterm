@@ -203,6 +203,10 @@ pub enum SidebarEvent {
         repo: crate::editor::git_repository::GitRepository,
         staged: bool,
     },
+    /// 打开全部未提交更改的合并审阅标签。
+    OpenAllChanges {
+        repo: crate::editor::git_repository::GitRepository,
+    },
     /// A file's staging state changed (staged or unstaged by the Git panel).
     /// The HEAD → worktree diff for that path must be recomputed.
     GitIndexChanged {
@@ -254,6 +258,7 @@ impl std::fmt::Debug for SidebarEvent {
                 .field("path", path)
                 .field("staged", staged)
                 .finish(),
+            Self::OpenAllChanges { .. } => write!(f, "OpenAllChanges"),
             Self::GitIndexChanged { path } => f
                 .debug_struct("GitIndexChanged")
                 .field("path", path)

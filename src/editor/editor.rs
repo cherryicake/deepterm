@@ -1318,7 +1318,9 @@ impl Editor {
                     None => f.dirty,
                 },
                 diff_repo: match f.diff() {
-                    Some(diff) if diff.read(cx).is_comparison() => None,
+                    Some(diff) if diff.read(cx).is_comparison() || diff.read(cx).is_combined() => {
+                        None
+                    }
                     _ => f.diff_repo().cloned(),
                 },
             })
@@ -6660,6 +6662,47 @@ impl Editor {
     /// Opens the diff tab instantly; content loads in the background.
     /// 同一文件只有一个 diff tab（VSCode 行为）：已存在则切换并按需切换
     /// 工作区/已暂存内容；`staged` 为 true 打开已暂存 diff（HEAD↔暂存区）。
+    /// 打开（或切到）「全部未提交更改」的合并审阅标签。
+    pub fn open_all_changes_diff(
+        &mut self,
+        repo: GitRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = match repo.ssh_config() {
+            Some(config) => format!(
+                "diff-all-{}@{}:{}/all",
+                config.username, config.host, config.port
+            ),
+            None => format!("diff-all-{}/all", repo.root()),
+        };
+        if let Some(file) = self.open_files.iter().find(|file| file.id == tab_id) {
+            let id = file.id.clone();
+            self.switch_to_file(&id, cx);
+            return;
+        }
+        let editor_state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).multi_line(true);
+            state.disabled = true;
+            state
+        });
+        let editor_weak = cx.entity().downgrade();
+        let full_label = "全部未提交更改".to_string();
+        let diff_view = cx.new(|cx| {
+            crate::editor::diff::DiffView::new_all_changes(repo.clone(), editor_weak, window, cx)
+        });
+        let diff_repo = repo.clone();
+        self.push_diff_tab(
+            tab_id,
+            full_label.clone(),
+            full_label,
+            editor_state,
+            diff_view,
+            diff_repo,
+            cx,
+        );
+    }
+
     pub fn open_diff_file_loading(
         &mut self,
         path: String,
@@ -8377,10 +8420,11 @@ impl Editor {
     pub fn refresh_diff_for_path(&mut self, path: &str, cx: &mut Context<Self>) {
         let suffix = format!("/{path}");
         for file in self.open_files.iter() {
-            if let Some(view) = file.diff().cloned()
-                && (file.path == path || file.id.as_ref().ends_with(suffix.as_str()))
-            {
-                view.update(cx, |v, cx| v.refresh(cx));
+            if let Some(view) = file.diff().cloned() {
+                let combined = view.read(cx).is_combined();
+                if combined || file.path == path || file.id.as_ref().ends_with(suffix.as_str()) {
+                    view.update(cx, |v, cx| v.refresh(cx));
+                }
             }
         }
     }

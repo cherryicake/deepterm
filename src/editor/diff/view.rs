@@ -28,6 +28,7 @@ use crate::components::menu::{PopupMenu, PopupMenuItem};
 use crate::components::tooltip::Tooltip;
 use crate::editor::editor::Editor;
 use crate::editor::git_repository::GitRepository;
+use crate::editor::git_status;
 use crate::editor::syntax::SimpleHighlighter;
 use crate::theme::ActiveTheme;
 
@@ -36,9 +37,15 @@ const SPLIT_MIN_WIDTH: f32 = 960.0;
 
 /// Maximum length of a line that participates in syntax highlighting.
 const MAX_HIGHLIGHT_LINE_LENGTH: usize = 10_000;
+/// 合并审阅视图最多展示的文件数（防止一次加载过多大文件）。
+const MAX_COMBINED_FILES: usize = 150;
 
-/// Past this size (old + new bytes) syntax highlighting is skipped for speed.
-const MAX_HIGHLIGHT_BYTES: usize = 600 * 1024;
+/// Past this size (per side) syntax highlighting is skipped for speed.
+///
+/// 代码仓库里的核心文件（如几万行的 editor.rs）常超过 600KB；600KB 的旧上限会让
+/// 这些文件的 diff 完全失去语法高亮。高亮本身在后台线程运行且查询有 1 秒超时，
+/// 上限提高到 4MiB，与 diff 读取的 5MiB 大小保护配合。
+const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 /// A stale hunk may drift this many rows from its recomputed position and still be matched;
 /// farther means the edit was elsewhere and the operation is abandoned.
@@ -212,6 +219,11 @@ pub struct DiffView {
     recompute_gen: u32,
     /// 任意两个文件的只读比较，不是 Git 工作区 diff。
     comparison: bool,
+    /// 全部未提交更改的合并审阅视图（多文件只读）。
+    combined: bool,
+    /// 合并视图各文件的语法高亮（与 DiffState 的文件下标一一对应）。
+    combined_old_hl: Vec<Highlights>,
+    combined_new_hl: Vec<Highlights>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -263,10 +275,174 @@ impl DiffView {
             jumped: false,
             recompute_gen: 0,
             comparison: false,
+            combined: false,
+            combined_old_hl: Vec::new(),
+            combined_new_hl: Vec::new(),
             _subscriptions: Vec::new(),
         };
         this.fetch_contents(cx);
         this
+    }
+
+    /// 创建「全部未提交更改」的合并审阅视图：只读、跨文件、可折叠展开。
+    pub fn new_all_changes(
+        repo: GitRepository,
+        editor: WeakEntity<Editor>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            path: "全部未提交更改".to_string(),
+            repo,
+            editor,
+            base_text: "".into(),
+            new_text: String::new(),
+            saved_text: String::new(),
+            hunks: Vec::new(),
+            hunks_source: TextFingerprint::default(),
+            diff: DiffState::new(Vec::new()),
+            old_hl: Highlights::default(),
+            new_hl: Highlights::default(),
+            preference: LayoutPreference::default(),
+            available_width: 0.0,
+            list_state: ListState::new(0, ListAlignment::Top, px(22.))
+                .with_uniform_item_height(px(22.)),
+            list_rev: 0,
+            focus_handle: cx.focus_handle(),
+            theme: DiffTheme::new(cx),
+            target: DiffTarget::Worktree,
+            is_new: false,
+            is_binary: false,
+            loading: true,
+            load_error: None,
+            refreshing: false,
+            staging_hunk: None,
+            staging_file: false,
+            diff_menu: None,
+            diff_menu_position: None,
+            diff_menu_subscription: None,
+            jumped: false,
+            recompute_gen: 0,
+            comparison: false,
+            combined: true,
+            combined_old_hl: Vec::new(),
+            combined_new_hl: Vec::new(),
+            _subscriptions: Vec::new(),
+        };
+        this.fetch_all(cx);
+        this
+    }
+
+    /// 是否处于「全部未提交更改」合并审阅模式。
+    pub fn is_combined(&self) -> bool {
+        self.combined
+    }
+
+    /// 后台读取全部改动文件的内容并构建多文件 diff。
+    fn fetch_all(&mut self, cx: &mut Context<Self>) {
+        if !self.combined {
+            return;
+        }
+        self.loading = self.diff.files().is_empty();
+        self.load_error = None;
+        self.close_diff_menu(cx);
+        self.recompute_gen += 1;
+        let generation = self.recompute_gen;
+        let repo = self.repo.clone();
+        let theme = cx.theme().highlight_theme.clone();
+        let mode = self.preference.resolve(self.available_width);
+        let top_key = self.top_row_key();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = repo.status_report()?;
+                    let mut items: Vec<(FileDiff, Highlights, Highlights)> = Vec::new();
+                    for entry in report
+                        .entries
+                        .iter()
+                        .filter(|e| !matches!(e.status, git_status::FileStatus::Ignored))
+                        .take(MAX_COMBINED_FILES)
+                    {
+                        let Ok(base) = repo.diff_base_contents(&entry.path) else {
+                            continue;
+                        };
+                        let created = entry.status.is_created() || entry.status.is_untracked();
+                        let deleted = entry.status.is_deleted();
+                        let old_path = if created && base.head.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                entry
+                                    .orig_path
+                                    .clone()
+                                    .unwrap_or_else(|| entry.path.clone()),
+                            )
+                        };
+                        let new_path = if deleted {
+                            None
+                        } else {
+                            Some(entry.path.clone())
+                        };
+                        if base.is_binary {
+                            items.push((
+                                FileDiff::binary(old_path, new_path),
+                                Highlights::default(),
+                                Highlights::default(),
+                            ));
+                            continue;
+                        }
+                        let old_text = base.head;
+                        let new_text = base.worktree;
+                        let language = language_for(&entry.path);
+                        let old_hl = Highlights::of(&old_text, Some(&language), &theme);
+                        let new_hl = Highlights::of(&new_text, Some(&language), &theme);
+                        items.push((
+                            FileDiff::between(old_path, new_path, &old_text, &new_text),
+                            old_hl,
+                            new_hl,
+                        ));
+                    }
+                    Ok::<_, String>(items)
+                })
+                .await;
+
+            this.update(cx, |view, cx| {
+                if view.recompute_gen != generation {
+                    return;
+                }
+                view.loading = false;
+                match result {
+                    Ok(items) => {
+                        let mut files = Vec::with_capacity(items.len());
+                        let mut old_hls = Vec::with_capacity(items.len());
+                        let mut new_hls = Vec::with_capacity(items.len());
+                        for (file, old_hl, new_hl) in items {
+                            files.push(file);
+                            old_hls.push(old_hl);
+                            new_hls.push(new_hl);
+                        }
+                        view.combined_old_hl = old_hls;
+                        view.combined_new_hl = new_hls;
+                        view.diff.set_files(files);
+                        view.diff.set_mode(mode);
+                        view.sync_list();
+                        if let Some(key) = top_key {
+                            view.restore_top(&key);
+                        }
+                        view.load_error = None;
+                    }
+                    Err(error) => {
+                        view.load_error = Some(error);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 从已经读取好的两份文本创建任意文件比较；不访问 Git。
@@ -318,6 +494,9 @@ impl DiffView {
             jumped: false,
             recompute_gen: 0,
             comparison: true,
+            combined: false,
+            combined_old_hl: Vec::new(),
+            combined_new_hl: Vec::new(),
             _subscriptions: Vec::new(),
         };
         this.recompute(cx);
@@ -386,7 +565,7 @@ impl DiffView {
 
     /// 切换工作区/已暂存内容（同一 tab 内）：重拉三元组。
     pub fn set_kind(&mut self, staged: bool, cx: &mut Context<Self>) {
-        if self.comparison {
+        if self.comparison || self.combined {
             return;
         }
         let kind = if staged {
@@ -509,10 +688,7 @@ impl DiffView {
                     match result {
                         Ok(()) => {
                             view.refresh_marks_after_action(cx, true);
-                            super::super::git_repository::invalidate_remote_diff_cache(
-                                view.repo.root(),
-                                &path,
-                            );
+                            view.repo.invalidate_diff_cache(&path);
                             view.refresh_base(cx);
                         }
                         Err(err) => view.notify_error(cx, format!("暂存该块失败：{err}")),
@@ -981,6 +1157,13 @@ impl DiffView {
 
     /// Re-fetch HEAD + staged + working-tree content.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.combined {
+            if self.loading {
+                return;
+            }
+            self.fetch_all(cx);
+            return;
+        }
         if self.comparison || self.refreshing || self.loading {
             return;
         }
@@ -1074,8 +1257,17 @@ impl DiffView {
         let entity = cx.entity();
         let is_worktree = self.target == DiffTarget::Worktree;
         let staging = self.staging_hunk.is_some() || self.staging_file;
+        let combined = self.combined;
         let has_hunks = !self.hunks.is_empty();
-        let has_hidden = (0..self.diff.hunk_count() + 1).any(|g| self.diff.hidden(0, g) > 0);
+        let has_hidden = if combined {
+            self.diff
+                .files()
+                .iter()
+                .enumerate()
+                .any(|(f, file)| (0..file.hunks.len() + 1).any(|g| self.diff.hidden(f, g) > 0))
+        } else {
+            (0..self.diff.hunk_count() + 1).any(|g| self.diff.hidden(0, g) > 0)
+        };
         let preference = self.preference;
         let path = self.path.clone();
 
@@ -1083,7 +1275,7 @@ impl DiffView {
         self.diff_menu_subscription.take();
         let menu = PopupMenu::build(window, cx, move |menu, _window, _cx| {
             let mut menu = menu;
-            if is_worktree && !staging && has_hunks {
+            if is_worktree && !staging && has_hunks && !combined {
                 let this = entity.clone();
                 menu = menu.item(PopupMenuItem::new("暂存该块").on_click(move |_, _, cx| {
                     this.update(cx, |this, cx| {
@@ -1144,7 +1336,7 @@ impl DiffView {
                     });
                 }));
             }
-            {
+            if !combined {
                 let this = entity.clone();
                 menu = menu.item(
                     PopupMenuItem::new("打开文件").on_click(move |_, window, cx| {
@@ -1154,8 +1346,6 @@ impl DiffView {
                         });
                     }),
                 );
-            }
-            {
                 let path = path.clone();
                 menu = menu.item(PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
@@ -1292,7 +1482,20 @@ impl DiffView {
                     .text_color(theme.text)
                     .child(self.path.clone()),
             )
-            .when(!is_worktree, |this| {
+            .when(self.combined, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(editor_chip_bg)
+                        .text_size(px(11.0))
+                        .text_color(theme.text_subtle)
+                        .child(format!("{} 个文件", self.diff.files().len())),
+                )
+            })
+            .when(!is_worktree && !self.combined, |this| {
                 this.child(
                     div()
                         .flex_none()
@@ -1321,14 +1524,14 @@ impl DiffView {
                                 "+{} −{}",
                                 self.diff
                                     .files()
-                                    .first()
+                                    .iter()
                                     .map(|f| f.additions())
-                                    .unwrap_or(0),
+                                    .sum::<usize>(),
                                 self.diff
                                     .files()
-                                    .first()
+                                    .iter()
                                     .map(|f| f.deletions())
-                                    .unwrap_or(0),
+                                    .sum::<usize>(),
                             )),
                     )
                     .child(div().id("diff-mode-unified").child(mode_button(
@@ -1551,13 +1754,115 @@ impl DiffView {
             .into_any_element()
     }
 
-    fn render_note(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 合并视图里每个文件的头部行（可折叠）。
+    fn render_file_header_row(&self, file: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().ui;
-        let Some(file) = self.diff.files().first() else {
+        let Some(diff_file) = self.diff.files().get(file) else {
+            return div().into_any_element();
+        };
+        let collapsed = self.diff.collapsed(file);
+        let path = diff_file.path().to_string();
+        let (adds, dels) = (diff_file.additions(), diff_file.deletions());
+        let status = match diff_file.status {
+            FileStatus::Added => Some(("Added", theme.status_added)),
+            FileStatus::Deleted => Some(("Deleted", theme.status_deleted)),
+            FileStatus::Renamed => Some(("Renamed", theme.text_muted)),
+            FileStatus::Copied => Some(("Copied", theme.text_muted)),
+            FileStatus::Modified => None,
+        };
+        let mut inner = div()
+            .flex()
+            .w_full()
+            .flex_1()
+            .px(px(10.0))
+            .gap(px(8.0))
+            .items_center()
+            .child(
+                div()
+                    .id(("diff-file-collapse", file as u64))
+                    .size(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.tab_hover_background))
+                    .child(
+                        gpui::svg()
+                            .size(px(14.0))
+                            .path(if collapsed {
+                                crate::assets::Icon::ChevronRight.path()
+                            } else {
+                                crate::assets::Icon::ChevronDown.path()
+                            })
+                            .text_color(theme.text_muted),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let collapsed = this.diff.collapsed(file);
+                        this.diff.set_collapsed(file, !collapsed);
+                        this.sync_list();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.text)
+                    .child(path),
+            );
+        if let Some((word, color)) = status {
+            inner = inner.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(color)
+                    .child(word),
+            );
+        }
+        inner = inner
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(theme.status_added)
+                    .child(format!("+{adds}")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(theme.status_deleted)
+                    .child(format!("−{dels}")),
+            );
+
+        div()
+            .id(("diff-file-header-row", file as u64))
+            .debug_selector(move || format!("diff-file-header-row-{file}"))
+            .w_full()
+            .h(px(HEADER_H))
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(cx.theme().editor_surface(1.04))
+            .child(inner)
+            .into_any_element()
+    }
+
+    fn render_note(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_note_for(0, cx)
+    }
+
+    fn render_note_for(&self, file: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().ui;
+        let Some(file) = self.diff.files().get(file) else {
             return div().into_any_element();
         };
         let msg = if file.binary {
-            "Binary file not shown"
+            "无法按文本展示（二进制或文件过大）"
         } else if file.status == FileStatus::Renamed || file.status == FileStatus::Copied {
             "File moved without changes"
         } else if file.old_mode != file.new_mode {
@@ -1587,7 +1892,12 @@ impl DiffView {
         } else {
             format!("{hidden} unmodified lines")
         };
-        let hunks = self.diff.hunk_count();
+        let hunks = self
+            .diff
+            .files()
+            .get(file)
+            .map(|f| f.hunks.len())
+            .unwrap_or(0);
         let last = gap == hunks;
 
         let mut buttons = div().flex().items_center().gap(px(2.0));
@@ -1629,13 +1939,27 @@ impl DiffView {
         let next_header = self
             .diff
             .files()
-            .first()
+            .get(file)
             .and_then(|f| f.hunks.get(gap))
             .map(|h| h.header());
 
+        let combined = self.combined;
         let mut row = div()
-            .id(("diff-gap", gap as u64))
-            .debug_selector(move || format!("diff-gap-{gap}"))
+            .id((
+                "diff-gap",
+                if combined {
+                    file as u64 * 1024 + gap as u64
+                } else {
+                    gap as u64
+                },
+            ))
+            .debug_selector(move || {
+                if combined {
+                    format!("diff-gap-{file}-{gap}")
+                } else {
+                    format!("diff-gap-{gap}")
+                }
+            })
             .w_full()
             .h(px(GAP_H))
             .flex()
@@ -1675,18 +1999,28 @@ impl DiffView {
         theme: &DiffTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selector = format!(
-            "diff-expand-{gap}-{}",
-            if how == Expand::All {
-                "all"
-            } else if how == Expand::Up {
-                "up"
-            } else {
-                "down"
-            }
-        );
+        let combined = self.combined;
+        let suffix = if how == Expand::All {
+            "all"
+        } else if how == Expand::Up {
+            "up"
+        } else {
+            "down"
+        };
+        let selector = if combined {
+            format!("diff-expand-{file}-{gap}-{suffix}")
+        } else {
+            format!("diff-expand-{gap}-{suffix}")
+        };
         div()
-            .id(("diff-expand", gap as u64 * 64 + how as u64))
+            .id((
+                "diff-expand",
+                if combined {
+                    file as u64 * 64_000 + gap as u64 * 64 + how as u64
+                } else {
+                    gap as u64 * 64 + how as u64
+                },
+            ))
             .debug_selector(move || selector)
             .size(px(22.0))
             .flex()
@@ -1911,7 +2245,7 @@ impl DiffView {
                         Side::Old
                     };
                     if let Some(line) = this.diff.row_line(r, side).map(|n| LineRef::new(side, n)) {
-                        this.drag_selection(line, cx);
+                        this.drag_selection(file, line, cx);
                     }
                 }
             }))
@@ -1986,7 +2320,7 @@ impl DiffView {
                 if this.selecting()
                     && let Some(line) = this.diff.row_line(r, side).map(|n| LineRef::new(side, n))
                 {
-                    this.drag_selection(line, cx);
+                    this.drag_selection(file, line, cx);
                 }
             }));
         h.into_any_element()
@@ -1996,8 +2330,8 @@ impl DiffView {
         self.diff.selection().is_some()
     }
 
-    fn drag_selection(&mut self, at: LineRef, cx: &mut Context<Self>) {
-        self.diff.drag_to(0, at);
+    fn drag_selection(&mut self, file: usize, at: LineRef, cx: &mut Context<Self>) {
+        self.diff.drag_to(file, at);
         cx.notify();
     }
 
@@ -2016,7 +2350,7 @@ impl DiffView {
     #[allow(clippy::too_many_arguments)]
     fn number_cell(
         &self,
-        _r: Row,
+        r: Row,
         side: Side,
         n: Option<u32>,
         kind: LineKind,
@@ -2054,7 +2388,7 @@ impl DiffView {
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
                         this.diff.set_shift(event.modifiers.shift);
-                        this.diff.press_line(0, at);
+                        this.diff.press_line(r.file(), at);
                         cx.notify();
                     }),
                 )
@@ -2125,13 +2459,21 @@ impl DiffView {
 
     fn highlights_for(
         &self,
-        _file: usize,
+        file: usize,
         side: Side,
         n: u32,
         text: &str,
     ) -> &[(Range<usize>, HighlightStyle)] {
         if text.len() > MAX_HIGHLIGHT_LINE_LENGTH {
             return &[];
+        }
+        if self.combined {
+            let hl = if side == Side::Old {
+                self.combined_old_hl.get(file)
+            } else {
+                self.combined_new_hl.get(file)
+            };
+            return hl.map(|h| h.line(n)).unwrap_or(&[]);
         }
         match side {
             Side::Old => self.old_hl.line(n),
@@ -2144,6 +2486,8 @@ impl DiffView {
             return div().into_any_element();
         };
         match r {
+            Row::File(f) if self.combined => self.render_file_header_row(f as usize, cx),
+            Row::Note(f) if self.combined => self.render_note_for(f as usize, cx),
             Row::File(_) => div().h(px(0.0)).into_any_element(),
             Row::Note(_) => self.render_note(cx),
             Row::Gap { f, gap } => self.render_gap(f as usize, gap as usize, cx),
@@ -2558,6 +2902,16 @@ impl Render for DiffView {
                         .on_click(cx.listener(|this, _, _, cx| this.fetch_contents(cx))),
                 )
                 .into_any_element()
+        } else if self.combined && self.diff.files().is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(text_muted)
+                .child("没有未提交的更改")
+                .into_any_element()
         } else {
             let count = self.diff.rows.len();
             let list = gpui::list(
@@ -2573,7 +2927,9 @@ impl Render for DiffView {
                 .flex()
                 .flex_col()
                 .bg(editor_bg)
-                .child(self.render_file_header(cx))
+                .when(!self.combined, |this| {
+                    this.child(self.render_file_header(cx))
+                })
                 .child(list)
                 .into_any_element()
         };
@@ -2919,6 +3275,48 @@ mod layout_tests {
             .debug_bounds("diff-bar-old-df0.o2")
             .expect("removed line bar");
         assert_eq!(bar.size.width, px(BAR));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn combined_view_loads_multiple_changed_files(cx: &mut gpui::TestAppContext) {
+        cx.update(init);
+        let (dir, repo) = repo_with("one\ntwo\n", "one\nTWO\n");
+        std::fs::write(dir.join("b.txt"), "new file\n").unwrap();
+        let (host, cx) = cx.add_window_view(|window, cx| Host {
+            diff: cx
+                .new(|cx| DiffView::new_all_changes(repo, WeakEntity::new_invalid(), window, cx)),
+        });
+        cx.simulate_resize(size(px(900.), px(600.)));
+        let diff = host.read_with(cx, |h, _| h.diff.clone());
+        for _ in 0..30 {
+            frame(cx);
+            if diff.read_with(cx, |v, _| !v.loading) {
+                break;
+            }
+        }
+        frame(cx);
+        let (loading, files, rows) = diff.read_with(cx, |v, _| {
+            (v.loading, v.diff.files().len(), v.diff.rows.len())
+        });
+        assert!(!loading, "combined view loaded: {files} files");
+        assert_eq!(files, 2, "modified a.rs + untracked b.txt");
+        assert!(rows > 4, "{rows} rows");
+        for selector in ["diff-file-header-row-0", "diff-file-header-row-1"] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "{selector} must be drawn"
+            );
+        }
+        // 折叠第一个文件后它的内容行消失，其余文件仍可查看。
+        diff.update(cx, |v, cx| {
+            v.diff.set_collapsed(0, true);
+            v.sync_list();
+            cx.notify();
+        });
+        frame(cx);
+        let after = diff.read_with(cx, |v, _| v.diff.rows.len());
+        assert!(after < rows, "collapsing a file hides its body");
         let _ = std::fs::remove_dir_all(dir);
     }
 

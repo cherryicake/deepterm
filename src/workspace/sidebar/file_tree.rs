@@ -8,11 +8,13 @@ fn push_git_status(
     file_tree: &gpui::Entity<SidebarFileTree>,
     cx: &mut gpui::App,
 ) {
-    let (snapshot, ignored) = {
+    let snapshots = {
         let panel = git_panel.read(cx);
-        (panel.status_snapshot(), panel.ignored_paths())
+        panel.status_snapshots()
     };
-    file_tree.update(cx, |tree, cx| tree.set_git_status(snapshot, ignored, cx));
+    file_tree.update(cx, |tree, cx| {
+        tree.set_git_status_repositories(snapshots, cx)
+    });
 }
 
 impl MacosSidebar {
@@ -267,6 +269,9 @@ impl MacosSidebar {
         let sub = cx.subscribe(
             git_panel,
             |this, _, event: &crate::sidebar_view::git_panel::GitPanelEvent, cx| match event {
+                crate::sidebar_view::git_panel::GitPanelEvent::OpenAllChanges { repo } => {
+                    cx.emit(SidebarEvent::OpenAllChanges { repo: repo.clone() });
+                }
                 crate::sidebar_view::git_panel::GitPanelEvent::OpenDiffLoading {
                     path,
                     repo,
