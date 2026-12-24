@@ -21,6 +21,8 @@ const MATH_FAMILY: &str = "STIX Two Math";
 const MONO_FAMILY: &str = "Menlo";
 
 const SCALE: f32 = 1.1;
+/// Maximum glyph scale factor for tall delimiters before switching to vector strokes.
+const GLYPH_STRETCH: f32 = 2.2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Level {
@@ -590,7 +592,8 @@ impl Typesetter<'_> {
             color: env.color,
         };
         out.items.push(stroke(p0.0, p0.1, p1.0, p1.1, t));
-        out.items.push(stroke(p2.0, p2.1, p3.0, p3.1, t * 1.9));
+        out.items.push(stroke(p1.0, p1.1, p2.0, p2.1, t * 1.9));
+        out.items.push(stroke(p2.0, p2.1, p3.0, p3.1, t));
         out.items.push(stroke(p3.0, p3.1, end, p3.1, t));
         if let Some(i) = index {
             let y = top + h * 0.5 - i.desc;
@@ -893,14 +896,37 @@ impl Typesetter<'_> {
         if target <= natural * 1.1 || natural <= 0.0 {
             return glyph;
         }
-        let factor = (target / natural).min(2.2);
+        let axis = self.axis(env.level);
+        let (top, bottom) = (-axis - target / 2.0, -axis + target / 2.0);
+        let t = self.rule(env.level);
+        if target > natural * GLYPH_STRETCH
+            && let Some((w, segments, width)) = drawn_delimiter(delim, top, bottom, s, t)
+        {
+            let items = segments
+                .into_iter()
+                .map(|((x0, y0), (x1, y1))| MathPaint::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    thickness: width,
+                    color: env.color,
+                })
+                .collect();
+            return MathBox {
+                w,
+                asc: -top,
+                desc: bottom,
+                items,
+            };
+        }
+        let factor = (target / natural).min(GLYPH_STRETCH);
         let big = self.shape_box(
             delim,
             &math_font(MathFont::Roman),
-            self.size(env.level) * factor,
+            s * factor,
             env.color,
         );
-        let axis = self.axis(env.level);
         let dy = (big.asc - big.desc) / 2.0 - axis;
         let mut out = MathBox::default();
         out.put(big, 0.0, dy);
@@ -1117,6 +1143,90 @@ fn map_math_letter(c: char, font: MathFont) -> char {
     }
 }
 
+type Segment = ((f32, f32), (f32, f32));
+
+fn polyline_segments(points: &[(f32, f32)]) -> Vec<Segment> {
+    points.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn quadratic_bezier(a: (f32, f32), c: (f32, f32), b: (f32, f32), n: usize) -> Vec<(f32, f32)> {
+    (0..=n)
+        .map(|k| {
+            let t = k as f32 / n as f32;
+            let u = 1.0 - t;
+            (
+                u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0,
+                u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1,
+            )
+        })
+        .collect()
+}
+
+/// Vector-drawn tall delimiters when glyph scaling exceeds [`GLYPH_STRETCH`].
+/// Mirrors Winc's `drawn_delimiter` so tall matrices and `cases` stay crisp.
+fn drawn_delimiter(
+    delim: &str,
+    top: f32,
+    bottom: f32,
+    s: f32,
+    t: f32,
+) -> Option<(f32, Vec<Segment>, f32)> {
+    let mid = (top + bottom) / 2.0;
+    let h = bottom - top;
+    let w = (s * 0.3 + h * 0.04).min(s * 0.6);
+    let flip = |points: Vec<(f32, f32)>| -> Vec<(f32, f32)> {
+        points.into_iter().map(|(x, y)| (w - x, y)).collect()
+    };
+    let segments = match delim {
+        "(" | ")" => {
+            let points = quadratic_bezier((w * 0.85, top), (0.0, mid), (w * 0.85, bottom), 24);
+            polyline_segments(&if delim == "(" { points } else { flip(points) })
+        }
+        "[" | "]" | "⌊" | "⌋" | "⌈" | "⌉" => {
+            let (x0, x1) = (w * 0.3, w * 0.8);
+            let up = !matches!(delim, "⌊" | "⌋");
+            let down = !matches!(delim, "⌈" | "⌉");
+            let mut points = Vec::new();
+            if up {
+                points.push((x1, top));
+            }
+            points.push((x0, top));
+            points.push((x0, bottom));
+            if down {
+                points.push((x1, bottom));
+            }
+            let points = if matches!(delim, "]" | "⌋" | "⌉") {
+                flip(points)
+            } else {
+                points
+            };
+            polyline_segments(&points)
+        }
+        "{" | "}" => {
+            let (x0, x1, x2) = (w * 0.1, w * 0.45, w * 0.85);
+            let r = (h * 0.08).min(s * 0.3);
+            let mut points = quadratic_bezier((x2, top), (x1, top), (x1, top + r), 6);
+            points.extend(quadratic_bezier((x1, mid - r), (x1, mid), (x0, mid), 6));
+            points.extend(quadratic_bezier((x0, mid), (x1, mid), (x1, mid + r), 6));
+            points.extend(quadratic_bezier((x1, bottom - r), (x1, bottom), (x2, bottom), 6));
+            polyline_segments(&if delim == "{" { points } else { flip(points) })
+        }
+        "|" | "∣" => vec![((w / 2.0, top), (w / 2.0, bottom))],
+        "‖" => vec![
+            ((w * 0.35, top), (w * 0.35, bottom)),
+            ((w * 0.65, top), (w * 0.65, bottom)),
+        ],
+        "⟨" | "⟩" => {
+            let points = vec![(w * 0.8, top), (w * 0.2, mid), (w * 0.8, bottom)];
+            polyline_segments(&if delim == "⟨" { points } else { flip(points) })
+        }
+        "/" => vec![((w, top), (0.0, bottom))],
+        "\\" => vec![((0.0, top), (w, bottom))],
+        _ => return None,
+    };
+    Some((w, segments, t * 1.2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,6 +1329,65 @@ mod tests {
                 bar_end <= sqrt_only.w + 0.5 && bar_end > sqrt_only.w * 0.5,
                 "sqrt bar should stop at radicand edge: {bar_end} vs w={}",
                 sqrt_only.w
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn layout_sqrt_emits_all_four_radical_strokes_with_thick_downstroke(cx: &mut TestAppContext) {
+        let cx = host(cx);
+        cx.update(|window, _cx| {
+            let b = layout_math(r"\sqrt{x}", 15.0, true, gpui::black(), gpui::red(), window);
+            let lines: Vec<_> = b
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MathPaint::Line {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        thickness,
+                        ..
+                    } => Some((*x0, *y0, *x1, *y1, *thickness)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), 4, "radical must have 4 strokes: {lines:?}");
+            // p1 -> p2 is the downward stroke (y1 > y0) and should be the thickest stroke.
+            let down = lines[1];
+            let diag = lines[2];
+            assert!(down.3 > down.1, "second stroke must go downward");
+            assert!(diag.3 < diag.1, "third stroke must go upward");
+            assert!(
+                down.4 > diag.4 * 1.5,
+                "downstroke should be thicker than upward diagonal: {} vs {}",
+                down.4,
+                diag.4
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn layout_tall_matrix_uses_vector_delimiters(cx: &mut TestAppContext) {
+        let cx = host(cx);
+        cx.update(|window, _cx| {
+            let b = layout_math(
+                r"\begin{pmatrix} a \\ b \\ c \\ d \end{pmatrix}",
+                15.0,
+                true,
+                gpui::black(),
+                gpui::red(),
+                window,
+            );
+            let line_count = b
+                .items
+                .iter()
+                .filter(|item| matches!(item, MathPaint::Line { .. }))
+                .count();
+            assert!(
+                line_count >= 40,
+                "4-row pmatrix delimiters should switch to vector strokes, got {line_count}"
             );
         });
     }

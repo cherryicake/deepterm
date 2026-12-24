@@ -735,23 +735,26 @@ impl Element for LiveLine {
             }
         }
 
-        let line = self.line;
-        let view = self.view.clone();
-        let gutter = self.gutter;
-        // spec #6：单元格模式的按下/移动由 `cell_div` 的**元素级**监听认领
-        // （命中框覆盖整格含内边距，且只有指针所在的格触发；坐标映射走
-        // paint 记录的 `cell_hits`），LiveLine 在格模式下不注册这两个窗口
-        // 监听，只保留 mouse-up 统一收尾（清 selecting）。普通行原样。
+        // 非表格单元格行：把屏幕命中几何写入视图（纯字段写入，不 notify）。
         if self.cell.is_none() {
-            let layout_down = layout.clone();
+            let hit = crate::editor::markdown_live::view::RowHit {
+                line: self.line,
+                bounds,
+                layout: layout.clone(),
+                text_len,
+                gutter: self.gutter,
+            };
+            self.view.update(cx, |v, _| v.record_row_hit(hit));
+        }
+
+        // 每帧仅由首个 painted `LiveLine` 注册 1 组 3 个窗口级鼠标监听，
+        // 统一分发给 `row_hits`（或死区回退），避免每行重复挂载 3 个闭包。
+        if self.view.update(cx, |v, _| v.claim_mouse_registration()) {
+            let view = self.view.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || event.button != gpui::MouseButton::Left {
                     return;
                 }
-                // 本监听是窗口级全局的、不受命中测试约束：先要求点击落在实时
-                // 编辑器内容视口的横向范围内。否则右侧终端面板的点击会命中下面
-                // 的 y 判定，被当成“行尾空白”认领 —— window.focus 会把焦点抢回
-                // live 编辑器并 stop_propagation，终端永远拿不到焦点。
                 let vp = view.read(cx).content_viewport_bounds();
                 if event.position.x < vp.left()
                     || event.position.x > vp.right()
@@ -760,39 +763,10 @@ impl Element for LiveLine {
                 {
                     return;
                 }
-                // Claim clicks anywhere on this row's horizontal band so the
-                // cursor can land past end-of-line on short lines — not just on
-                // glyphs. Left of the text maps to line start, except on task
-                // rows where the checkbox gutter owns that space.
-                if event.position.y < bounds.top() || event.position.y > bounds.bottom() {
-                    return;
-                }
-                let raw = if event.position.x >= bounds.right() {
-                    // Empty area past EOL → line end.
-                    text_len
-                } else if event.position.x < bounds.left() {
-                    if gutter {
-                        // Interactive gutter (task checkbox) owns this space.
-                        return;
-                    }
-                    // Margin/padding left of plain text → line start.
-                    0
-                } else {
-                    match layout_down.index_for_position(event.position) {
-                        Ok(ix) | Err(ix) => ix.min(text_len),
-                    }
-                };
-                let shift = event.modifiers.shift;
-                let platform = event.modifiers.platform;
-                view.update(cx, |v, cx| {
-                    v.on_line_mouse_down(line, raw, event.click_count, shift, platform, window, cx)
-                });
+                view.update(cx, |v, cx| v.dispatch_row_mouse_down(event, window, cx));
             });
 
             let view = self.view.clone();
-            let hitbox_move = prepaint.hitbox.clone();
-            let layout_move = layout.clone();
-            let drag_fallback = self.drag_fallback;
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -800,8 +774,6 @@ impl Element for LiveLine {
                 if !matches!(event.pressed_button, Some(gpui::MouseButton::Left)) {
                     return;
                 }
-                // 同上：只认领落在内容视口横向范围内的拖拽，避免在终端面板上
-                // 拖动时被 live 的选择逻辑接管。
                 let vp = view.read(cx).content_viewport_bounds();
                 if event.position.x < vp.left()
                     || event.position.x > vp.right()
@@ -810,39 +782,21 @@ impl Element for LiveLine {
                 {
                     return;
                 }
-                if bounds.top() > event.position.y || event.position.y > bounds.bottom() {
-                    // Out of this row's band: the designated fallback row maps
-                    // the drag to the nearest line (blank rows, margins).
-                    if drag_fallback {
-                        let position = event.position;
-                        view.update(cx, |v, cx| v.on_fallback_drag(position, cx));
-                    }
+                view.update(cx, |v, cx| v.dispatch_row_mouse_move(event, window, cx));
+            });
+
+            let view = self.view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != gpui::MouseButton::Left {
                     return;
                 }
-                let _ = hitbox_move;
-                let raw = match layout_move.index_for_position(event.position) {
-                    Ok(ix) | Err(ix) => ix.min(text_len),
-                };
-                view.update(cx, |v, cx| v.on_line_drag(line, raw, window, cx));
+                let vp = view.read(cx).content_viewport_bounds();
+                if event.position.y < vp.top() || event.position.y > vp.bottom() {
+                    return;
+                }
+                view.update(cx, |v, cx| v.on_line_mouse_up(cx));
             });
         }
-
-        let view = self.view.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            if event.button != gpui::MouseButton::Left {
-                return;
-            }
-            // 只认领落在编辑器内容视口内的 mouse-up：标签栏等视图外区域的
-            // 松手不应干扰 selecting/工具栏状态。
-            let vp = view.read(cx).content_viewport_bounds();
-            if event.position.y < vp.top() || event.position.y > vp.bottom() {
-                return;
-            }
-            view.update(cx, |v, cx| v.on_line_mouse_up(cx));
-        });
     }
 }
 

@@ -42,6 +42,7 @@ use crate::editor::markdown_live::element::{
     runs_for_row,
 };
 use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
+use crate::editor::markdown_live::emoji;
 use crate::editor::markdown_live::highlight::HighlightCache;
 use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
 use crate::editor::markdown_live::image_resize::{self, Width as ImageWidth};
@@ -50,10 +51,11 @@ use crate::editor::markdown_live::inline;
 #[cfg(test)]
 use crate::editor::markdown_live::interactions::cell_content_cols;
 use crate::editor::markdown_live::interactions::{
-    OrderedCounter, SLASH_COMMANDS, backspace_marker, classify_alone, line_selection, list_cols,
+    OrderedCounter, SLASH_COMMANDS, backspace_marker, backspace_unwrap_link, classify_alone,
+    exit_fence_block, fence_protected_backspace, fence_protected_delete, line_selection, list_cols,
     on_enter_block, on_tab, pos_of_offset, slash_items, slash_query_for, table_cell_at,
     table_cell_bounds, table_goto_cell, table_insert_row_below, table_last_row_line, table_nav,
-    table_row_line, toggle_task,
+    table_row_line, toggle_task, try_auto_close_fence_char, try_cjk_markdown_shortcut,
 };
 use crate::editor::markdown_live::layout::{
     RowKind, RowPlan, byte_for_col, col_for_byte, plan_cell, plan_cell_edit, src_for_vis,
@@ -221,6 +223,8 @@ pub struct LiveMarkdownView {
     /// 键是块首行号（与 `h_scroll` 同款，文本编辑会让行号漂移，收帧时按
     /// 当前块集合裁剪）。
     wide_blocks: HashSet<usize>,
+    /// 已折叠的标题行号集合（键为源码行号；收帧按当前标题集合裁剪，换文档清空）。
+    folded_headings: HashSet<usize>,
     /// Bring the caret's row into view on the next render (set by every
     /// edit/move; consumed by the row-precise scroll in `render`).
     scroll_to_cursor: bool,
@@ -238,6 +242,10 @@ pub struct LiveMarkdownView {
     /// row, and the caret line catches a **cursor move**, which changes which
     /// row this rect describes without touching the text at all.
     caret_row_rect: Option<(usize, u64, f32, f32)>,
+    /// 上一帧光标行的 `(line, doc_top, scroll_y)`，用于 `keep_caret_still`：
+    /// 当同一光标行因块展开/收起导致 `doc_top` 漂移而用户未主动滚动时，
+    /// 补偿滚动偏移使光标在屏幕上的 Y 坐标保持不动。
+    caret_anchor: Option<(usize, f32, f32)>,
     /// Remaining post-layout correction passes for the current scroll request.
     /// Bounds `schedule_caret_scroll_correction` to
     /// [`CARET_SCROLL_CORRECTION_PASSES`] frames.
@@ -356,6 +364,11 @@ pub struct LiveMarkdownView {
     /// 本帧是否已向 `Window` 注册 `EntityInputHandler`（`render` 每帧复位；
     /// 光标行每帧认领，其余行仅在未注册时兜底一次）。
     pub(crate) input_registered: bool,
+    /// 本帧是否已注册统一的全局鼠标事件分发器（每帧只挂载 1 组 3 个监听，
+    /// 替代每个可见 `LiveLine` 重复注册 3 个窗口级闭包）。
+    pub(crate) mouse_registered: bool,
+    /// 本帧非表格单元格 `LiveLine` 的屏幕命中几何（按 paint 顺序写入）。
+    row_hits: Vec<RowHit>,
     /// Vim 状态：与代码编辑器共用 `crate::editor::vim::engine` 的共享引擎，
     /// 本视图只作为 [`VimHost`] 提供文本/选区/撤销等宿主原语。
     vim: Option<crate::editor::vim::VimState>,
@@ -384,9 +397,12 @@ impl LiveMarkdownView {
         let blink = cx.new(|_| BlinkCursor::new());
         let image_cache = cx.new(|_| crate::editor::md_image::ImageCache::new());
         let buffer = LiveBuffer::new(text);
-        let vim_text_version = buffer.text_version();
-        let vim_text_cache = Rope::from(buffer.text());
         let vim = crate::editor::vim::initial_state(cx);
+        let (vim_text_cache, vim_text_version) = if vim.is_some() {
+            (Rope::from(buffer.text()), buffer.text_version())
+        } else {
+            (Rope::new(), u64::MAX)
+        };
         let focus = cx.focus_handle();
         register_live_for_intercept(focus.clone(), cx.entity().downgrade());
         let vim_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
@@ -450,8 +466,10 @@ impl LiveMarkdownView {
             v_scroll: None,
             activation_observer: None,
             wide_blocks: HashSet::new(),
+            folded_headings: HashSet::new(),
             scroll_to_cursor: false,
             caret_row_rect: None,
+            caret_anchor: None,
             caret_scroll_passes: 0,
             row_targets: Vec::new(),
             row_layouts: std::collections::HashMap::new(),
@@ -504,6 +522,8 @@ impl LiveMarkdownView {
             image_cache,
             ime_marked_range: None,
             input_registered: false,
+            mouse_registered: false,
+            row_hits: Vec::new(),
             vim,
             vim_insert_buffer: String::new(),
             vim_insert_start: None,
@@ -516,8 +536,13 @@ impl LiveMarkdownView {
 
     pub fn value(mut self, text: &str) -> Self {
         self.buffer = LiveBuffer::new(text);
-        self.vim_text_cache = Rope::from(self.buffer.text());
-        self.vim_text_version = self.buffer.text_version();
+        if self.vim.is_some() {
+            self.vim_text_cache = Rope::from(self.buffer.text());
+            self.vim_text_version = self.buffer.text_version();
+        } else {
+            self.vim_text_cache = Rope::new();
+            self.vim_text_version = u64::MAX;
+        }
         self
     }
 
@@ -566,8 +591,13 @@ impl LiveMarkdownView {
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer.set_text(text);
-        self.vim_text_cache = Rope::from(self.buffer.text());
-        self.vim_text_version = self.buffer.text_version();
+        if self.vim.is_some() {
+            self.vim_text_cache = Rope::from(self.buffer.text());
+            self.vim_text_version = self.buffer.text_version();
+        } else {
+            self.vim_text_cache = Rope::new();
+            self.vim_text_version = u64::MAX;
+        }
         self.vim_insert_buffer.clear();
         self.vim_insert_start = None;
         if let Some(vim) = self.vim.as_mut() {
@@ -593,6 +623,7 @@ impl LiveMarkdownView {
         // 上可能是另一个块，留着旧状态会把它错误地撑成全宽/缩放。收帧裁剪挡不住
         // 这种情况（行号仍命中某个锚点），只有这里能兜住。
         self.wide_blocks.clear();
+        self.folded_headings.clear();
         self.mermaid.clear_block_state();
         self.h_scroll.clear();
         // 同理：图片缓存以**解析后的身份**（绝对路径 / 远程 URL）为键持有解码后的
@@ -674,10 +705,13 @@ impl LiveMarkdownView {
         if crate::editor::vim::enabled(cx) {
             if self.vim.is_none() {
                 self.vim = crate::editor::vim::initial_state(cx);
+                self.refresh_vim_text();
                 return true;
             }
         } else if self.vim.is_some() {
             self.vim = None;
+            self.vim_text_cache = Rope::new();
+            self.vim_text_version = u64::MAX;
             self.vim_insert_buffer.clear();
             self.vim_insert_start = None;
             return true;
@@ -701,8 +735,11 @@ impl LiveMarkdownView {
         cx.notify();
     }
 
-    /// 把 `LiveBuffer` 当前文本同步到引擎使用的 `Rope` 镜像（O(1) 版本闸门）。
+    /// 把 `LiveBuffer` 当前文本同步到引擎使用的 `Rope` 镜像（仅 Vim 启用时按版本惰性同步）。
     fn refresh_vim_text(&mut self) {
+        if self.vim.is_none() {
+            return;
+        }
         let version = self.buffer.text_version();
         if self.vim_text_version != version {
             self.vim_text_cache = Rope::from(self.buffer.text());
@@ -1218,6 +1255,25 @@ impl LiveMarkdownView {
         // move invalidates it.
         if line == self.buffer.cursor().line {
             self.caret_row_rect = Some((line, self.buffer.text_version(), doc_top, doc_bottom));
+            let cur_offset = self.scroll.offset();
+            let scroll_y = f32::from(cur_offset.y);
+            if let Some((prev_line, prev_doc_top, prev_scroll_y)) = self.caret_anchor
+                && prev_line == line
+                && !self.scroll_to_cursor
+                && (doc_top - prev_doc_top).abs() > 0.5
+                && (scroll_y - prev_scroll_y).abs() < 0.5
+            {
+                let prev_screen_y = prev_doc_top + prev_scroll_y;
+                let compensated_y = (prev_screen_y - doc_top).min(0.0);
+                if (compensated_y - scroll_y).abs() > 0.5 {
+                    self.scroll.set_offset(gpui::point(cur_offset.x, px(compensated_y)));
+                    self.caret_anchor = Some((line, doc_top, compensated_y));
+                } else {
+                    self.caret_anchor = Some((line, doc_top, scroll_y));
+                }
+            } else {
+                self.caret_anchor = Some((line, doc_top, scroll_y));
+            }
         }
         self.row_layouts.insert(
             line,
@@ -1254,6 +1310,90 @@ impl LiveMarkdownView {
             Some(self.focus.clone())
         } else {
             None
+        }
+    }
+
+    /// 记录非表格单元格 `LiveLine` 的屏幕命中信息（纯字段写入，不 notify）。
+    pub(crate) fn record_row_hit(&mut self, hit: RowHit) {
+        self.row_hits.push(hit);
+    }
+
+    /// 认领本帧唯一的全局鼠标监听注册权（每帧仅首次调用返回 `true`）。
+    pub(crate) fn claim_mouse_registration(&mut self) -> bool {
+        if !self.mouse_registered {
+            self.mouse_registered = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 容器级统一处理非表格行的左键按下事件。
+    pub(crate) fn dispatch_row_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let y = event.position.y;
+        let Some((line, raw)) = self
+            .row_hits
+            .iter()
+            .find(|h| y >= h.bounds.top() && y <= h.bounds.bottom())
+            .and_then(|h| {
+                let raw = if event.position.x >= h.bounds.right() {
+                    h.text_len
+                } else if event.position.x < h.bounds.left() {
+                    if h.gutter {
+                        return None;
+                    }
+                    0
+                } else {
+                    match h.layout.index_for_position(event.position) {
+                        Ok(ix) | Err(ix) => ix.min(h.text_len),
+                    }
+                };
+                Some((h.line, raw))
+            })
+        else {
+            return;
+        };
+        self.on_line_mouse_down(
+            line,
+            raw,
+            event.click_count,
+            event.modifiers.shift,
+            event.modifiers.platform,
+            window,
+            cx,
+        );
+    }
+
+    /// 容器级统一处理拖拽选区（优先命中当前行，否则走死区回退）。
+    pub(crate) fn dispatch_row_mouse_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        let y = event.position.y;
+        if let Some((line, raw)) = self
+            .row_hits
+            .iter()
+            .find(|h| y >= h.bounds.top() && y <= h.bounds.bottom())
+            .map(|h| {
+                let raw = match h.layout.index_for_position(event.position) {
+                    Ok(ix) | Err(ix) => ix.min(h.text_len),
+                };
+                (h.line, raw)
+            })
+        {
+            self.on_line_drag(line, raw, window, cx);
+        } else {
+            self.on_fallback_drag(event.position, cx);
         }
     }
 
@@ -1327,6 +1467,7 @@ impl LiveMarkdownView {
     /// the outline-click path (`edit` arms the caret scroll).
     fn jump_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         if line < self.buffer.model().line_count() {
+            self.unfold_containing_line(line);
             self.edit(cx, |m| m.move_to(line, 0, false));
         }
     }
@@ -1337,6 +1478,7 @@ impl LiveMarkdownView {
         let rows = self.buffer.model().line_count().max(1);
         let row = (line.max(1) as usize - 1).min(rows - 1);
         let col = col.map(|c| c.max(1) as usize - 1).unwrap_or(0);
+        self.unfold_containing_line(row);
         self.edit(cx, |m| m.move_to(row, col, false));
     }
 
@@ -2157,6 +2299,8 @@ impl LiveMarkdownView {
         // 图模式 mermaid 块是移动禁区（源码行未渲染）：Up/Down 越过、
         // 搜索跳转/点击落进来时夹到块外——光标永远不驻留在隐藏源码里。
         self.clamp_cursor_out_of_image_blocks(cx);
+        let line = self.buffer.cursor().line;
+        self.unfold_containing_line(line);
         cx.notify();
         cx.stop_propagation();
     }
@@ -2330,16 +2474,67 @@ impl LiveMarkdownView {
     /// with the cursor inside. Quotes pair only at word boundaries so
     /// `don't` stays literal; a backtick after a backtick stays literal
     /// so triple-backtick fences type naturally. True when handled.
+    /// Return `(open_line, close_line)` if `line` is inside or on a fenced code block.
+    fn fence_bounds_at(&self, line: usize) -> Option<(usize, Option<usize>)> {
+        let idx = self.planned.iter().position(|r| r.line == line)?;
+        match &self.planned[idx].block {
+            Block::CodeLine | Block::Fence { .. } => {}
+            _ => return None,
+        }
+        let mut open_idx = idx;
+        while !matches!(self.planned[open_idx].block, Block::Fence { open: true, .. }) {
+            if open_idx == 0 {
+                return None;
+            }
+            open_idx -= 1;
+        }
+        let open_line = self.planned[open_idx].line;
+        let mut close_line = None;
+        for row in self.planned.iter().skip(open_idx + 1) {
+            match &row.block {
+                Block::CodeLine => continue,
+                Block::Fence { open: false, .. } => {
+                    close_line = Some(row.line);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Some((open_line, close_line))
+    }
+
     fn try_autopair(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
-        const OPENS: [(char, char); 6] = [
+        const OPENS: [(char, char); 11] = [
             ('(', ')'),
             ('[', ']'),
             ('{', '}'),
             ('"', '"'),
             ('\'', '\''),
             ('`', '`'),
+            ('【', '】'),
+            ('「', '」'),
+            ('《', '》'),
+            ('“', '”'),
+            ('（', '）'),
         ];
-        const CLOSERS: [char; 3] = [')', ']', '}'];
+        const CLOSERS: [char; 8] = [')', ']', '}', '】', '」', '》', '”', '）'];
+        // 中文全角快捷语法（＃+空格、》+空格、··· 围栏）与第 3 个反引号/波浪号即时补全闭合围栏。
+        if self.buffer.selection().is_none() {
+            let cur = self.buffer.cursor();
+            let in_fence = self.fence_bounds_at(cur.line).is_some();
+            if matches!(ch, '`' | '~') {
+                let closed = self.edit(cx, |m| try_auto_close_fence_char(m, ch, in_fence));
+                if closed {
+                    return true;
+                }
+            }
+            if matches!(ch, ' ' | '　' | '·') {
+                let converted = self.edit(cx, |m| try_cjk_markdown_shortcut(m, ch, in_fence));
+                if converted {
+                    return true;
+                }
+            }
+        }
         if self.buffer.selection().is_some() {
             if let Some((open, close)) = OPENS.iter().find(|(o, _)| *o == ch).copied() {
                 self.edit(cx, |m| {
@@ -3408,6 +3603,54 @@ impl LiveMarkdownView {
             .retain(|b| anchors.binary_search(b).is_ok());
     }
 
+    /// 裁剪已折叠标题集合：行号随编辑漂移或标题被删后，自动移除不再是标题的行号。
+    fn prune_folded_headings(&mut self) {
+        if self.folded_headings.is_empty() {
+            return;
+        }
+        let rows = &self.planned;
+        self.folded_headings.retain(|&line| {
+            rows.get(line)
+                .is_some_and(|r| matches!(r.plan.kind, RowKind::Heading(_)))
+        });
+    }
+
+    /// 切换指定标题行的折叠/展开状态。若折叠后光标落在隐藏区内，自动移至标题行尾。
+    fn toggle_heading_fold(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.planned_version != self.buffer.text_version() || self.planned.is_empty() {
+            let _ = self.planned_rows(false);
+        }
+        if self.folded_headings.remove(&line) {
+            cx.notify();
+            return;
+        }
+        let ranges = heading_fold_ranges(&self.planned);
+        if let Some(&end_line) = ranges.get(&line)
+            && end_line > line + 1
+        {
+            self.folded_headings.insert(line);
+            let cur = self.buffer.cursor();
+            if cur.line > line && cur.line < end_line {
+                self.edit_no_scroll(cx, |m| m.move_to(line, usize::MAX, false));
+            }
+            cx.notify();
+        }
+    }
+
+    /// 若 `line` 位于任何已折叠标题的隐藏区间内，自动展开对应标题（跳转/搜索/移动兜底）。
+    fn unfold_containing_line(&mut self, line: usize) {
+        if self.folded_headings.is_empty() {
+            return;
+        }
+        if self.planned_version != self.buffer.text_version() || self.planned.is_empty() {
+            let _ = self.planned_rows(false);
+        }
+        let ranges = heading_fold_ranges(&self.planned);
+        self.folded_headings.retain(|&h_line| {
+            !(h_line < line && ranges.get(&h_line).is_some_and(|&end| line < end))
+        });
+    }
+
     /// `line` 是否落在某个「正在画图」的 mermaid 块源码区间内。
     fn line_in_mermaid_image(&self, line: usize) -> bool {
         self.mermaid_image_ranges()
@@ -4029,6 +4272,26 @@ impl LiveMarkdownView {
                             return;
                         }
                     }
+                    // 围栏代码块首行行首退格保护：空块整块删除，非空块不破坏开围栏。
+                    if let Some((open_line, close_line)) = self.fence_bounds_at(cur.line) {
+                        let handled = self.edit(cx, |m| {
+                            fence_protected_backspace(m, open_line, close_line)
+                        });
+                        if handled {
+                            self.after_edit(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    // 智能删链接壳：光标紧跟 `[label](url)` 的 `)` 后按退格，剥去链接壳保留 label。
+                    if !self.cursor_is_source_only() {
+                        let unwrapped = self.edit(cx, |m| backspace_unwrap_link(m));
+                        if unwrapped {
+                            self.after_edit(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                 }
                 // 表格格首退格（Typora）：光标在该格内容起点时，跳到上一格
                 // **末**，不删字符、不合并单元格。必须在通用 backspace 之前
@@ -4089,6 +4352,16 @@ impl LiveMarkdownView {
                     None
                 };
                 if !platform && !alt && cell_ce.is_some_and(|ce| cur.col >= ce) {
+                    cx.stop_propagation();
+                    return;
+                }
+                // 围栏代码块末行行尾 Delete 保护：避免把闭合围栏拉进代码行破块。
+                if sel_none
+                    && !platform
+                    && !alt
+                    && let Some((_, Some(close_line))) = self.fence_bounds_at(cur.line)
+                    && fence_protected_delete(self.buffer.model(), close_line)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -4159,7 +4432,13 @@ impl LiveMarkdownView {
                         let toggled = self.edit(cx, |m| toggle_task(m, &text, cur.line));
                         if toggled {
                             self.after_edit(cx);
+                            return;
                         }
+                    }
+                    // Cmd+Enter 在围栏代码块内：直接跳出到闭合围栏之后。
+                    if let Some((_, Some(close_line))) = self.fence_bounds_at(cur.line) {
+                        self.edit(cx, |m| exit_fence_block(m, close_line));
+                        self.after_edit(cx);
                     }
                     return;
                 }
@@ -5648,6 +5927,290 @@ fn math_formula_el(
     MathElement::new(b).into_any_element()
 }
 
+/// Compute each heading's collapsible section range `heading_line -> end_line`
+/// (exclusive, up to the next heading with `level <= self.level` or document end).
+pub(crate) fn heading_fold_ranges(rows: &[Rc<PlannedRow>]) -> HashMap<usize, usize> {
+    let mut ranges = HashMap::new();
+    let total = rows.len();
+    for (i, row) in rows.iter().enumerate() {
+        let RowKind::Heading(level) = row.plan.kind else {
+            continue;
+        };
+        let mut end_line = total;
+        for next in rows.iter().skip(i + 1) {
+            if let RowKind::Heading(other) = next.plan.kind
+                && other <= level
+            {
+                end_line = next.line;
+                break;
+            }
+        }
+        ranges.insert(row.line, end_line);
+    }
+    ranges
+}
+
+/// Merge hidden line intervals `(h_line + 1, end_line)` for all folded headings.
+pub(crate) fn folded_hidden_ranges(
+    ranges: &HashMap<usize, usize>,
+    folded: &HashSet<usize>,
+) -> Vec<(usize, usize)> {
+    if folded.is_empty() {
+        return Vec::new();
+    }
+    let mut ivs: Vec<(usize, usize)> = folded
+        .iter()
+        .filter_map(|&h| {
+            let end = *ranges.get(&h)?;
+            (end > h + 1).then_some((h + 1, end))
+        })
+        .collect();
+    ivs.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ivs.len());
+    for (lo, hi) in ivs {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+/// True if `line` falls inside any merged folded range `[lo, hi)`.
+pub(crate) fn is_line_folded(hidden: &[(usize, usize)], line: usize) -> bool {
+    hidden
+        .binary_search_by(|&(lo, hi)| {
+            if line < lo {
+                std::cmp::Ordering::Greater
+            } else if line >= hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// True when an unrevealed row contains rich inline atomic constructs
+/// (inline math `$...$`, superscript `^sup^`, subscript `~sub~`,
+/// emoji `:shortcode:`, or footnote reference `[^label]`) that benefit
+/// from structured atomic rendering over plain single-baseline text runs.
+pub(crate) fn has_rich_inline_runs(plan: &RowPlan) -> bool {
+    !plan.revealed
+        && plan.runs.iter().any(|r| {
+            !r.marker
+                && (r.style.math
+                    || r.style.sup
+                    || r.style.sub
+                    || r.style.emoji
+                    || r.style.footnote)
+        })
+}
+
+/// Render an unrevealed non-caret prose/heading/list/quote row containing
+/// inline math, true superscript/subscript, decoded emoji shortcodes, or
+/// footnote superscript badges. Clicking any segment focuses the editor and
+/// places the caret at that segment's source column, seamlessly transitioning
+/// the row to `LiveLine` for granular inline editing.
+#[allow(clippy::too_many_arguments)]
+fn render_rich_inline_row(
+    row: &PlannedRow,
+    src_line: &str,
+    font_size: f32,
+    colors: &LiveColors,
+    error_color: Hsla,
+    footnote_numbers: &HashMap<String, usize>,
+    window: &Window,
+    cx: &mut Context<LiveMarkdownView>,
+) -> gpui::AnyElement {
+    let line = row.line;
+    let vis = row.plan.visible.as_ref();
+    let mut container = div()
+        .id(("live-rich-inline", line))
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                this.edit_no_scroll(cx, |m| m.move_to(line, usize::MAX, e.modifiers.shift));
+                cx.notify();
+                cx.stop_propagation();
+            }),
+        );
+
+    let mut off = 0usize;
+    for (ri, run) in row.plan.runs.iter().enumerate() {
+        let end = (off + run.len).min(vis.len());
+        let slice = &vis[off..end];
+        let seg_src_byte = src_for_vis(&row.plan.segs, off);
+        let seg_col = col_for_byte(src_line, seg_src_byte);
+        off = end;
+        if slice.is_empty() {
+            continue;
+        }
+        let st = &run.style;
+        let click_move = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+            window.focus(&this.focus, cx);
+            this.edit_no_scroll(cx, |m| m.move_to(line, seg_col, e.modifiers.shift));
+            cx.notify();
+            cx.stop_propagation();
+        });
+
+        let piece: gpui::AnyElement = if st.math {
+            let boxed = math_layout::layout_math(
+                slice,
+                font_size,
+                false,
+                colors.text,
+                error_color,
+                window,
+            );
+            div()
+                .id(("live-rich-math", line * 1024 + ri))
+                .flex_shrink_0()
+                .px(px(1.5))
+                .child(MathElement::new(boxed))
+                .on_mouse_down(MouseButton::Left, click_move)
+                .into_any_element()
+        } else if st.emoji {
+            let glyph = emoji::find_shortcode(slice, 0)
+                .map(|(_, g)| g)
+                .or_else(|| emoji::lookup(slice.trim_matches(':')))
+                .unwrap_or(slice);
+            div()
+                .id(("live-rich-emoji", line * 1024 + ri))
+                .flex_shrink_0()
+                .text_size(px(font_size))
+                .child(glyph.to_string())
+                .on_mouse_down(MouseButton::Left, click_move)
+                .into_any_element()
+        } else if st.footnote {
+            let label = slice.to_string();
+            let badge = footnote_numbers
+                .get(&inline::norm_label(slice))
+                .map(|n| format!("[{n}]"))
+                .unwrap_or_else(|| format!("[{slice}]"));
+            div()
+                .id(("live-rich-fn", line * 1024 + ri))
+                .flex_shrink_0()
+                .px(px(3.5))
+                .mx(px(1.))
+                .mb(px((font_size * 0.34).max(3.0)))
+                .rounded(px(3.))
+                .bg(colors.accent.opacity(0.14))
+                .text_size(px((font_size * 0.72).max(10.0)))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(colors.accent)
+                .cursor_pointer()
+                .child(badge)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        if e.modifiers.platform || e.modifiers.control {
+                            this.jump_to_footnote_def(&label, cx);
+                        } else {
+                            this.edit_no_scroll(cx, |m| {
+                                m.move_to(line, seg_col, e.modifiers.shift)
+                            });
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .into_any_element()
+        } else if st.sup {
+            div()
+                .id(("live-rich-sup", line * 1024 + ri))
+                .flex_shrink_0()
+                .mb(px((font_size * 0.35).max(3.0)))
+                .text_size(px((font_size * 0.72).max(10.0)))
+                .text_color(colors.text)
+                .child(slice.to_string())
+                .on_mouse_down(MouseButton::Left, click_move)
+                .into_any_element()
+        } else if st.sub {
+            div()
+                .id(("live-rich-sub", line * 1024 + ri))
+                .flex_shrink_0()
+                .mt(px((font_size * 0.24).max(2.0)))
+                .text_size(px((font_size * 0.72).max(10.0)))
+                .text_color(colors.text)
+                .child(slice.to_string())
+                .on_mouse_down(MouseButton::Left, click_move)
+                .into_any_element()
+        } else {
+            let mut span = div()
+                .id(("live-rich-txt", line * 1024 + ri))
+                .text_size(px(if st.small {
+                    (font_size * 0.85).max(11.0)
+                } else {
+                    font_size
+                }))
+                .text_color(if st.link {
+                    colors.accent
+                } else if run.dim {
+                    colors.dim
+                } else {
+                    colors.text
+                });
+            if st.bold {
+                span = span.font_weight(gpui::FontWeight::BOLD);
+            }
+            if st.italic {
+                span = span.italic();
+            }
+            if st.underline || st.link {
+                span = span.underline();
+            }
+            if st.strike {
+                span = span.line_through();
+            }
+            if st.code {
+                span = span
+                    .px(px(4.))
+                    .mx(px(1.))
+                    .rounded(px(4.))
+                    .bg(colors.code_bg)
+                    .text_color(colors.text);
+            }
+            if st.highlight {
+                span = span.px(px(2.)).rounded(px(2.)).bg(colors.highlight_bg);
+            }
+            if let Some([r, g, b, a]) = st.fg {
+                span = span.text_color(Hsla::from(gpui::Rgba {
+                    r: r as f32 / 255.0,
+                    g: g as f32 / 255.0,
+                    b: b as f32 / 255.0,
+                    a: a as f32 / 255.0,
+                }));
+            }
+            if let Some([r, g, b, a]) = st.bg {
+                span = span.bg(Hsla::from(gpui::Rgba {
+                    r: r as f32 / 255.0,
+                    g: g as f32 / 255.0,
+                    b: b as f32 / 255.0,
+                    a: a as f32 / 255.0,
+                }));
+            }
+            span.child(slice.to_string())
+                .on_mouse_down(MouseButton::Left, click_move)
+                .into_any_element()
+        };
+        container = container.child(piece);
+    }
+
+    container.into_any_element()
+}
+
 /// LaTeX source runs for the math source card: commands (`\sum`, `\frac`, …)
 /// use the accent color (blue in dark themes), `$` delimiters are dimmed.
 fn latex_source_runs(text: &str, base: &gpui::TextStyle, colors: &LiveColors) -> Vec<TextRun> {
@@ -6531,6 +7094,7 @@ impl SearchTarget for LiveMarkdownView {
         let lines = self.buffer.lines().to_vec();
         let s = pos_of_offset(&lines, range.start);
         let e = pos_of_offset(&lines, range.end);
+        self.unfold_containing_line(s.line);
         self.edit(cx, |m| {
             m.move_to(s.line, s.col, false);
             m.move_to(e.line, e.col, true);
@@ -7291,6 +7855,15 @@ pub(crate) struct RowLayoutInfo {
     /// many rows).
     pub doc_top: f32,
     pub doc_bottom: f32,
+}
+
+/// 非表格单元格 `LiveLine` 的屏幕空间命中信息，供每帧唯一的全局鼠标分发器使用。
+pub(crate) struct RowHit {
+    pub line: usize,
+    pub bounds: gpui::Bounds<Pixels>,
+    pub layout: gpui::TextLayout,
+    pub text_len: usize,
+    pub gutter: bool,
 }
 
 /// 可调整宽度的图片来源：Markdown 纯图片行（整行改写为 `<img>`）或 HTML
@@ -8589,10 +9162,12 @@ impl Render for LiveMarkdownView {
 
         // Fresh per-frame hit geometry (LiveLine::paint repopulates).
         self.row_layouts.clear();
+        self.row_hits.clear();
         self.cell_hits.clear();
         self.row_targets.clear();
-        // 本帧的输入法处理器注册权（LiveLine::paint 认领；光标行每帧注册）。
+        // 本帧的输入法处理器与鼠标分发器注册权（LiveLine::paint 认领）。
         self.input_registered = false;
+        self.mouse_registered = false;
 
         // Plan rows (cached on version+cursor+selection+focus). `Rc` clone:
         // no per-frame deep copy of the document's planned rows.
@@ -8929,7 +9504,16 @@ impl Render for LiveMarkdownView {
         } else {
             (0, group_count)
         };
+        let fold_ranges = heading_fold_ranges(&rows);
+        let hidden_ranges = folded_hidden_ranges(&fold_ranges, &self.folded_headings);
         for gi in group_lo..group_hi {
+            if !hidden_ranges.is_empty()
+                && let Some(&(_, _, (g_first, _))) = ginfo.get(gi)
+                && is_line_folded(&hidden_ranges, g_first)
+            {
+                window_counts.push(0);
+                continue;
+            }
             let Some(group) = geometry.group_at(gi) else {
                 continue;
             };
@@ -9047,6 +9631,7 @@ impl Render for LiveMarkdownView {
                                 head = head.mb_0();
                             }
                             head = head
+                                .relative()
                                 .w_full()
                                 .flex_shrink_0()
                                 .flex()
@@ -9070,6 +9655,48 @@ impl Render for LiveMarkdownView {
                             {
                                 head = head.border_b_1().border_color(color);
                             }
+                            let h_line = row.line;
+                            let end_line = fold_ranges
+                                .get(&h_line)
+                                .copied()
+                                .unwrap_or(h_line + 1);
+                            let hidden_count = end_line.saturating_sub(h_line + 1);
+                            let is_folded = self.folded_headings.contains(&h_line);
+                            if hidden_count > 0 {
+                                let mut chevron = div()
+                                    .id(("live-heading-fold", h_line))
+                                    .absolute()
+                                    .left(px(-22.))
+                                    .top(px(4.))
+                                    .w(px(18.))
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .text_size(px(13.))
+                                    .text_color(if is_folded {
+                                        colors.accent
+                                    } else {
+                                        ui.text_muted.opacity(0.65)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui.tab_hover_background))
+                                    .child(if is_folded { "▸" } else { "▾" })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            this.toggle_heading_fold(h_line, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    );
+                                if !is_folded {
+                                    chevron = chevron
+                                        .invisible()
+                                        .group_hover("heading", |s| s.visible());
+                                }
+                                head = head.child(chevron);
+                            }
                             if let Some(num) = heading_numbers.get(&row.line) {
                                 head = head.child(
                                     div()
@@ -9089,18 +9716,64 @@ impl Render for LiveMarkdownView {
                                 .child("#")
                                 .into_any_element();
                             let src = self.buffer.line(row.line).unwrap_or("");
+                            let h_font = f32::from(style.base_font_size_px)
+                                * match level {
+                                    1 => 1.85,
+                                    2 => 1.5,
+                                    3 => 1.25,
+                                    4 => 1.1,
+                                    _ => 1.0,
+                                };
+                            let use_rich = has_rich_inline_runs(&row.plan)
+                                && row.line != cursor.line
+                                && !find_marks.contains_key(&row.line)
+                                && !selection
+                                    .is_some_and(|(s, e)| row.line >= s.line && row.line <= e.line);
                             let inner: gpui::AnyElement = match (!row.plan.revealed)
                                 .then(|| parse_image_line_multi(src))
                                 .flatten()
                             {
                                 Some(images) => self.image_strip(&images, row.line, cx),
+                                None if use_rich => render_rich_inline_row(
+                                    row,
+                                    src,
+                                    h_font,
+                                    &colors,
+                                    theme.ui.error,
+                                    &footnote_numbers,
+                                    window,
+                                    cx,
+                                ),
                                 None => {
                                     live_line(pi, &mut paints, &entity, &colors).into_any_element()
                                 }
                             };
-                            head.child(div().flex_1().min_w_0().child(inner))
-                                .child(anchor)
-                                .into_any_element()
+                            head = head.child(div().flex_1().min_w_0().child(inner));
+                            if is_folded && hidden_count > 0 {
+                                head = head.child(
+                                    div()
+                                        .id(("live-heading-fold-pill", h_line))
+                                        .ml_2()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.))
+                                        .bg(colors.accent.opacity(0.12))
+                                        .text_size(px(11.))
+                                        .text_color(colors.accent)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(colors.accent.opacity(0.2)))
+                                        .child(format!("··· {hidden_count} 行"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _e, _w, cx| {
+                                                this.toggle_heading_fold(h_line, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                );
+                            }
+                            head.child(anchor).into_any_element()
                         }
                         RowKind::Bullet { cols }
                         | RowKind::Ordered { cols, .. }
@@ -9191,11 +9864,26 @@ impl Render for LiveMarkdownView {
                             // 照常渲染文本行。`- ![](a.png)` 在预览里有图，
                             // 实时编辑不能只画一个 `![](…)` 文本。
                             let src_line = self.buffer.line(row.line).unwrap_or("");
+                            let use_rich = has_rich_inline_runs(&row.plan)
+                                && row.line != cursor.line
+                                && !find_marks.contains_key(&row.line)
+                                && !selection
+                                    .is_some_and(|(s, e)| row.line >= s.line && row.line <= e.line);
                             let body: gpui::AnyElement = match (!row.plan.revealed)
                                 .then(|| parse_image_line_multi(src_line))
                                 .flatten()
                             {
                                 Some(images) => self.image_strip(&images, row.line, cx),
+                                None if use_rich => render_rich_inline_row(
+                                    row,
+                                    src_line,
+                                    f32::from(style.base_font_size_px),
+                                    &colors,
+                                    theme.ui.error,
+                                    &footnote_numbers,
+                                    window,
+                                    cx,
+                                ),
                                 None => {
                                     live_line(pi, &mut paints, &entity, &colors).into_any_element()
                                 }
@@ -10014,8 +10702,75 @@ impl Render for LiveMarkdownView {
                         top_right = top_right.child(wrap_btn).child(lines_btn);
                     }
                     card = card.child(top_right.child(copy_btn).into_any_element());
-                    // 图模式回退源码时的 footer：失败给出原因 / 渲染中给出
-                    // 呼吸提示。源码 tab（编辑态）不打扰，保持纯净。
+                    // Mermaid 源码 tab（编辑态）下方实时渲染预览（对齐 Winc raw_with_preview）。
+                    if is_mermaid && showing_code {
+                        match &mm_body {
+                            Some(MermaidBody::Image { image, pending }) => {
+                                let (nat_w, nat_h) = image.natural_size();
+                                let (dw, dh) = match zoom {
+                                    Some(z) => zoomed_size((nat_w, nat_h), z),
+                                    None if wide => match self.mermaid_viewport_w(block_id) {
+                                        Some(vp) => image.fit_width(vp),
+                                        None => image.display_size(),
+                                    },
+                                    None => image.display_size(),
+                                };
+                                let img = gpui::img(image.image().clone())
+                                    .w(px(dw))
+                                    .h(px(dh))
+                                    .flex_shrink_0()
+                                    .object_fit(gpui::ObjectFit::Contain);
+                                let fig = if *pending {
+                                    img.with_animation(
+                                        ("live-mm-edit-pulse", block_id),
+                                        Animation::new(Duration::from_millis(1600))
+                                            .repeat()
+                                            .with_easing(gpui::pulsating_between(0.45, 1.0)),
+                                        |el, delta| el.opacity(delta),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    img.into_any_element()
+                                };
+                                card = card.child(
+                                    div()
+                                        .id(("live-mermaid-live-preview", block_id))
+                                        .debug_selector(|| "live-mermaid-live-preview".into())
+                                        .w_full()
+                                        .border_t_1()
+                                        .border_color(colors.code_border)
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .overflow_x_scroll()
+                                        .restrict_scroll_to_axis()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .min_w(px(dw))
+                                                .justify_center()
+                                                .child(fig),
+                                        ),
+                                );
+                            }
+                            Some(MermaidBody::Source { error: Some(msg) }) => {
+                                card = card.child(
+                                    div()
+                                        .id(("live-mermaid-live-error", block_id))
+                                        .w_full()
+                                        .border_t_1()
+                                        .border_color(colors.code_border)
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.ui.error)
+                                        .child(msg.clone()),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    // 图模式回退源码时的 footer：失败给出原因 / 渲染中给出呼吸提示。
                     if is_mermaid && !showing_code && !show_image {
                         let (label, pending) = match &mm_body {
                             Some(MermaidBody::Source { error: Some(msg) }) => (msg.clone(), false),
@@ -10081,16 +10836,82 @@ impl Render for LiveMarkdownView {
                     let is_last = last_block_line == last_line;
                     let revealed = idxs.iter().any(|pi| rows[*pi].plan.revealed);
                     if revealed {
-                        // 源码态：整块逐行 LiveLine（等宽弱化），光标行带 caret。
-                        let mut src = div().w_full().flex_shrink_0().flex().flex_col();
+                        // 源码态：上方代码卡片编辑源码 + 下方实时 HTML 预览（对齐 Winc / Group::Math）。
+                        let mut group_el = div().w_full().flex_shrink_0().flex().flex_col();
+                        let mut card = div()
+                            .id(("live-html-source", first_line))
+                            .debug_selector(|| "live-html-source".into())
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(8.0))
+                            .overflow_hidden();
+                        card.style().refine(&style.code_block);
+                        let mut src = div()
+                            .id(("live-html-src-inner", first_line))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .whitespace_nowrap();
                         for &pi in idxs {
                             if rows[pi].line == cursor.line {
                                 caret_el_ix = Some(row_els.len());
                             }
                             src = src.child(live_line(pi, &mut paints, &entity, &colors));
                         }
+                        card = card.child(src);
+                        group_el = group_el.child(card);
+
+                        let src_lines: Vec<&str> = idxs
+                            .iter()
+                            .map(|pi| self.buffer.line(rows[*pi].line).unwrap_or(""))
+                            .collect();
+                        let src_text = src_lines.join("\n");
+                        let doc = html::parse(&src_text);
+                        if !doc.blocks.is_empty() {
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            src_text.hash(&mut hasher);
+                            let doc_hash = hasher.finish();
+                            let mut next_id = 0usize;
+                            let content = self.render_html_blocks(
+                                &doc.blocks,
+                                first_line,
+                                last_block_line,
+                                doc_hash,
+                                &style,
+                                &colors,
+                                cx,
+                                &mut next_id,
+                            );
+                            let preview_wrap = div()
+                                .id(("live-html-preview", first_line))
+                                .debug_selector(|| "live-html-preview".into())
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .mt_2()
+                                .text_size(px(15.))
+                                .line_height(style.paragraph_line_height_value())
+                                .text_color(colors.text)
+                                .child(content)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                        if e.modifiers.platform {
+                                            return;
+                                        }
+                                        window.focus(&this.focus, cx);
+                                        this.edit_no_scroll(cx, |m| m.move_to(first_line, 0, false));
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                );
+                            group_el = group_el.child(preview_wrap);
+                        }
                         self.row_targets.push((first_line, last_block_line));
-                        row_els.push(src.into_any_element());
+                        row_els.push(group_el.into_any_element());
                     } else {
                         let src_lines: Vec<&str> = idxs
                             .iter()
@@ -10493,6 +11314,12 @@ impl Render for LiveMarkdownView {
                             continue;
                         }
                         // 纯图片行（一张或多张）渲染成图片；含文字的行走文本。
+                        let use_rich = has_rich_inline_runs(&rows[*pi].plan)
+                            && rows[*pi].line != cursor.line
+                            && !find_marks.contains_key(&rows[*pi].line)
+                            && !selection.is_some_and(|(s, e)| {
+                                rows[*pi].line >= s.line && rows[*pi].line <= e.line
+                            });
                         match (!rows[*pi].plan.revealed)
                             .then(|| parse_image_line_multi(src))
                             .flatten()
@@ -10500,6 +11327,18 @@ impl Render for LiveMarkdownView {
                             // 徽章式一行多图横排；单图也走这条路。
                             Some(images) => {
                                 d = d.child(self.image_strip(&images, rows[*pi].line, cx))
+                            }
+                            None if use_rich => {
+                                d = d.child(render_rich_inline_row(
+                                    &rows[*pi],
+                                    src,
+                                    f32::from(style.base_font_size_px),
+                                    &colors,
+                                    theme.ui.error,
+                                    &footnote_numbers,
+                                    window,
+                                    cx,
+                                ))
                             }
                             None => d = d.child(live_line(*pi, &mut paints, &entity, &colors)),
                         }
@@ -10589,12 +11428,28 @@ impl Render for LiveMarkdownView {
                     }
                     for pi in idxs {
                         let src = self.buffer.line(rows[*pi].line).unwrap_or("");
+                        let use_rich = has_rich_inline_runs(&rows[*pi].plan)
+                            && rows[*pi].line != cursor.line
+                            && !find_marks.contains_key(&rows[*pi].line)
+                            && !selection.is_some_and(|(s, e)| {
+                                rows[*pi].line >= s.line && rows[*pi].line <= e.line
+                            });
                         // 引用里的独占图片行同样渲染成卡片（预览同款）。
                         let el: gpui::AnyElement = match (!rows[*pi].plan.revealed)
                             .then(|| parse_image_line_multi(src))
                             .flatten()
                         {
                             Some(images) => self.image_strip(&images, rows[*pi].line, cx),
+                            None if use_rich => render_rich_inline_row(
+                                &rows[*pi],
+                                src,
+                                f32::from(style.base_font_size_px),
+                                &colors,
+                                theme.ui.error,
+                                &footnote_numbers,
+                                window,
+                                cx,
+                            ),
                             None => {
                                 live_line(*pi, &mut paints, &entity, &colors).into_any_element()
                             }
@@ -11732,6 +12587,7 @@ impl Render for LiveMarkdownView {
         self.h_scroll.end_frame(&geometry.wide_anchors);
         // 「全宽」状态按块首行记账，行号会随编辑漂移 —— 收帧时裁到仍存在的块。
         self.prune_wide_blocks();
+        self.prune_folded_headings();
 
         let focus_active_el_ix = if self.focus_mode { caret_el_ix } else { None };
 
@@ -19824,5 +20680,49 @@ mod vim_markdown_tests {
             "Zabc\n",
             "关闭 vim 后应恢复普通文本输入"
         );
+    }
+
+    #[test]
+    fn heading_fold_ranges_and_hidden_interval_merging() {
+        let doc = "# H1\nbody 1\n## H2\nbody 2\n# Next H1\ntail";
+        let buf = crate::editor::markdown_live::buffer::LiveBuffer::new(doc);
+        let rows: Vec<Rc<PlannedRow>> = crate::editor::markdown_live::reveal::plan_document(
+            buf.lines(),
+            crate::editor::markdown_live::reveal::Reveal::default(),
+        )
+        .into_iter()
+        .map(Rc::new)
+        .collect();
+        let ranges = heading_fold_ranges(&rows);
+        assert_eq!(ranges.get(&0), Some(&4));
+        assert_eq!(ranges.get(&2), Some(&4));
+        assert_eq!(ranges.get(&4), Some(&6));
+
+        let mut folded = HashSet::new();
+        folded.insert(0);
+        folded.insert(2);
+        let hidden = folded_hidden_ranges(&ranges, &folded);
+        assert_eq!(hidden, vec![(1, 4)]);
+        assert!(!is_line_folded(&hidden, 0));
+        assert!(is_line_folded(&hidden, 1));
+        assert!(is_line_folded(&hidden, 2));
+        assert!(is_line_folded(&hidden, 3));
+        assert!(!is_line_folded(&hidden, 4));
+    }
+
+    #[test]
+    fn rich_inline_detection_flags_math_sup_sub_emoji_footnote() {
+        let mut st = crate::editor::markdown_live::block::DocState::default();
+        let mut check = |line: &str, revealed: bool| {
+            let block = crate::editor::markdown_live::block::classify(line, &mut st);
+            let plan = crate::editor::markdown_live::layout::plan(line, &block, None, revealed);
+            has_rich_inline_runs(&plan)
+        };
+        assert!(check("Euler $e^{i\\pi}+1=0$ formula", false));
+        assert!(!check("Euler $e^{i\\pi}+1=0$ formula", true));
+        assert!(check("Water H~2~O and x^2^", false));
+        assert!(check("Ship it :rocket:", false));
+        assert!(check("Ref[^1] here", false));
+        assert!(!check("Plain **bold** and *italic* text", false));
     }
 }

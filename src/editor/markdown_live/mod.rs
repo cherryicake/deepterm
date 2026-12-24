@@ -26,6 +26,7 @@ pub mod links;
 pub mod math;
 pub mod math_layout;
 pub mod mermaid;
+pub mod mermaid_winc;
 pub mod model;
 pub mod paste;
 pub mod reveal;

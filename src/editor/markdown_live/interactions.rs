@@ -176,6 +176,10 @@ pub fn on_enter_block(model: &mut EditorModel, line_text: &str, block: Option<&B
 /// Insert a closing fence below an opener and move the caret into the blank
 /// line between them. Only fires when the caret sits at the end of the
 /// opener (editing mid-line keeps the ordinary split).
+///
+/// If a matching closing fence is already right below an empty body line
+/// (e.g. from typing the 3rd backtick/tilde auto-close), simply step into
+/// that body line instead of duplicating the closing fence.
 fn enter_fence(model: &mut EditorModel, line_text: &str) {
     let cur = model.cursor();
     let len = line_text.chars().count();
@@ -194,10 +198,121 @@ fn enter_fence(model: &mut EditorModel, line_text: &str) {
         .take_while(|c| matches!(c, ' ' | '\t'))
         .collect();
     let fence = ch.to_string().repeat(run);
+    let is_matching_close = |l: &str| {
+        let t = l.trim();
+        t.len() >= run && t.chars().all(|c| c == ch)
+    };
+    if let Some(next1) = model.line(cur.line + 1)
+        && next1.trim().is_empty()
+        && model.line(cur.line + 2).is_some_and(is_matching_close)
+    {
+        let target_col = next1.chars().count();
+        model.move_to(cur.line + 1, target_col, false);
+        return;
+    }
     model.newline();
     let body_line = model.cursor().line;
     model.insert(&format!("\n{indent}{fence}"));
     model.move_to(body_line, indent.chars().count(), false);
+}
+
+/// Auto-close a fenced code block immediately when typing the 3rd `` ` `` or
+/// `~` at the end of a `<indent>`` ` / `<indent>~~` line (outside an existing
+/// fence). Keeps the caret at the end of the opening fence so the user can
+/// type a language identifier immediately.
+pub fn try_auto_close_fence_char(
+    model: &mut EditorModel,
+    ch: char,
+    in_fence: bool,
+) -> bool {
+    if in_fence || !matches!(ch, '`' | '~') || model.selection().is_some() {
+        return false;
+    }
+    let cur = model.cursor();
+    let Some(line_text) = model.line(cur.line).map(str::to_string) else {
+        return false;
+    };
+    if cur.col != line_text.chars().count() {
+        return false;
+    }
+    let indent_len = line_text
+        .chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .count();
+    let indent: String = line_text.chars().take(indent_len).collect();
+    let rest: String = line_text.chars().skip(indent_len).collect();
+    if rest.chars().count() != 2 || !rest.chars().all(|c| c == ch) {
+        return false;
+    }
+    let fence = ch.to_string().repeat(3);
+    model.insert(&format!("{ch}\n{indent}\n{indent}{fence}"));
+    model.move_to(cur.line, indent_len + 3, false);
+    true
+}
+
+/// Exit a fenced code block (Cmd+Enter): jump to the line after `close_line`,
+/// appending a new blank line if `close_line` is at the end of the document.
+pub fn exit_fence_block(model: &mut EditorModel, close_line: usize) {
+    let last_line = model.line_count().saturating_sub(1);
+    if close_line < last_line {
+        model.move_to(close_line + 1, 0, false);
+    } else {
+        let end_col = model
+            .line(close_line)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        model.move_to(close_line, end_col, false);
+        model.newline();
+    }
+}
+
+/// Protect fenced code block boundaries on Backspace at column 0 of the first
+/// code line (`open_line + 1`). If the block is completely empty (single blank
+/// body line), removes the whole empty block cleanly; otherwise consumes the
+/// keystroke without corrupting the opening fence.
+pub fn fence_protected_backspace(
+    model: &mut EditorModel,
+    open_line: usize,
+    close_line: Option<usize>,
+) -> bool {
+    if model.selection().is_some() {
+        return false;
+    }
+    let cur = model.cursor();
+    if cur.col != 0 || cur.line != open_line + 1 {
+        return false;
+    }
+    if let Some(close) = close_line
+        && close == open_line + 2
+        && model.line(cur.line).is_some_and(|l| l.trim().is_empty())
+    {
+        let close_len = model
+            .line(close)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        model.move_to(open_line, 0, false);
+        model.move_to(close, close_len, true);
+        model.delete_selection();
+        return true;
+    }
+    true
+}
+
+/// Protect the closing fence on Delete at the end of the last code line
+/// (`close_line - 1`). Returns true when the keystroke should be consumed.
+pub fn fence_protected_delete(model: &EditorModel, close_line: usize) -> bool {
+    if model.selection().is_some() || close_line == 0 {
+        return false;
+    }
+    let cur = model.cursor();
+    if cur.line + 1 != close_line {
+        return false;
+    }
+    let line_len = model
+        .line(cur.line)
+        .map(|l| l.chars().count())
+        .unwrap_or(0);
+    cur.col >= line_len
 }
 
 /// Handle Tab / Shift+Tab. List items indent/outdent by `tab_size` spaces
@@ -230,6 +345,131 @@ pub fn on_tab(model: &mut EditorModel, line_text: &str, outdent: bool, tab_size:
         model.insert(&pad);
         model.move_to(line, col + n, false);
     }
+}
+
+/// Chinese/CJK Markdown input shortcuts (Winc parity):
+/// - Full-width `＃` (1..=6) + Space (` ` or `　`) at line start -> `# `..`###### `
+/// - Full-width `》` + Space at line start -> `> `
+/// - Full-width `·` (Chinese backtick key) typed 3rd time at EOL -> auto-closed ```` ``` ```` fence
+pub fn try_cjk_markdown_shortcut(model: &mut EditorModel, ch: char, in_fence: bool) -> bool {
+    if in_fence || model.selection().is_some() {
+        return false;
+    }
+    let cur = model.cursor();
+    let Some(line_text) = model.line(cur.line).map(str::to_string) else {
+        return false;
+    };
+    let line_chars: Vec<char> = line_text.chars().collect();
+    let col = cur.col.min(line_chars.len());
+    let indent_len = line_chars
+        .iter()
+        .take_while(|&&c| c == ' ')
+        .take(3)
+        .count();
+    if col <= indent_len {
+        return false;
+    }
+    let before = &line_chars[indent_len..col];
+    // 1. `··` + `·` at EOL -> ```\n\n```
+    if ch == '·' && col == line_chars.len() && before == ['·', '·'] {
+        let indent: String = line_chars[..indent_len].iter().collect();
+        model.replace_range(
+            Pos::new(cur.line, indent_len),
+            Pos::new(cur.line, col),
+            &format!("```\n{indent}\n{indent}```"),
+        );
+        model.move_to(cur.line, indent_len + 3, false);
+        return true;
+    }
+    // 2. `＃`..`＃＃＃＃＃＃` or `》` + space -> `# `..`###### ` / `> `
+    if matches!(ch, ' ' | '　') {
+        if !before.is_empty() && before.len() <= 6 && before.iter().all(|&c| c == '＃') {
+            let hashes = format!("{} ", "#".repeat(before.len()));
+            model.replace_range(
+                Pos::new(cur.line, indent_len),
+                Pos::new(cur.line, col),
+                &hashes,
+            );
+            return true;
+        }
+        if before == ['》'] {
+            model.replace_range(
+                Pos::new(cur.line, indent_len),
+                Pos::new(cur.line, col),
+                "> ",
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Smart link shell unwrap on Backspace: when the caret sits right after the
+/// closing `)` of a Markdown link `[label](url)` (and not an image `![alt](url)`),
+/// unwrap `[label](url)` to `label` in one edit with the caret at the end of `label`.
+pub fn backspace_unwrap_link(model: &mut EditorModel) -> bool {
+    if model.selection().is_some() {
+        return false;
+    }
+    let cur = model.cursor();
+    let Some(line_text) = model.line(cur.line).map(str::to_string) else {
+        return false;
+    };
+    let chars: Vec<char> = line_text.chars().collect();
+    if cur.col == 0 || cur.col > chars.len() || chars[cur.col - 1] != ')' {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut open_paren = None;
+    for i in (0..cur.col).rev() {
+        match chars[i] {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_paren = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open_p) = open_paren else {
+        return false;
+    };
+    if open_p < 2 || chars[open_p - 1] != ']' {
+        return false;
+    }
+    let mut b_depth = 0usize;
+    let mut open_bracket = None;
+    for i in (0..open_p).rev() {
+        match chars[i] {
+            ']' => b_depth += 1,
+            '[' => {
+                b_depth -= 1;
+                if b_depth == 0 {
+                    open_bracket = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open_b) = open_bracket else {
+        return false;
+    };
+    if open_b > 0 && chars[open_b - 1] == '!' {
+        return false;
+    }
+    let label: String = chars[open_b + 1..open_p - 1].iter().collect();
+    let label_len = label.chars().count();
+    model.replace_range(
+        Pos::new(cur.line, open_b),
+        Pos::new(cur.line, cur.col),
+        &label,
+    );
+    model.move_to(cur.line, open_b + label_len, false);
+    true
 }
 
 /// Strip a list/quote marker when Backspace sits at the content start.
@@ -1103,5 +1343,92 @@ mod tests {
         assert_eq!(scroll_adjust(-10.0, 100.0, 20.0, 40.0), -10.0);
         assert_eq!(scroll_adjust(-50.0, 100.0, 20.0, 40.0), -20.0);
         assert_eq!(scroll_adjust(0.0, 100.0, 150.0, 170.0), -70.0);
+    }
+
+    #[test]
+    fn third_backtick_or_tilde_auto_closes_fence_and_enter_steps_in() {
+        let mut m = EditorModel::new("``");
+        m.move_to(0, 2, false);
+        assert!(try_auto_close_fence_char(&mut m, '`', false));
+        assert_eq!(m.text(), "```\n\n```");
+        assert_eq!(m.cursor(), Pos::new(0, 3));
+
+        // Typing language then pressing Enter steps into existing body line without duplicating fence.
+        m.insert("rust");
+        let opener = m.line(0).unwrap().to_string();
+        let block = Block::Fence {
+            open: true,
+            lang: Some(std::sync::Arc::from("rust")),
+        };
+        assert!(on_enter_block(&mut m, &opener, Some(&block)));
+        assert_eq!(m.text(), "```rust\n\n```");
+        assert_eq!(m.cursor(), Pos::new(1, 0));
+
+        // Inside an existing fence, typing the 3rd backtick does NOT auto-close.
+        let mut m2 = EditorModel::new("~~");
+        m2.move_to(0, 2, false);
+        assert!(!try_auto_close_fence_char(&mut m2, '~', true));
+        assert!(try_auto_close_fence_char(&mut m2, '~', false));
+        assert_eq!(m2.text(), "~~~\n\n~~~");
+    }
+
+    #[test]
+    fn fence_boundary_backspace_delete_and_exit() {
+        // Non-empty fence: Backspace at first code line col 0 is protected (no-op).
+        let mut m = EditorModel::new("```rs\nlet x = 1;\n```");
+        m.move_to(1, 0, false);
+        assert!(fence_protected_backspace(&mut m, 0, Some(2)));
+        assert_eq!(m.text(), "```rs\nlet x = 1;\n```");
+
+        // Delete at last code line EOL is protected.
+        m.move_to(1, "let x = 1;".len(), false);
+        assert!(fence_protected_delete(&m, 2));
+
+        // Cmd+Enter exits fence block (appending a line at EOF).
+        exit_fence_block(&mut m, 2);
+        assert_eq!(m.text(), "```rs\nlet x = 1;\n```\n");
+        assert_eq!(m.cursor(), Pos::new(3, 0));
+
+        // Empty fence: Backspace at body line removes the whole empty block cleanly.
+        let mut empty = EditorModel::new("```\n\n```");
+        empty.move_to(1, 0, false);
+        assert!(fence_protected_backspace(&mut empty, 0, Some(2)));
+        assert_eq!(empty.text(), "");
+    }
+
+    #[test]
+    fn cjk_markdown_shortcuts_convert_heading_quote_and_fence() {
+        let mut m = EditorModel::new("＃＃");
+        m.move_to(0, 2, false);
+        assert!(try_cjk_markdown_shortcut(&mut m, ' ', false));
+        assert_eq!(m.text(), "## ");
+        assert_eq!(m.cursor(), Pos::new(0, 3));
+
+        let mut q = EditorModel::new("》");
+        q.move_to(0, 1, false);
+        assert!(try_cjk_markdown_shortcut(&mut q, ' ', false));
+        assert_eq!(q.text(), "> ");
+
+        let mut f = EditorModel::new("··");
+        f.move_to(0, 2, false);
+        assert!(try_cjk_markdown_shortcut(&mut f, '·', false));
+        assert_eq!(f.text(), "```\n\n```");
+        assert_eq!(f.cursor(), Pos::new(0, 3));
+        assert!(!try_cjk_markdown_shortcut(&mut f, '·', true));
+    }
+
+    #[test]
+    fn backspace_unwraps_link_shell_but_not_image() {
+        let mut m = EditorModel::new("see [DeepTerm](https://example.com) now");
+        let end_col = "see [DeepTerm](https://example.com)".chars().count();
+        m.move_to(0, end_col, false);
+        assert!(backspace_unwrap_link(&mut m));
+        assert_eq!(m.text(), "see DeepTerm now");
+        assert_eq!(m.cursor(), Pos::new(0, "see DeepTerm".chars().count()));
+
+        let mut img = EditorModel::new("![pic](a.png)");
+        img.move_to(0, img.line(0).unwrap().chars().count(), false);
+        assert!(!backspace_unwrap_link(&mut img));
+        assert_eq!(img.text(), "![pic](a.png)");
     }
 }

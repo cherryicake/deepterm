@@ -354,45 +354,51 @@ pub(crate) fn render_to_image(
 ) -> Result<Arc<RenderedMermaid>, String> {
     use merman::{OperationControl, RenderOutput, RenderRequest, Renderer, SemanticParser};
 
-    // 非图文本：merman 在解析路径上会失败，错误文案对用户没意义
-    // （"No diagram type detected…"）。先探测让 footer 说人话；
-    // 探测通过后的失败才是真·渲染失败（保留原因）。
-    //
-    // 探测用**不带主题**的默认 parser：主题只影响出图样式，不影响图类型判定。
-    if merman::DetectorRegistry::pinned_mermaid_baseline()
-        .detect_type(source, &mut merman::SourcePresentationConfig::default())
-        .is_err()
-    {
-        return Err("未识别为 Mermaid 图，以源码展示".to_string());
-    }
+    // 优先使用 Winc 纯 Rust 矢量布局引擎（支持 flowchart/state/sequence/pie/
+    // class/er/mindmap/gitGraph/gantt，零 foreignObject、主题融合配色、正交折线与
+    // 窄栏自动折行）。Winc 暂不支持的图类型（如 quadrantChart/sankey/journey）
+    // 自动回退到 merman 0.11。
+    let svg = if let Some(winc_svg) = crate::editor::markdown_live::mermaid_winc::render_svg(
+        source,
+        colors.text,
+        colors.canvas,
+        colors.accent,
+        colors.is_dark,
+        740.0,
+        FONT_STACK,
+    ) {
+        winc_svg
+    } else {
+        // 非图文本：merman 在解析路径上会失败，错误文案对用户没意义
+        // （"No diagram type detected…"）。先探测让 footer 说人话；
+        // 探测通过后的失败才是真·渲染失败（保留原因）。
+        //
+        // 探测用**不带主题**的默认 parser：主题只影响出图样式，不影响图类型判定。
+        if merman::DetectorRegistry::pinned_mermaid_baseline()
+            .detect_type(source, &mut merman::SourcePresentationConfig::default())
+            .is_err()
+        {
+            return Err("未识别为 Mermaid 图，以源码展示".to_string());
+        }
 
-    let parser = SemanticParser::new().with_site_config(theme_config(colors));
-    let renderer = Renderer::new().with_semantic_parser(parser);
-    // **必须显式选 resvg-safe 管线。**
-    //
-    // `SvgRequest::default()` 的管线是 `Parity`：它保留 mermaid 原生的
-    // `<foreignObject>` HTML 标签，那是给浏览器/WebView 用的。而 gpui 用
-    // usvg 栅格化 SVG，usvg **不支持 foreignObject** —— 结果是所有标签文字
-    // 静默消失，只剩空框（布局、连线、配色都正常，看起来像「文字被吃了」）。
-    //
-    // `resvg_safe` 会把 HTML 标签降级成 `<text>`/`<tspan>` 并清掉其它
-    // usvg 不认的结构（非法数值属性、CSS 动画等）。
-    // 回归用例：`svg_has_real_text_not_foreign_object`。
-    let svg_request = merman::SvgRequest {
-        pipeline: Some(merman::svg::SvgPipeline::resvg_safe()),
-        ..Default::default()
+        let parser = SemanticParser::new().with_site_config(theme_config(colors));
+        let renderer = Renderer::new().with_semantic_parser(parser);
+        let svg_request = merman::SvgRequest {
+            pipeline: Some(merman::svg::SvgPipeline::resvg_safe()),
+            ..Default::default()
+        };
+        let output = renderer
+            .render(RenderRequest::svg(
+                source,
+                OperationControl::new(),
+                svg_request,
+            ))
+            .map_err(|e| format!("Mermaid 渲染失败：{e}"))?;
+        let RenderOutput::Svg(Some(svg)) = output else {
+            return Err("未识别为 Mermaid 图，以源码展示".to_string());
+        };
+        svg.svg().to_string()
     };
-    let output = renderer
-        .render(RenderRequest::svg(
-            source,
-            OperationControl::new(),
-            svg_request,
-        ))
-        .map_err(|e| format!("Mermaid 渲染失败：{e}"))?;
-    let RenderOutput::Svg(Some(svg)) = output else {
-        return Err("未识别为 Mermaid 图，以源码展示".to_string());
-    };
-    let svg = svg.svg().to_string();
 
     // usvg 校验 + 量尺寸（gpui 栅格化走同一 usvg 解析，这里等价于预检）。
     let bytes = svg.as_bytes();
