@@ -42,8 +42,12 @@ use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -53,7 +57,7 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::PCWSTR;
 
 /// 管道名前缀。完整名字是 `\\.\pipe\deepterm-<用户>-<会话>`。
@@ -360,55 +364,54 @@ impl Listener {
             }
         };
 
-        // SAFETY:句柄刚由 `CreateNamedPipeW` 创建，有效且未关闭。
-        //
-        // 管道带 `FILE_FLAG_OVERLAPPED`，所以 `ConnectNamedPipe` 会立刻
-        // 返回并留下 `ERROR_IO_PENDING`，必须等它真正完成。用一个本地
-        // 事件来等，等价于同步语义。
-        let connected = unsafe { ConnectNamedPipe(handle, None) };
-        if let Err(e) = connected {
-            let code = win32_code(&e);
-            if code == ERROR_IO_PENDING.0 {
-                // 已进入异步等待；用事件等它完成。
-                // SAFETY:参数都是常量/空指针，返回值是新建的事件句柄。
-                let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-                    .map_err(io::Error::from)?;
-                let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-                overlapped.hEvent = event;
-                // SAFETY:句柄有效；`overlapped` 与事件在调用期间存活。
-                let waited = unsafe {
-                    // `ConnectNamedPipe` 已经发出，这里只等完成。
-                    windows::Win32::System::IO::GetOverlappedResult(
-                        handle,
-                        &overlapped,
-                        &mut 0,
-                        true,
-                    )
-                };
-                // SAFETY:事件由本函数创建，尚未交出。
-                let _ = unsafe { CloseHandle(event) };
-                if let Err(e) = waited {
-                    let err = io::Error::from(e);
-                    // SAFETY:句柄有效，尚未交给 `Stream`。
-                    let _ = unsafe { DisconnectNamedPipe(handle) };
-                    let _ = unsafe { CloseHandle(handle) };
-                    return Err(err);
-                }
-            } else if code != ERROR_PIPE_CONNECTED.0 {
-                // `ERROR_PIPE_CONNECTED` 表示客户端在 `ConnectNamedPipe`
-                // 之前就已经连上来了——这是**成功**，不是失败。
-                //
-                // 这里必须比较裸 Win32 码：`io::Error::from(e)` 走的是
-                // `from_raw_os_error(HRESULT)`，`raw_os_error()` 得到的是
-                // `0x80070217` 而不是 `535`，直接比较会**永远不成立**。
-                // 后果是把一次成功连接当成失败 Disconnect + Close，客户端
-                // 只看到 EOF。
-                let err = io::Error::from(e);
-                // SAFETY:句柄有效，尚未交给 `Stream`。
-                let _ = unsafe { DisconnectNamedPipe(handle) };
+        // 管道带 `FILE_FLAG_OVERLAPPED`，必须在调用 `ConnectNamedPipe` 之前
+        // 构造并传入带有 manual-reset 事件的 `OVERLAPPED`，否则内核未绑定该
+        // 结构体，后续 `GetOverlappedResult` 会触发未定义行为或永久挂起。
+        // SAFETY: 参数均为常量/空指针，返回新建的事件句柄。
+        let event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(event) => event,
+            Err(e) => {
+                // SAFETY: 句柄有效，尚未交给 `Stream`。
                 let _ = unsafe { CloseHandle(handle) };
-                return Err(err);
+                return Err(io::Error::from(e));
             }
+        };
+        // SAFETY: `OVERLAPPED` 全零初始化合法。
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+
+        // SAFETY: 句柄刚由 `CreateNamedPipeW` 创建，有效且未关闭；`overlapped`
+        // 与 `event` 存活到下方的 `GetOverlappedResult` 返回。
+        let connected = unsafe { ConnectNamedPipe(handle, Some(&mut overlapped)) };
+        let wait_result = match connected {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let code = win32_code(&e);
+                if code == ERROR_IO_PENDING.0 {
+                    let mut transferred = 0u32;
+                    // SAFETY: `overlapped` 已通过 `ConnectNamedPipe` 注册给内核，
+                    // 且与 `event` 一起存活至本次同步等待返回。
+                    unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
+                        .map_err(io::Error::from)
+                } else if code == ERROR_PIPE_CONNECTED.0 {
+                    // `ERROR_PIPE_CONNECTED` 表示客户端在 `ConnectNamedPipe`
+                    // 之前就已经连上来了——这是**成功**，不是失败。
+                    // 必须比较裸 Win32 码：`io::Error::from(e)` 携带的是 HRESULT
+                    // (`0x80070217`) 而非 `535`。
+                    Ok(())
+                } else {
+                    Err(io::Error::from(e))
+                }
+            }
+        };
+        // SAFETY: 事件由本函数创建，且异步操作已完成或未挂起。
+        let _ = unsafe { CloseHandle(event) };
+
+        if let Err(err) = wait_result {
+            // SAFETY: 句柄有效，尚未交给 `Stream`。
+            let _ = unsafe { DisconnectNamedPipe(handle) };
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(err);
         }
 
         // 交接完成后立刻补上下一个，尽量缩短"没有实例"的窗口。
@@ -428,6 +431,28 @@ impl Listener {
     }
 }
 
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let handle = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle
+            && handle != INVALID_HANDLE_VALUE
+        {
+            // SAFETY: 该句柄由 `create_instance` 创建、从未交给 `Stream`。
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// 仅允许管道属主（当前用户）与 LocalSystem 访问的受保护 DACL。
+///
+/// `D:P` 阻断默认继承，`(A;;GA;;;OW)` 将完全控制权授予对象属主，
+/// `(A;;GA;;;SY)` 保留 SYSTEM 访问权限；同机其他普通用户无法打开该管道。
+const OWNER_ONLY_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)";
+
 /// 创建一个待连接的管道实例。
 ///
 /// **必须带 `FILE_FLAG_OVERLAPPED`**：同步模式下同一文件对象上的读与写会
@@ -436,7 +461,27 @@ impl Listener {
 /// 时才生效——只要有一边是同步模式，序列化就仍然存在。
 fn create_instance(path: &str) -> io::Result<HANDLE> {
     let name = wide(path);
-    // SAFETY:`name` 以 NUL 结尾且存活到调用结束；其余参数都是常量。
+    let sddl = wide(OWNER_ONLY_SDDL);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl` 以 NUL 结尾且存活至调用结束；成功时由系统分配 `sd`，
+    // 下面在 `CreateNamedPipeW` 返回后立刻用 `LocalFree` 释放。
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(io::Error::from)?;
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+
+    // SAFETY: `name` 以 NUL 结尾，`sa` 与其指向的 `sd` 存活至调用结束。
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -448,9 +493,13 @@ fn create_instance(path: &str) -> io::Result<HANDLE> {
             64 * 1024,
             64 * 1024,
             0,
-            None,
+            Some(&sa),
         )
     };
+    // SAFETY: `sd.0` 由 `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+    // 分配，且 `CreateNamedPipeW` 已返回，不再引用该描述符。
+    let _ = unsafe { LocalFree(HLOCAL(sd.0)) };
+
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }

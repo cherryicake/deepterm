@@ -151,6 +151,8 @@ pub struct TerminalHandle {
     /// 像素，而守护进程侧没有 viewer 时必须自己回答 `CSI 14 t` / `CSI 18 t` /
     /// `CSI 16 t` 这类查询。这里由 resize 输入更新，listener 共享同一份。
     geometry: Arc<Mutex<WindowSize>>,
+    /// 网格 resize 完成通知：供 `attach` 事件驱动等待，避免 2ms 轮询睡眠。
+    resize_notify: (Mutex<u64>, std::sync::Condvar),
 }
 
 /// 写入 PTY 的请求。
@@ -244,10 +246,18 @@ impl TerminalHandle {
     }
 
     /// 补发流控信用；欠着整屏重绘的挂接者会在这里被补上。
+    ///
+    /// 快路径（`Live` 或额度尚不足以重绘）直接累加额度，不争抢 `feed_gate`；
+    /// 真正需要 `paint()` 并切回 `Live` 时必须持有 `feed_gate`，防止与
+    /// `feed_output` 交错导致快照与切回 `Live` 之间的新输出永久丢失。
     pub fn grant_credit(&self, id: u64, bytes: u64) {
+        if self.hub.try_grant_credit_fast(id, bytes) {
+            return;
+        }
+        let _gate = self.lock_feed_gate();
         let term = self.term.clone();
         self.hub
-            .grant_credit(id, bytes, move || render_screen(&term, 0));
+            .grant_credit(id, 0, move || render_screen(&term, 0));
     }
 
     /// 把一块输出分发给所有挂接者。
@@ -355,6 +365,9 @@ impl TerminalHandle {
         if self.hub.is_empty() {
             return;
         }
+        // 持有 `feed_gate` 串行化整屏重绘与 `feed_output`，避免在渲染快照与
+        // 切回 `Live` 之间漏掉并发到达的新输出。
+        let _gate = self.lock_feed_gate();
         let term = self.term.clone();
         self.hub.repaint_all(move || render_screen(&term, 0));
     }
@@ -375,6 +388,36 @@ impl TerminalHandle {
             u16::try_from(grid.columns()).unwrap_or(u16::MAX),
             u16::try_from(grid.screen_lines()).unwrap_or(u16::MAX),
         )
+    }
+
+    /// 终端线程完成 `Term::resize` 后调用，唤醒正在 `attach` 等待尺寸生效的调用方。
+    pub fn notify_resized(&self) {
+        let (lock, cvar) = &self.resize_notify;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    /// 事件驱动地等待网格尺寸变为 `target`；在 `timeout` 内生效返回 `true`。
+    pub fn wait_for_size(&self, target: (u16, u16), timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, cvar) = &self.resize_notify;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.size() == target {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (g, result) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if result.timed_out() {
+                return self.size() == target;
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
@@ -459,9 +502,7 @@ impl TerminalHandle {
             );
             out.extend_from_slice(&replay.bytes);
             let cursor = term.grid().cursor.point;
-            out.extend_from_slice(
-                format!("\x1b[{};{}H", cursor.line.0.max(0) + 1, cursor.column.0 + 1).as_bytes(),
-            );
+            push_cursor_pos(&mut out, cursor.line.0.max(0) as usize + 1, cursor.column.0 + 1);
         }
         out
     }
@@ -893,20 +934,18 @@ fn render_screen_locked(term: &Term<ZedListenerShim>, history_rows: usize) -> Ve
     // 否则每行都会多挤一行出来。
     out.extend_from_slice(b"\x1b[?7l");
     for row in 0..rows {
-        out.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+        push_cursor_pos(&mut out, row + 1, 1);
         let line = &grid[alacritty_terminal::index::Line(row as i32)];
         push_line_text(&mut out, line, cols, false);
     }
 
     // ── ⑤ 光标、模式、标题 ─────────────────────────────────────────────
     let cursor = grid.cursor.point;
-    out.extend_from_slice(
-        format!("\x1b[{};{}H", cursor.line.0.max(0) + 1, cursor.column.0 + 1).as_bytes(),
-    );
-    out.extend_from_slice(encode_terminal_modes(mode).as_bytes());
+    push_cursor_pos(&mut out, cursor.line.0.max(0) as usize + 1, cursor.column.0 + 1);
+    encode_terminal_modes_into(&mut out, mode);
     // 光标形状与闪烁（DECSCUSR）：1/2 闪烁/稳定方块，3/4 下划线，5/6 竖线。
     let style = term.cursor_style();
-    let code = match (style.shape, style.blinking) {
+    let code: u8 = match (style.shape, style.blinking) {
         (alacritty_terminal::vte::ansi::CursorShape::Block, true) => 1,
         (alacritty_terminal::vte::ansi::CursorShape::Block, false) => 2,
         (alacritty_terminal::vte::ansi::CursorShape::Underline, true) => 3,
@@ -916,7 +955,9 @@ fn render_screen_locked(term: &Term<ZedListenerShim>, history_rows: usize) -> Ve
         (alacritty_terminal::vte::ansi::CursorShape::HollowBlock, _) => 2,
         (alacritty_terminal::vte::ansi::CursorShape::Hidden, _) => 2,
     };
-    out.extend_from_slice(format!("\x1b[{code} q").as_bytes());
+    out.extend_from_slice(b"\x1b[");
+    push_u8(&mut out, code);
+    out.extend_from_slice(b" q");
 
     out
 }
@@ -993,17 +1034,27 @@ fn push_line_text(
             sgr_into(out, &cell.fg, &cell.bg, cell.flags, underline);
             current = Some(style);
         }
-        let link = cell
-            .hyperlink()
-            .map(|link| (link.id().to_string(), link.uri().to_string()));
-        if link != current_link {
-            match &link {
+        // 先按 `&str` 借用比较，只在超链接实际变化时才分配与写出 OSC 8。
+        let link = cell.hyperlink();
+        let link_ref = link.as_ref().map(|l| (l.id(), l.uri()));
+        let current_ref = current_link
+            .as_ref()
+            .map(|(id, uri)| (id.as_str(), uri.as_str()));
+        if link_ref != current_ref {
+            match link_ref {
                 Some((id, uri)) => {
-                    out.extend_from_slice(format!("\x1b]8;id={id};{uri}\x1b\\").as_bytes());
+                    out.extend_from_slice(b"\x1b]8;id=");
+                    out.extend_from_slice(id.as_bytes());
+                    out.push(b';');
+                    out.extend_from_slice(uri.as_bytes());
+                    out.extend_from_slice(b"\x1b\\");
+                    current_link = Some((id.to_string(), uri.to_string()));
                 }
-                None => out.extend_from_slice(b"\x1b]8;;\x1b\\"),
+                None => {
+                    out.extend_from_slice(b"\x1b]8;;\x1b\\");
+                    current_link = None;
+                }
             }
-            current_link = link;
         }
         let mut buf = [0u8; 4];
         out.extend_from_slice(cell.c.encode_utf8(&mut buf).as_bytes());
@@ -1015,69 +1066,42 @@ fn push_line_text(
     out.extend_from_slice(b"\x1b[0m");
 }
 
-/// 把 VT 的终端模式编码成一组 `DECSET` / `DECRST` 序列。
+/// 把 VT 的终端模式直接编码进输出缓冲（零堆分配）。
 ///
-/// 只覆盖**会影响客户端如何解释后续输出与输入**的那些模式。键盘协议
-/// （kitty `CSI u`）不在此列：它属于输入编码，客户端有自己的状态机，
-/// 重放过来会与本地状态打架。
-fn encode_terminal_modes(mode: TermMode) -> String {
-    let mut out = String::new();
-    let set = |on: bool| if on { 'h' } else { 'l' };
+/// 只覆盖**会影响客户端如何解释后续输出与输入**的那些模式。
+fn encode_terminal_modes_into(out: &mut Vec<u8>, mode: TermMode) {
+    let push_dec = |out: &mut Vec<u8>, seq: &[u8], on: bool| {
+        out.extend_from_slice(seq);
+        out.push(if on { b'h' } else { b'l' });
+    };
 
     // 鼠标上报。程序开了它，滚轮/点击就该发给程序，客户端不该自己滚。
-    out.push_str(&format!(
-        "\x1b[?1000{}\x1b[?1002{}\x1b[?1003{}\x1b[?1006{}",
-        set(mode.contains(TermMode::MOUSE_REPORT_CLICK)),
-        set(mode.contains(TermMode::MOUSE_DRAG)),
-        set(mode.contains(TermMode::MOUSE_MOTION)),
-        set(mode.contains(TermMode::SGR_MOUSE)),
-    ));
+    push_dec(out, b"\x1b[?1000", mode.contains(TermMode::MOUSE_REPORT_CLICK));
+    push_dec(out, b"\x1b[?1002", mode.contains(TermMode::MOUSE_DRAG));
+    push_dec(out, b"\x1b[?1003", mode.contains(TermMode::MOUSE_MOTION));
+    push_dec(out, b"\x1b[?1006", mode.contains(TermMode::SGR_MOUSE));
 
-    // 括号粘贴：开了它，粘贴的文本要包在 `ESC[200~ … ESC[201~` 里。
-    out.push_str(&format!(
-        "\x1b[?2004{}",
-        set(mode.contains(TermMode::BRACKETED_PASTE))
-    ));
-
-    // 应用光标键：开了它，方向键要发 SS3（`ESC O A`）而非 CSI。
-    out.push_str(&format!(
-        "\x1b[?1{}",
-        set(mode.contains(TermMode::APP_CURSOR))
-    ));
-
-    // 焦点上报：nvim 靠它区分窗口焦点，不发的话切回来高亮不对。
-    out.push_str(&format!(
-        "\x1b[?1004{}",
-        set(mode.contains(TermMode::FOCUS_IN_OUT))
-    ));
+    // 括号粘贴、应用光标键、焦点上报。
+    push_dec(out, b"\x1b[?2004", mode.contains(TermMode::BRACKETED_PASTE));
+    push_dec(out, b"\x1b[?1", mode.contains(TermMode::APP_CURSOR));
+    push_dec(out, b"\x1b[?1004", mode.contains(TermMode::FOCUS_IN_OUT));
 
     // 应用小键盘、插入模式、原点模式、换行模式、备用屏滚轮、UTF-8 鼠标。
-    out.push_str(&format!(
-        "\x1b[?66{}\x1b[4{}\x1b[?6{}\x1b[20{}\x1b[?1007{}\x1b[?1005{}",
-        set(mode.contains(TermMode::APP_KEYPAD)),
-        set(mode.contains(TermMode::INSERT)),
-        set(mode.contains(TermMode::ORIGIN)),
-        set(mode.contains(TermMode::LINE_FEED_NEW_LINE)),
-        set(mode.contains(TermMode::ALTERNATE_SCROLL)),
-        set(mode.contains(TermMode::UTF8_MOUSE)),
-    ));
+    push_dec(out, b"\x1b[?66", mode.contains(TermMode::APP_KEYPAD));
+    push_dec(out, b"\x1b[4", mode.contains(TermMode::INSERT));
+    push_dec(out, b"\x1b[?6", mode.contains(TermMode::ORIGIN));
+    push_dec(out, b"\x1b[20", mode.contains(TermMode::LINE_FEED_NEW_LINE));
+    push_dec(out, b"\x1b[?1007", mode.contains(TermMode::ALTERNATE_SCROLL));
+    push_dec(out, b"\x1b[?1005", mode.contains(TermMode::UTF8_MOUSE));
 
-    // 显示光标（放在最后：画内容期间光标不该乱跳）。
-    out.push_str(&format!(
-        "\x1b[?25{}",
-        set(mode.contains(TermMode::SHOW_CURSOR))
-    ));
-
-    // 自动折行：画内容时强制关过，这里恢复程序的实际状态。
-    out.push_str(&format!(
-        "\x1b[?7{}",
-        set(mode.contains(TermMode::LINE_WRAP))
-    ));
+    // 显示光标、自动折行。
+    push_dec(out, b"\x1b[?25", mode.contains(TermMode::SHOW_CURSOR));
+    push_dec(out, b"\x1b[?7", mode.contains(TermMode::LINE_WRAP));
 
     // kitty 键盘协议：daemon 的 Term 开启了 `kitty_keyboard`，程序在里面
     // 切到 CSI u 时，GUI 重连后的本地 Term 仍停在默认的 legacy 模式，按键
     // 编码会与实际程序期待不一致。用 `CSI > flags u` 恢复协议栈顶模式。
-    let mut flags: u32 = 0;
+    let mut flags: u8 = 0;
     if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
         flags |= 1;
     }
@@ -1094,10 +1118,10 @@ fn encode_terminal_modes(mode: TermMode) -> String {
         flags |= 16;
     }
     if flags > 0 {
-        out.push_str(&format!("\x1b[>{flags}u"));
+        out.extend_from_slice(b"\x1b[>");
+        push_u8(out, flags);
+        out.push(b'u');
     }
-
-    out
 }
 
 /// 把一格的 SGR 直接写进输出缓冲，**不分配**。
@@ -1206,6 +1230,30 @@ fn push_u8(out: &mut Vec<u8>, value: u8) {
         out.push(b'0' + (value / 10) % 10);
     }
     out.push(b'0' + value % 10);
+}
+
+/// 十进制写一个 `usize`（栈缓冲，零堆分配）。
+fn push_usize(out: &mut Vec<u8>, mut value: usize) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
+/// 写入 `CSI row;col H` 光标定位序列（零堆分配）。
+fn push_cursor_pos(out: &mut Vec<u8>, row: usize, col: usize) {
+    out.extend_from_slice(b"\x1b[");
+    push_usize(out, row);
+    out.push(b';');
+    push_usize(out, col);
+    out.push(b'H');
 }
 
 fn push_named_sgr(
@@ -1380,6 +1428,7 @@ impl TerminalHandle {
             hub: Arc::new(super::pump::Hub::new()),
             feed_gate: Mutex::new(()),
             geometry,
+            resize_notify: (Mutex::new(0), std::sync::Condvar::new()),
             waker,
         }
     }
@@ -1474,6 +1523,7 @@ impl TerminalHandle {
                 cell_width: 9,
                 cell_height: 18,
             })),
+            resize_notify: (Mutex::new(0), std::sync::Condvar::new()),
         }
     }
 
@@ -2479,5 +2529,45 @@ mod tests {
             serde_json::from_slice::<TerminalMeta>(&frame.payload).expect("合法 JSON"),
             TerminalMeta::default()
         );
+    }
+
+    /// `wait_for_size` 必须由 `notify_resized` 立即唤醒，而不是等满超时。
+    #[test]
+    fn wait_for_size_wakes_immediately_on_notify_resized() {
+        let term = test_term(); // 20x4
+        let handle = Arc::new(TerminalHandle::new_for_tests("t1", term));
+        let worker = handle.clone();
+        let start = std::time::Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            {
+                let mut term = worker.term_probe();
+                term.resize(alacritty_terminal::term::test::TermSize::new(60, 12));
+            }
+            worker.notify_resized();
+        });
+        assert!(
+            handle.wait_for_size((60, 12), std::time::Duration::from_secs(2)),
+            "收到 notify_resized 后应立即返回 true"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(400),
+            "不应睡满超时，实际耗时 {:?}",
+            start.elapsed()
+        );
+        t.join().unwrap();
+    }
+
+    /// 零分配辅助函数 `push_usize` 与 `push_cursor_pos` 输出必须与 `format!` 完全一致。
+    #[test]
+    fn push_usize_and_cursor_pos_format_identically_to_std() {
+        for n in [0usize, 1, 9, 10, 42, 100, 999, 65535, usize::MAX] {
+            let mut out = Vec::new();
+            push_usize(&mut out, n);
+            assert_eq!(out, n.to_string().as_bytes());
+        }
+        let mut seq = Vec::new();
+        push_cursor_pos(&mut seq, 24, 80);
+        assert_eq!(seq, b"\x1b[24;80H");
     }
 }

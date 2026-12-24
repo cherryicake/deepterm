@@ -130,6 +130,8 @@ struct Route {
     /// channel 号才能登记路由，提前收到数据只能靠它自己缓冲（有上限，
     /// 超限就得丢，丢了就要重新对齐）。
     held: Vec<Frame>,
+    /// `held` 中已攒的 payload 字节数，用于按 [`MAX_PENDING`] 封顶。
+    held_bytes: usize,
     /// 是否还在压着。
     paused: bool,
     /// 开闸用的全局唯一票据。
@@ -139,6 +141,24 @@ struct Route {
     /// 1，按它匹配就会把别人的数据流一起开闸（或者反过来，自己的没开）。
     /// 这类错配的结果是"某个窗口的终端永久收不到数据"。
     ticket: u64,
+}
+
+impl Route {
+    /// 暂停期间按字节上限压入一帧；超限时整段清空，避免截断转义序列或无界涨内存。
+    fn push_held(&mut self, frame: Frame) {
+        let len = frame.payload.len();
+        if self.held_bytes + len <= MAX_PENDING {
+            self.held_bytes += len;
+            self.held.push(frame);
+        } else {
+            log::warn!(
+                "channel {} 暂停期间积压超过 {MAX_PENDING} 字节，丢弃整段等待重绘",
+                self.local_channel
+            );
+            self.held.clear();
+            self.held_bytes = 0;
+        }
+    }
 }
 
 /// 全局唯一的开闸票据。
@@ -168,15 +188,12 @@ struct RouteTable {
     pending: std::collections::HashMap<u32, Pending>,
 }
 
-/// 单个 channel 最多攒多少字节。
+/// 单个 channel 在登记前或暂停期间最多攒多少字节。
 ///
-/// 正常情况这些数据毫秒内就会被认领，这个上限只防"holder 推了一个没人
-/// 要的 channel"把内存吃光。
-///
-/// **与 `client::MAX_PENDING`（256 KiB）不同值是有意的**，别"顺手统一"：
-/// 这里是 core→holder 的中转上限（一份快照动辄 200 KB，且 core 侧本来就
-/// 只是过手），那边是 GUI 侧上限，GUI 的内存压力与这里无关。
-const MAX_PENDING: usize = 8 * 1024 * 1024;
+/// 与 `client::MAX_PENDING`（16 MiB）对齐：最坏情况的 `attach_paint` 包含
+/// 2000 行回滚外加 8 MiB `KITTY_REPLAY_BUDGET` 图像重放，旧的 8 MiB 上限
+/// 会在高像素重放时把整段快照误判为超限并丢弃。
+const MAX_PENDING: usize = 16 * 1024 * 1024;
 
 /// core 见到的全部 holder。
 ///
@@ -217,6 +234,48 @@ fn snapshot_clients() -> Vec<Arc<HolderClient>> {
         .as_ref()
         .map(|set| set.clients.clone())
         .unwrap_or_default()
+}
+
+/// 当前活跃的 holder 连接数（只读快照，不触发扫描或重连）。
+pub fn active_holder_count() -> usize {
+    holders_guard()
+        .as_ref()
+        .map(|set| set.clients.iter().filter(|c| !c.is_closed()).count())
+        .unwrap_or(0)
+}
+
+/// core 当前已知的活跃 holder 终端地址数（只读快照，不触发 RPC）。
+pub fn tracked_terminal_count() -> usize {
+    holders_guard()
+        .as_ref()
+        .map(|set| set.by_address.values().filter(|c| !c.is_closed()).count())
+        .unwrap_or(0)
+}
+
+/// 清理已关闭的 holder 连接，并将指向旧连接的地址表重链到同 `(socket, instance)` 的存活连接。
+fn prune_closed_in_set(set: &mut HolderSet) {
+    set.clients.retain(|client| !client.is_closed());
+    let live: std::collections::HashMap<(PathBuf, String), Arc<HolderClient>> = set
+        .clients
+        .iter()
+        .map(|client| {
+            (
+                (client.info.socket.clone(), client.info.instance.clone()),
+                client.clone(),
+            )
+        })
+        .collect();
+    set.by_address.retain(|_, client| {
+        if !client.is_closed() {
+            return true;
+        }
+        if let Some(fresh) = live.get(&(client.info.socket.clone(), client.info.instance.clone())) {
+            *client = fresh.clone();
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn prune_closed() {
@@ -284,19 +343,7 @@ fn prune_closed() {
     let Some(set) = guard.as_mut() else {
         return;
     };
-    let live: std::collections::HashSet<(PathBuf, String)> = set
-        .clients
-        .iter()
-        .filter(|client| !client.is_closed())
-        .map(|client| (client.info.socket.clone(), client.info.instance.clone()))
-        .collect();
-    set.clients.retain(|client| {
-        !client.is_closed()
-            || live.contains(&(client.info.socket.clone(), client.info.instance.clone()))
-    });
-    set.by_address.retain(|_, client| {
-        live.contains(&(client.info.socket.clone(), client.info.instance.clone()))
-    });
+    prune_closed_in_set(set);
 }
 
 /// 接管运行时目录里所有还活着的 holder。
@@ -578,15 +625,50 @@ fn record_list(reply: &Value, holder: &Arc<HolderClient>) {
     }
 }
 
+/// 并发向多个活跃 holder 发送同一控制请求；单 holder 时直接当前线程执行，避免无谓建线程。
+fn query_live_holders(
+    clients: Vec<Arc<HolderClient>>,
+    request: Value,
+    timeout: Duration,
+) -> Vec<(Arc<HolderClient>, std::io::Result<Value>)> {
+    let live: Vec<Arc<HolderClient>> = clients
+        .into_iter()
+        .filter(|client| !client.is_closed())
+        .collect();
+    if live.len() <= 1 {
+        return live
+            .into_iter()
+            .map(|client| {
+                let res = client.call_timeout(request.clone(), timeout);
+                (client, res)
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = live
+            .into_iter()
+            .map(|client| {
+                let req = request.clone();
+                scope.spawn(move || {
+                    let res = client.call_timeout(req, timeout);
+                    (client, res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    })
+}
+
 /// 向所有 holder 查一遍终端地址。返回是否有 holder 答上。
 pub fn refresh_addresses() -> bool {
-    let clients = snapshot_clients();
     let mut answered = false;
-    for client in clients {
-        if client.is_closed() {
-            continue;
-        }
-        match client.call_timeout(json!({"op": "list"}), Duration::from_secs(3)) {
+    for (client, result) in
+        query_live_holders(snapshot_clients(), json!({"op": "list"}), Duration::from_secs(3))
+    {
+        match result {
             Ok(reply) if reply["ok"] == true => {
                 record_list(&reply, &client);
                 answered = true;
@@ -673,21 +755,30 @@ pub fn spawn(request: &Value) -> Option<HolderCall> {
 }
 
 fn allocate_address() -> String {
-    loop {
-        let id = {
-            let mut guard = holders_guard();
-            let set = guard.get_or_insert_with(HolderSet::default);
-            let id = set.next_address.max(1);
-            // `saturating_add`：`next_address` 可能被 `record_address` 推进到
-            // `u64::MAX`（地址来自 holder 上报）。这里再 `+1` 会溢出。
-            set.next_address = id.saturating_add(1);
-            id
-        };
+    prune_closed();
+    let mut guard = holders_guard();
+    let set = guard.get_or_insert_with(HolderSet::default);
+    allocate_address_in_set(set)
+}
+
+fn allocate_address_in_set(set: &mut HolderSet) -> String {
+    const MAX_PROBES: usize = 1024;
+    for _ in 0..MAX_PROBES {
+        let id = set.next_address.max(1);
+        // 回绕到 1 而不是 `saturating_add(1)`：若某 holder 上报了 `tffffffffffffffff`，
+        // `saturating_add` 会让 `next_address` 永远停在 `u64::MAX` 并在查重循环中死锁。
+        set.next_address = if id == u64::MAX { 1 } else { id + 1 };
         let address = format!("t{id:x}");
-        if holder_for_address(&address).is_none() {
+        let occupied = set
+            .by_address
+            .get(&address)
+            .is_some_and(|client| !client.is_closed());
+        if !occupied {
             return address;
         }
     }
+    // 极端碰撞兜底：退回随机十六进制后缀，保证必然终止。
+    format!("t{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
 }
 
 /// 合并所有 holder 的终端清单。
@@ -696,14 +787,12 @@ pub fn list_all() -> Option<Value> {
     if snapshot_clients().is_empty() && current_holder().is_none() {
         return None;
     }
-    let clients = snapshot_clients();
     let mut terminals = Vec::new();
     let mut answered = false;
-    for client in clients {
-        if client.is_closed() {
-            continue;
-        }
-        match client.call_timeout(json!({"op": "list"}), Duration::from_secs(5)) {
+    for (client, result) in
+        query_live_holders(snapshot_clients(), json!({"op": "list"}), Duration::from_secs(5))
+    {
+        match result {
             Ok(reply) if reply["ok"] == true => {
                 answered = true;
                 record_list(&reply, &client);
@@ -733,11 +822,10 @@ pub fn list_all() -> Option<Value> {
 /// 清扫所有 holder 里已结束的终端。
 pub fn reap_all() -> Vec<String> {
     let mut removed = Vec::new();
-    for client in snapshot_clients() {
-        if client.is_closed() {
-            continue;
-        }
-        match client.call_timeout(json!({"op": "reap"}), Duration::from_secs(5)) {
+    for (client, result) in
+        query_live_holders(snapshot_clients(), json!({"op": "reap"}), Duration::from_secs(5))
+    {
+        match result {
             Ok(reply) if reply["ok"] == true => {
                 if let Some(items) = reply.get("removed").and_then(Value::as_array) {
                     for item in items.iter().filter_map(Value::as_str) {
@@ -790,7 +878,7 @@ impl HolderClient {
         std::thread::Builder::new()
             .name("holder-reader".into())
             .spawn(move || {
-                let mut reader = read_stream;
+                let mut reader = std::io::BufReader::new(read_stream);
                 loop {
                     match super::protocol::read_frame(&mut reader) {
                         Ok(Some(frame)) => {
@@ -851,8 +939,8 @@ impl HolderClient {
                                 match table.routes.get_mut(&channel) {
                                     Some(route) if route.paused => {
                                         // 还没开闸（attach 的回复还在路上）：
-                                        // 攒着，等 `resume` 按序放行。
-                                        route.held.push(Frame::new(
+                                        // 按字节上限攒着，等 `resume` 按序放行。
+                                        route.push_held(Frame::new(
                                             route.local_channel,
                                             kind,
                                             payload,
@@ -937,7 +1025,22 @@ impl HolderClient {
                 .name("holder-writer".into())
                 .spawn(move || {
                     while let Ok(frame) = out_rx.recv_blocking() {
-                        if frame.write_to(&mut buf).is_err() {
+                        if frame.write_buffered(&mut buf).is_err() {
+                            break;
+                        }
+                        let mut failed = false;
+                        for _ in 0..63 {
+                            match out_rx.try_recv() {
+                                Ok(next) => {
+                                    if next.write_buffered(&mut buf).is_err() {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if failed || std::io::Write::flush(&mut buf).is_err() {
                             break;
                         }
                     }
@@ -1121,8 +1224,10 @@ impl HolderClient {
         // 两步之间把新帧塞进新路由的 held，或让更早的 pending 落到新帧后。
         let buffered = table.pending.remove(&holder_channel);
         let mut held = Vec::new();
+        let mut held_bytes = 0usize;
         if let Some(pending) = buffered {
             if paused {
+                held_bytes = pending.bytes;
                 held.extend(
                     pending
                         .frames
@@ -1145,6 +1250,7 @@ impl HolderClient {
                 tx,
                 local_channel,
                 held,
+                held_bytes,
                 paused,
                 ticket,
             },
@@ -1187,6 +1293,7 @@ impl HolderClient {
                 continue;
             }
             route.paused = false;
+            route.held_bytes = 0;
             let held = std::mem::take(&mut route.held);
             if held.is_empty() {
                 continue;
@@ -1347,5 +1454,89 @@ mod tests {
         assert!(!holder_is_current("sha256:another-build", false));
         assert!(!holder_is_current(super::super::identity::build_id(), true));
         assert!(holder_is_current(super::super::identity::build_id(), false));
+    }
+
+    /// `next_address` 触及 `u64::MAX` 且对应地址已占用时必须回绕，不能死循环。
+    #[test]
+    fn allocate_address_wraps_past_u64_max_without_spinning() {
+        let holder = Arc::new(HolderClient::for_tests());
+        let mut set = HolderSet {
+            clients: vec![holder.clone()],
+            by_address: std::collections::HashMap::from([
+                (format!("t{:x}", u64::MAX), holder),
+            ]),
+            next_address: u64::MAX,
+        };
+        let allocated = allocate_address_in_set(&mut set);
+        assert_eq!(allocated, "t1");
+        assert_eq!(set.next_address, 2);
+    }
+
+    /// `Route::push_held` 必须受 `MAX_PENDING`（16 MiB）封顶，超限时整段清空而不是无限涨内存。
+    #[test]
+    fn route_push_held_caps_bytes_at_max_pending() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut route = Route {
+            tx,
+            local_channel: 7,
+            held: Vec::new(),
+            held_bytes: 0,
+            paused: true,
+            ticket: 1,
+        };
+        assert_eq!(MAX_PENDING, 16 * 1024 * 1024);
+        route.push_held(Frame::data(7, vec![b'a'; 10 * 1024 * 1024]));
+        assert_eq!(route.held.len(), 1);
+        assert_eq!(route.held_bytes, 10 * 1024 * 1024);
+
+        // 再压入 7 MiB 超过 16 MiB 上限：整段清空，防止截断转义序列或 OOM。
+        route.push_held(Frame::data(7, vec![b'b'; 7 * 1024 * 1024]));
+        assert!(route.held.is_empty());
+        assert_eq!(route.held_bytes, 0);
+    }
+
+    /// 当存在同 `(socket, instance)` 的存活替换连接时，已关闭的旧连接必须被清出
+    /// `clients`，且 `by_address` 中指向旧连接的条目应重链到存活连接；无替换的
+    /// 已关闭连接及其地址条目则应彻底移除。
+    #[test]
+    fn prune_closed_in_set_drops_closed_duplicate_when_live_replacement_exists() {
+        let mut dead_dup = HolderClient::for_tests();
+        dead_dup.info.socket = PathBuf::from("/tmp/holder-a.sock");
+        dead_dup.info.instance = "inst-a".into();
+        dead_dup
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let dead_dup = Arc::new(dead_dup);
+
+        let mut live_dup = HolderClient::for_tests();
+        live_dup.info.socket = PathBuf::from("/tmp/holder-a.sock");
+        live_dup.info.instance = "inst-a".into();
+        let live_dup = Arc::new(live_dup);
+
+        let mut dead_orphan = HolderClient::for_tests();
+        dead_orphan.info.socket = PathBuf::from("/tmp/holder-b.sock");
+        dead_orphan.info.instance = "inst-b".into();
+        dead_orphan
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let dead_orphan = Arc::new(dead_orphan);
+
+        let mut set = HolderSet {
+            clients: vec![dead_dup.clone(), live_dup.clone(), dead_orphan.clone()],
+            by_address: std::collections::HashMap::from([
+                ("t1".into(), dead_dup),
+                ("t2".into(), dead_orphan),
+            ]),
+            next_address: 3,
+        };
+
+        prune_closed_in_set(&mut set);
+
+        assert_eq!(set.clients.len(), 1, "已关闭的重复连接与孤儿连接都必须被移除");
+        assert!(!set.clients[0].is_closed());
+        assert!(Arc::ptr_eq(&set.clients[0], &live_dup));
+        assert!(!set.by_address.contains_key("t2"));
+        let t1_holder = set.by_address.get("t1").expect("t1 应重链到存活替换连接");
+        assert!(Arc::ptr_eq(t1_holder, &live_dup));
     }
 }

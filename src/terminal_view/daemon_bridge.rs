@@ -29,6 +29,18 @@ use crate::terminal::Terminal;
 const RECONNECT_MIN: std::time::Duration = std::time::Duration::from_millis(300);
 const RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 单轮输出消费内攒够该字节数就提前归还一次流控信用（远小于守护进程 1 MiB 窗口），
+/// 其余小帧合并到本轮结束一次性归还，减少高频刷屏时的 Credit IPC 帧数。
+const CREDIT_COALESCE_BYTES: u64 = 64 * 1024;
+
+fn flush_credit(session: &Session, pending: &mut u64) {
+    if *pending > 0 {
+        let grant = (*pending).min(u32::MAX as u64) as u32;
+        session.credit(grant);
+        *pending -= grant as u64;
+    }
+}
+
 /// 把一个已挂接的会话接到终端实体上：开一条泵任务，把字节喂给 `Terminal`。
 ///
 /// 返回的句柄不需要保留——任务随实体一起被丢弃。但**调用方要负责在实体
@@ -68,6 +80,7 @@ pub(super) fn pump_into(
             //
             // herdr 用 `output_turn`（`terminal.rs:24`）做同一件事：攒够
             // 一个 6ms 的时间片就把控制权交还出去。
+            let mut turn_credit: u64 = 0;
             match incoming.recv().await {
                 Ok(first) => {
                     let deadline = std::time::Instant::now() + OUTPUT_TURN_BUDGET;
@@ -108,14 +121,13 @@ pub(super) fn pump_into(
                                     log::debug!("终端 {address} 的视图已销毁，停止挂接");
                                     break 'outer;
                                 }
-                                // 归还流控信用。
-                                //
-                                // 守护进程侧每个挂接者初始只有 1 MiB 额度，用尽之后
-                                // 新的输出会被**丢弃**（它不能让内存无限增长）。不发
-                                // 这条回执，额度只减不增——打开 nvim 加载文件这种
-                                // 输出量大的场景几秒就把额度耗光，之后界面再也不
-                                // 刷新，看起来就是"卡死"。
-                                current.credit(len.min(u32::MAX as usize) as u32);
+                                // 合并归还流控信用：守护进程侧每个挂接者初始只有 1 MiB 额度，
+                                // 攒够 64 KiB 立即回执，其余小帧在本轮结束时一次性归还，
+                                // 兼顾流控及时性与高频输出时的 IPC 帧数。
+                                turn_credit = turn_credit.saturating_add(len as u64);
+                                if turn_credit >= CREDIT_COALESCE_BYTES {
+                                    flush_credit(&current, &mut turn_credit);
+                                }
                             }
                             Kind::Meta => {
                                 // 守护进程报来的前台进程信息。挂接式终端没有
@@ -152,6 +164,7 @@ pub(super) fn pump_into(
             }
 
             if !stream_lost {
+                flush_credit(&current, &mut turn_credit);
                 // 时间片用完 / 队列已空：交还控制权，然后回到外层继续等数据。
                 //
                 // 正常的时间片结束**不能**落进下面的重连分支：那会让每个

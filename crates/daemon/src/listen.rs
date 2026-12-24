@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::connection::serve_connection;
+use super::connection::{ServeContext, serve_connection};
 use super::machines::Machines;
 use super::registry::Registry;
 
@@ -125,27 +125,7 @@ pub fn run_at(
     // 不再碰（可能属于父级，动它会破坏别的东西）。
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        if !dir.exists() {
-            // 先按 0700 建目录本身，再逐级补父目录：`create_dir_all` 没有
-            // "指定权限"参数，先建后 chmod 会留下一个按 umask 可写的窗口。
-            let created = std::fs::create_dir(&dir).or_else(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    // 父目录还不存在：退化成 create_dir_all，然后收紧自己这层。
-                    std::fs::create_dir_all(&dir).and_then(|()| {
-                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                    })
-                } else {
-                    Err(e)
-                }
-            });
-            created?;
-        }
-        // 已存在也校验：目录可能被别的进程按更宽的权限建过，或者是别人
-        // 预置的软链。校验失败必须中止——带着可读的 token 继续跑，等于
-        // 把该用户的所有终端交给同机其他用户。
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        super::verify_private_dir(&dir)?;
+        ensure_private_dir(&dir)?;
     }
     #[cfg(not(unix))]
     {
@@ -168,18 +148,16 @@ pub fn run_at(
         return Ok(());
     }
 
-    // 抢占 pid 文件，**必须在删 socket / bind 之前**。
+    // 抢占 pid 文件，**必须在删 socket / bind 之前**，且保持锁句柄存活至进程退出。
     //
-    // 上面那次 `connect` 探测有竞态：两个实例同时启动时都能探测失败，然后
-    // 先后 `remove_file` + `bind`，后者把前者的 socket 删掉，两个都活着、
-    // 客户端却在两边之间漂移。`create_new` 是原子的，谁先建到谁就是合法
-    // 监听者。
+    // Unix 上使用 `flock(LOCK_EX | LOCK_NB)` 原子仲裁，消除两个实例同时接管
+    // stale pid 文件时的竞态；同时保留对旧版无 flock 守护进程的存活检查。
     let pid_file = path.with_extension("pid");
     let pid = std::process::id().to_string();
-    if !claim_pid_file(&pid_file, &pid)? {
+    let Some(_pid_lock) = claim_pid_file(&pid_file, &pid)? else {
         log::warn!("{} 已被仍在运行的进程占用，本实例退出", pid_file.display());
         return Ok(());
-    }
+    };
 
     #[cfg(unix)]
     let _ = std::fs::remove_file(&path);
@@ -212,6 +190,15 @@ pub fn run_at(
     let registry = Arc::new(Registry::new());
     let shutdown = Arc::new(AtomicBool::new(false));
     let connections = Arc::new(AtomicUsize::new(0));
+    let serve_ctx = Arc::new(ServeContext {
+        registry: registry.clone(),
+        shutdown: shutdown.clone(),
+        backend,
+        machines,
+        socket_path: path.clone(),
+        identity,
+        connections: connections.clone(),
+    });
     let idle_since = std::sync::Mutex::new(std::time::Instant::now());
     let mut last_reap = std::time::Instant::now();
 
@@ -228,10 +215,11 @@ pub fn run_at(
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        // 收到 SIGTERM/SIGINT：走正常退出路径，把 socket 与 pid 文件清掉。
+        // 收到 SIGTERM/SIGINT：同步通知所有活跃连接并走正常退出路径，把 socket 与 pid 文件清掉。
         #[cfg(unix)]
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             log::info!("收到退出信号，守护进程准备退出");
+            shutdown.store(true, Ordering::SeqCst);
             break;
         }
 
@@ -247,25 +235,12 @@ pub fn run_at(
                 connections.fetch_add(1, Ordering::SeqCst);
                 *idle_since.lock().expect("idle") = std::time::Instant::now();
 
-                let registry = registry.clone();
-                let shutdown = shutdown.clone();
-                let socket_for_conn = path.clone();
-                let identity = identity.clone();
-                let machines = machines.clone();
-                let connections = connections.clone();
+                let ctx = serve_ctx.clone();
                 let counter = connections.clone();
                 std::thread::Builder::new()
                     .name("daemon-conn".into())
                     .spawn(move || {
-                        serve_connection(
-                            stream,
-                            registry,
-                            shutdown,
-                            backend,
-                            machines,
-                            socket_for_conn.clone(),
-                            identity,
-                        );
+                        serve_connection(stream, ctx);
                         counter.fetch_sub(1, Ordering::SeqCst);
                     })
                     .map_err(|e| {
@@ -347,11 +322,147 @@ pub fn run_at(
     Ok(())
 }
 
-/// 抢占 pid 文件，返回自己是否成为合法监听者。
+/// 安全创建并收紧 Unix 运行时目录为 `0700`，绝不跟随符号链接做 `chmod`。
 ///
-/// 用 `create_new` 而不是 `write`：两个实例同时启动时，这是唯一的原子
-/// 仲裁点。已存在时只有在**持有者已经不在**的情况下才接管，否则让位。
-fn claim_pid_file(pid_file: &std::path::Path, pid: &str) -> std::io::Result<bool> {
+/// 必须先校验非 symlink + 属主为当前 uid，再通过 `O_NOFOLLOW | O_DIRECTORY`
+/// 打开目录句柄并 `fchmod(fd, 0o700)`，消除 `/tmp/deepterm-<uid>` 上的 symlink
+/// 权限篡改与 TOCTOU 窗口。
+#[cfg(unix)]
+fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    if std::fs::symlink_metadata(dir).is_err() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match builder.create(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "目录路径包含 NUL 字节")
+    })?;
+    // SAFETY: `c_path` 以 NUL 结尾且存活至调用结束；`O_NOFOLLOW | O_DIRECTORY`
+    // 拒绝任何符号链接或非目录对象。
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} 不是安全的目录（软链或非目录）", dir.display()),
+            ));
+        }
+        return Err(err);
+    }
+
+    let result = (|| -> std::io::Result<()> {
+        // SAFETY: `libc::stat` 允许全零初始化。
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` 为刚打开的有效目录描述符，`stat` 是有效的可写缓冲区。
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `getuid` 无参数、无副作用。
+        let uid = unsafe { libc::getuid() };
+        if stat.st_uid != uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} 属于 uid {}，当前用户是 {}",
+                    dir.display(),
+                    stat.st_uid,
+                    uid
+                ),
+            ));
+        }
+        if (stat.st_mode as u32) & 0o077 != 0 {
+            // SAFETY: `fd` 已确认属于当前用户且为真实目录，`fchmod` 不会跟随符号链接。
+            if unsafe { libc::fchmod(fd, 0o700) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: `fd` 归本函数所有，只关闭一次。
+    unsafe { libc::close(fd) };
+    result?;
+
+    super::verify_private_dir(dir)
+}
+
+/// 持有 pid 文件锁的守卫；存活期间阻止第二个实例接管同一 socket。
+struct PidLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+/// 抢占 pid 文件，返回锁守卫；`Ok(None)` 表示已有活着的实例占有该地址。
+#[cfg(unix)]
+fn claim_pid_file(pid_file: &std::path::Path, pid: &str) -> std::io::Result<Option<PidLock>> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(pid_file)?;
+
+    // SAFETY: `file` 是有效打开的文件描述符；非阻塞排他锁用于跨进程原子仲裁。
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+
+    // 兼容未持 `flock` 的旧版守护进程：若文件里记录的 PID 仍活着且不是自己，让位。
+    let mut existing = String::new();
+    let _ = file.read_to_string(&mut existing);
+    let holder = existing.trim().parse::<u32>().ok();
+    if let Some(holder) = holder
+        && holder != std::process::id()
+        && process_is_alive(holder)
+    {
+        return Ok(None);
+    }
+
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(pid.as_bytes())?;
+    file.sync_all()?;
+    Ok(Some(PidLock { _file: file }))
+}
+
+#[cfg(not(unix))]
+fn claim_pid_file(pid_file: &std::path::Path, pid: &str) -> std::io::Result<Option<PidLock>> {
     use std::io::Write as _;
 
     match std::fs::OpenOptions::new()
@@ -362,7 +473,7 @@ fn claim_pid_file(pid_file: &std::path::Path, pid: &str) -> std::io::Result<bool
         Ok(mut file) => {
             file.write_all(pid.as_bytes())?;
             file.sync_all()?;
-            Ok(true)
+            Ok(Some(PidLock {}))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let holder = std::fs::read_to_string(pid_file)
@@ -370,10 +481,10 @@ fn claim_pid_file(pid_file: &std::path::Path, pid: &str) -> std::io::Result<bool
                 .and_then(|text| text.trim().parse::<u32>().ok());
             let stale = holder.is_none_or(|holder| !process_is_alive(holder));
             if !stale {
-                return Ok(false);
+                return Ok(None);
             }
             std::fs::write(pid_file, pid)?;
-            Ok(true)
+            Ok(Some(PidLock {}))
         }
         Err(e) => Err(e),
     }
@@ -445,5 +556,56 @@ mod tests {
             ACCEPT_POLL <= Duration::from_millis(500),
             "轮询间隔太长，关停响应会迟滞: {ACCEPT_POLL:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_rejects_symlink_without_chmodding_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "deepterm-private-dir-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let err = ensure_private_dir(&link).expect_err("软链运行时目录必须被拒绝");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "拒绝软链时绝不能修改软链目标目录的权限");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claim_pid_file_serializes_concurrent_holders_with_flock() {
+        let root = std::env::temp_dir().join(format!(
+            "deepterm-pid-lock-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("daemon.pid");
+
+        let first = claim_pid_file(&pid_file, "11111")
+            .unwrap()
+            .expect("首次抢占 pid 锁应成功");
+        let second = claim_pid_file(&pid_file, "22222").unwrap();
+        assert!(second.is_none(), "首个锁守卫仍持有时，第二次抢占必须返回 None");
+
+        drop(first);
+        let third = claim_pid_file(&pid_file, "22222")
+            .unwrap()
+            .expect("释放首个锁守卫后应允许重新抢占");
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap().trim(), "22222");
+        drop(third);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

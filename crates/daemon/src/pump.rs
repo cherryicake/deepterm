@@ -138,6 +138,25 @@ impl Hub {
         self.lock().is_empty()
     }
 
+    /// 快路径归还额度：若订阅者处于 `Live` 状态、或额度仍不足以触发重绘，
+    /// 直接累加额度并返回 `true`（调用方无需获取外层 `feed_gate`）；若需要
+    /// 立即重绘切回 `Live`，额度已记入并返回 `false`，由调用方在持有
+    /// `feed_gate` 后调用 [`Self::grant_credit`] 传入 `0` 完成重绘。
+    pub fn try_grant_credit_fast(&self, id: u64, bytes: u64) -> bool {
+        let mut sinks = self.lock();
+        let Some(sink) = sinks.iter_mut().find(|s| s.id == id) else {
+            return true;
+        };
+        sink.credit = sink.credit.saturating_add(bytes);
+        if sink.delivery != Delivery::NeedsPaint {
+            return true;
+        }
+        if sink.credit == 0 || sink.credit < sink.snapshot_len as u64 {
+            return true;
+        }
+        false
+    }
+
     /// 归还额度，并在攒够一帧快照时让欠着重绘的订阅者恢复。
     ///
     /// `paint` 是生成整屏快照的闭包——只在真的需要时才调用（它要遍历整个
@@ -165,21 +184,26 @@ impl Hub {
         drop(sinks);
         let snapshot = paint();
         let mut sinks = self.lock();
-        let Some(sink) = sinks.iter_mut().find(|s| s.id == id) else {
+        let Some(pos) = sinks.iter().position(|s| s.id == id) else {
             return;
         };
-        sink.snapshot_len = snapshot.len();
-        if sink.credit < snapshot.len() as u64 {
+        let snapshot_len = snapshot.len();
+        let sink = &mut sinks[pos];
+        sink.snapshot_len = snapshot_len;
+        if sink.credit < snapshot_len as u64 {
             // 还不够：保持 NeedsPaint，等下一次信用。
             return;
         }
-        sink.credit -= snapshot.len() as u64;
-        if sink
-            .tx
-            .try_send(Frame::data(sink.channel, snapshot))
-            .is_ok()
-        {
-            sink.delivery = Delivery::Live;
+        sink.credit -= snapshot_len as u64;
+        match sink.tx.try_send(Frame::data(sink.channel, snapshot)) {
+            Ok(()) => sink.delivery = Delivery::Live,
+            Err(async_channel::TrySendError::Full(_)) => {
+                // 队列瞬时满：退回本次扣除的额度并保持 NeedsPaint，不误删订阅者。
+                sink.credit = sink.credit.saturating_add(snapshot_len as u64);
+            }
+            Err(async_channel::TrySendError::Closed(_)) => {
+                sinks.remove(pos);
+            }
         }
     }
 
@@ -209,14 +233,16 @@ impl Hub {
                     continue;
                 }
                 sink.credit -= chunk.len() as u64;
-                if sink
-                    .tx
-                    .try_send(Frame::data(sink.channel, chunk.to_vec()))
-                    .is_ok()
-                {
-                    delivered = true;
-                } else {
-                    dropped.push(idx);
+                match sink.tx.try_send(Frame::data(sink.channel, chunk.to_vec())) {
+                    Ok(()) => delivered = true,
+                    Err(async_channel::TrySendError::Full(_)) => {
+                        // 通道瞬时背压：退回额度并切到 NeedsPaint，不误判为断连。
+                        sink.credit = sink.credit.saturating_add(chunk.len() as u64);
+                        sink.delivery = Delivery::NeedsPaint;
+                    }
+                    Err(async_channel::TrySendError::Closed(_)) => {
+                        dropped.push(idx);
+                    }
                 }
             }
             // 倒序删除，避免下标失效。
@@ -227,26 +253,44 @@ impl Hub {
         if need_paint {
             // 有一个订阅者已经欠快照了，趁这次机会补上。
             //
-            // 只补一次快照、按各自额度分别发——旧实现是每个订阅者各生成
-            // 一份快照，N 个观众就是 N 次整屏序列化。
-            let snapshot = paint();
+            // 只补一次快照、按各自额度分别发；最后一个符合条件的订阅者直接
+            // move 快照缓冲，单订阅者热路径免去整屏 Vec 拷贝。
+            let mut snapshot = Some(paint());
+            let snapshot_len = snapshot.as_ref().map_or(0, Vec::len);
             let mut sinks = self.lock();
-            for sink in sinks.iter_mut() {
+            let last_eligible = sinks
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, s)| s.delivery == Delivery::NeedsPaint && s.credit >= snapshot_len as u64)
+                .map(|(idx, _)| idx);
+            let mut dropped = Vec::new();
+            for (idx, sink) in sinks.iter_mut().enumerate() {
                 if sink.delivery != Delivery::NeedsPaint {
                     continue;
                 }
-                sink.snapshot_len = snapshot.len();
-                if sink.credit < snapshot.len() as u64 {
+                sink.snapshot_len = snapshot_len;
+                if sink.credit < snapshot_len as u64 {
                     continue;
                 }
-                sink.credit -= snapshot.len() as u64;
-                if sink
-                    .tx
-                    .try_send(Frame::data(sink.channel, snapshot.clone()))
-                    .is_ok()
-                {
-                    sink.delivery = Delivery::Live;
+                let payload = if Some(idx) == last_eligible {
+                    snapshot.take().unwrap_or_default()
+                } else {
+                    snapshot.as_ref().cloned().unwrap_or_default()
+                };
+                sink.credit -= snapshot_len as u64;
+                match sink.tx.try_send(Frame::data(sink.channel, payload)) {
+                    Ok(()) => sink.delivery = Delivery::Live,
+                    Err(async_channel::TrySendError::Full(_)) => {
+                        sink.credit = sink.credit.saturating_add(snapshot_len as u64);
+                    }
+                    Err(async_channel::TrySendError::Closed(_)) => {
+                        dropped.push(idx);
+                    }
                 }
+            }
+            for idx in dropped.into_iter().rev() {
+                sinks.remove(idx);
             }
         }
         delivered
@@ -265,12 +309,19 @@ impl Hub {
         if self.lock().is_empty() {
             return;
         }
-        let snapshot = paint();
+        let mut snapshot = Some(paint());
+        let snapshot_len = snapshot.as_ref().map_or(0, Vec::len);
         let mut sinks = self.lock();
+        let last_eligible = sinks
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, s)| s.credit >= snapshot_len as u64)
+            .map(|(idx, _)| idx);
         let mut dropped = Vec::new();
         for (idx, sink) in sinks.iter_mut().enumerate() {
-            sink.snapshot_len = snapshot.len();
-            if sink.credit < snapshot.len() as u64 {
+            sink.snapshot_len = snapshot_len;
+            if sink.credit < snapshot_len as u64 {
                 // 额度不够就跳过这次重绘，等客户端还信用。
                 //
                 // **不能**强行补额度：重绘本身就是一大段数据，客户端消化
@@ -278,15 +329,21 @@ impl Hub {
                 sink.delivery = Delivery::NeedsPaint;
                 continue;
             }
-            sink.credit -= snapshot.len() as u64;
-            if sink
-                .tx
-                .try_send(Frame::data(sink.channel, snapshot.clone()))
-                .is_ok()
-            {
-                sink.delivery = Delivery::Live;
+            let payload = if Some(idx) == last_eligible {
+                snapshot.take().unwrap_or_default()
             } else {
-                dropped.push(idx);
+                snapshot.as_ref().cloned().unwrap_or_default()
+            };
+            sink.credit -= snapshot_len as u64;
+            match sink.tx.try_send(Frame::data(sink.channel, payload)) {
+                Ok(()) => sink.delivery = Delivery::Live,
+                Err(async_channel::TrySendError::Full(_)) => {
+                    sink.credit = sink.credit.saturating_add(snapshot_len as u64);
+                    sink.delivery = Delivery::NeedsPaint;
+                }
+                Err(async_channel::TrySendError::Closed(_)) => {
+                    dropped.push(idx);
+                }
             }
         }
         for idx in dropped.into_iter().rev() {
@@ -305,10 +362,9 @@ impl Hub {
         let mut sinks = self.lock();
         let mut dropped = Vec::new();
         for (idx, sink) in sinks.iter_mut().enumerate() {
-            if sink
+            if let Err(async_channel::TrySendError::Closed(_)) = sink
                 .tx
                 .try_send(Frame::new(sink.channel, Kind::Meta, payload.to_vec()))
-                .is_err()
             {
                 dropped.push(idx);
             }
@@ -511,5 +567,31 @@ mod tests {
             INITIAL_CREDIT as usize > worst / 4,
             "初始额度 {INITIAL_CREDIT} 太小，容不下大窗口的一次重绘"
         );
+    }
+
+    /// 有界通道瞬时满时只能转入 `NeedsPaint`，绝不能把活着的订阅者误删。
+    #[test]
+    fn a_full_channel_marks_needs_paint_instead_of_dropping_subscriber() {
+        let hub = Hub::new();
+        let (tx, rx) = async_channel::bounded(1);
+        let id = hub.subscribe(1, tx);
+
+        // 先填满通道。
+        assert!(hub.broadcast(b"first", || unreachable!()));
+        // 第二次广播遇到 Full：不应删除订阅者，而应退回额度并转入 NeedsPaint。
+        assert!(!hub.broadcast(b"second", || unreachable!()));
+        assert!(!hub.is_empty(), "通道满不应删除活着的订阅者");
+        assert_eq!(hub.lock()[0].delivery, Delivery::NeedsPaint);
+        assert_eq!(hub.lock()[0].credit, INITIAL_CREDIT - 5);
+
+        // meta 遇到 Full 同样不能误删订阅者。
+        hub.meta(b"{}");
+        assert!(!hub.is_empty());
+
+        // 排空通道并补发信用后，整屏快照应能发出去并切回 Live。
+        assert_eq!(rx.try_recv().unwrap().payload, b"first");
+        hub.grant_credit(id, 5, || b"PAINT".to_vec());
+        assert_eq!(rx.try_recv().unwrap().payload, b"PAINT");
+        assert_eq!(hub.lock()[0].delivery, Delivery::Live);
     }
 }

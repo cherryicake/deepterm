@@ -278,26 +278,31 @@ impl Client {
         }
     }
 
-    /// pid 是否看着像 deepcore core（用于避免 PID 复用误杀）。
+    /// pid 是否看着像 deepcore core（用于避免 PID 复用误杀或误杀 `--holder`）。
     ///
-    /// 只依赖内核给出的进程路径；读取不到时保守返回 `false`，让调用方按
+    /// 只依赖内核给出的进程路径与参数；读取不到时保守返回 `false`，让调用方按
     /// 残留文件处理，而不是向一个无法确认身份的进程发信号。
     #[cfg(not(test))]
     fn is_core_process(pid: i32) -> bool {
         #[cfg(unix)]
-        let argv0 = vt::foreground_argv::foreground_argv(pid as u32)
-            .and_then(|argv| argv.into_iter().next());
+        {
+            let Some(argv) = vt::foreground_argv::foreground_argv(pid as u32) else {
+                return false;
+            };
+            argv_is_core_process(&argv)
+        }
         #[cfg(windows)]
-        let argv0 = windows_process_image(pid);
+        {
+            let Some(argv0) = windows_process_image(pid) else {
+                return false;
+            };
+            argv_is_core_process(&[argv0])
+        }
         #[cfg(not(any(unix, windows)))]
-        let argv0: Option<String> = None;
-
-        let Some(argv0) = argv0 else {
-            return false;
-        };
-        let base = argv0.rsplit(['/', '\\']).next().unwrap_or(&argv0);
-        let base = base.trim_start_matches('-');
-        base == DAEMON_BIN || base.eq_ignore_ascii_case("deepcore") || base.starts_with("deepcore-")
+        {
+            let _ = pid;
+            false
+        }
     }
 
     /// 只连已有的守护进程，不拉起。
@@ -471,11 +476,23 @@ impl Client {
                 .name("daemon-client-w".into())
                 .spawn(move || {
                     while let Ok(frame) = out_rx.recv_blocking() {
-                        if frame.write_to(&mut buf).is_err() {
+                        if frame.write_buffered(&mut buf).is_err() {
                             break;
                         }
-                        // 立刻刷出去：这些是按键/滚轮，延迟会直接影响手感。
-                        if buf.flush().is_err() {
+                        // 把队列里已经就绪的连续帧合并进同一次 flush，减少 syscall。
+                        let mut failed = false;
+                        for _ in 0..63 {
+                            match out_rx.try_recv() {
+                                Ok(next) => {
+                                    if next.write_buffered(&mut buf).is_err() {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if failed || buf.flush().is_err() {
                             break;
                         }
                     }
@@ -1001,6 +1018,20 @@ fn version_mismatch_error(daemon_protocol: u32) -> std::io::Error {
     )
 }
 
+/// 判断进程 argv 是否属于 `deepcore` core（显式排除持有 PTY 的 `--holder`）。
+#[cfg(any(test, unix, windows))]
+fn argv_is_core_process(argv: &[String]) -> bool {
+    let Some(argv0) = argv.first() else {
+        return false;
+    };
+    if super::holder::is_holder_invocation(argv) {
+        return false;
+    }
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
+    let base = base.trim_start_matches('-');
+    base == DAEMON_BIN || base.eq_ignore_ascii_case("deepcore") || base.starts_with("deepcore-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1298,5 +1329,20 @@ mod tests {
             protocol_from_hello_reply(&hello).expect("hello 里带着协议版本"),
             crate::protocol::PROTOCOL_VERSION
         );
+    }
+
+    /// `deepcore --holder` 持有用户 PTY，绝不能被 `is_core_process` 误判为 core 杀掉。
+    #[test]
+    fn holder_argv_is_not_classified_as_core_process() {
+        assert!(argv_is_core_process(&["/usr/local/bin/deepcore".into()]));
+        assert!(argv_is_core_process(&["deepcore".into()]));
+        assert!(!argv_is_core_process(&[
+            "/usr/local/bin/deepcore".into(),
+            crate::holder::HOLDER_FLAG.into(),
+            "--socket".into(),
+            "/tmp/holder.sock".into(),
+        ]));
+        assert!(!argv_is_core_process(&["/bin/zsh".into()]));
+        assert!(!argv_is_core_process(&[]));
     }
 }

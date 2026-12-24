@@ -242,15 +242,14 @@ impl Frame {
         Some((cols, rows, w, h))
     }
 
-    /// 写成一帧。帧头与负载分两次写：调用方通常持有 `BufWriter`，
-    /// 合并不了两次 `write_all` 的开销，但能少一次拷贝。
+    /// 写成一帧但不调用 `flush`：供批处理写线程把队列里连续多帧合并成一次系统调用。
     ///
     /// # Errors
     ///
     /// 负载超过 `u32::MAX` 时返回 `InvalidInput`：直接 `as u32` 会回绕成
     /// 一个很小、却很"合法"的长度，对面会在读完那一小段后把后续所有字节
     /// 都按错位的帧头解析——比明确失败糟得多。
-    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+    pub fn write_buffered(&self, w: &mut impl Write) -> io::Result<()> {
         let len = u32::try_from(self.payload.len()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -262,7 +261,12 @@ impl Frame {
         header[4] = self.kind as u8;
         header[5..9].copy_from_slice(&len.to_le_bytes());
         w.write_all(&header)?;
-        w.write_all(&self.payload)?;
+        w.write_all(&self.payload)
+    }
+
+    /// 写成一帧并立刻刷新。
+    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        self.write_buffered(w)?;
         w.flush()
     }
 }
@@ -451,5 +455,41 @@ mod tests {
         assert_eq!(Frame::decode_resize(&[]), None);
         assert_eq!(Frame::decode_resize(&[0u8; 7]), None);
         assert_eq!(Frame::decode_resize(&[0u8; 9]), None);
+    }
+
+    /// `write_buffered` 写入多帧时不应触发 `flush`，由批处理写线程统一刷一次。
+    #[test]
+    fn write_buffered_defers_flush_until_caller_flushes() {
+        struct CountingWriter {
+            buf: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut writer = CountingWriter {
+            buf: Vec::new(),
+            flushes: 0,
+        };
+        let f1 = Frame::data(1, b"first".to_vec());
+        let f2 = Frame::data(2, b"second".to_vec());
+        f1.write_buffered(&mut writer).unwrap();
+        f2.write_buffered(&mut writer).unwrap();
+        assert_eq!(writer.flushes, 0, "write_buffered 不得主动 flush");
+        writer.flush().unwrap();
+        assert_eq!(writer.flushes, 1);
+
+        let mut cursor = Cursor::new(writer.buf);
+        assert_eq!(read_frame(&mut cursor).unwrap().unwrap(), f1);
+        assert_eq!(read_frame(&mut cursor).unwrap().unwrap(), f2);
+        assert!(read_frame(&mut cursor).unwrap().is_none());
     }
 }

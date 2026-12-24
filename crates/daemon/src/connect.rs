@@ -48,7 +48,7 @@ pub fn run() -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("deepcore-connect-in".into())
         .spawn(move || {
-            let mut stdin = BufReader::new(std::io::stdin().lock());
+            let mut stdin = std::io::stdin().lock();
             if let Err(e) = forward_with_token(&mut stdin, &mut write_stream, &token) {
                 log::debug!("connect: stdin → core 结束: {e}");
             }

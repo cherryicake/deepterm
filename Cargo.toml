@@ -67,6 +67,7 @@ windows = { version = "0.52", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
 
 alacritty_terminal = "0.26"
@@ -320,6 +321,7 @@ windows = { version = "0.52", features = [
     # CreateNamedPipeW 的安全描述符指针在 Security 下。
     "Win32_System_IO",
     "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
 russh = { version = "0.61.1", default-features = false, features = [
     "flate2",

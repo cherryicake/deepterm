@@ -11,7 +11,7 @@
 //! 所以按 alacritty 自己的模型来：一个线程、一个 poller，读写与子进程
 //! 事件都在里面轮转。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -470,8 +470,8 @@ fn run_terminal(
     let mut next_meta_probe = std::time::Instant::now();
     let mut buf = vec![0u8; 64 * 1024];
     let mut events = Events::with_capacity(std::num::NonZeroUsize::new(4).expect("非零"));
-    // 待写入 PTY 的字节。见本函数文档：写不能阻塞读。
-    let mut pending_write: Vec<u8> = Vec::new();
+    // 待写入 PTY 的字节（双端队列，前端排空为 O(1)）。见本函数文档：写不能阻塞读。
+    let mut pending_write: VecDeque<u8> = VecDeque::new();
     // 连续多少轮一个字节都写不进去。用来退避轮询间隔（见
     // [`input_poll_timeout`]）。
     let mut write_stalls: u32 = 0;
@@ -553,7 +553,7 @@ fn run_terminal(
                     // 尽力写一次（见 `flush_pending_input`）。在这里同步写
                     // 就是旧的冻结根因：程序一时不读 stdin，写缓冲一满，
                     // 这条读线程就卡死，输出跟着停摆。
-                    pending_write.extend_from_slice(&bytes);
+                    pending_write.extend(bytes);
                     if pending_write.len() > MAX_PENDING_INPUT {
                         // 程序彻底不读（`yes` 卡住、TUI 卡在死循环之类）。
                         // 丢**最旧**的输入而不是输出：输出决定屏幕内容，
@@ -605,6 +605,7 @@ fn run_terminal(
                             ));
                         }
                         drop(_gate);
+                        handle.notify_resized();
                         // resize 之后必须整屏重画推给挂接者。
                         //
                         // reflow 会把每一行的折行位置都改掉；客户端虽然也
@@ -794,7 +795,7 @@ fn run_terminal(
         // 图像类应答不在其中（见 `DaemonReplySink`）：那必须由客户端回答。
         let pending_replies = replies.take();
         if !pending_replies.is_empty() {
-            pending_write.extend_from_slice(&pending_replies);
+            pending_write.extend(pending_replies);
             if let Err(e) = flush_pending_input(pty.writer(), &mut pending_write) {
                 log::debug!("终端 {} 的应答写失败，停止该终端: {e}", handle.address);
                 break 'outer;
@@ -932,7 +933,7 @@ fn resize_viewer(
     replies: &DaemonReplySink,
     kitty: &mut vt::kitty::scanner::KittyGraphicsScanner,
     size: alacritty_terminal::event::WindowSize,
-    pending_write: &mut Vec<u8>,
+    pending_write: &mut VecDeque<u8>,
 ) {
     let mark = replies.mark();
     kitty.set_geometry(vt::escape_scan::TermGeometry {
@@ -941,7 +942,7 @@ fn resize_viewer(
         cell_width: size.cell_width,
         cell_height: size.cell_height,
     });
-    pending_write.extend_from_slice(&replies.take_since(mark));
+    pending_write.extend(replies.take_since(mark));
 }
 
 /// 把 `Term` 事件监听器收集到的应答（DA1/DSR/OSC 颜色/尺寸查询等）写回
@@ -950,11 +951,11 @@ fn resize_viewer(
 fn drain_listener_replies(
     listener_rx: &std::sync::mpsc::Receiver<String>,
     delivered: bool,
-    pending_write: &mut Vec<u8>,
+    pending_write: &mut VecDeque<u8>,
 ) {
     while let Ok(reply) = listener_rx.try_recv() {
         if !delivered {
-            pending_write.extend_from_slice(reply.as_bytes());
+            pending_write.extend(reply.as_bytes().iter().copied());
         }
     }
 }
@@ -1060,22 +1061,24 @@ fn input_poll_timeout(idle: bool, stalls: u32) -> std::time::Duration {
 ///
 /// 关键性质：**它从不 sleep**。旧实现在这里 sleep 重试，把 PTY 读一起
 /// 卡死了（见 `run_terminal` 的文档）。
-fn flush_pending_input(w: &mut impl std::io::Write, pending: &mut Vec<u8>) -> std::io::Result<()> {
-    let mut written = 0;
-    while written < pending.len() {
-        match w.write(&pending[written..]) {
+fn flush_pending_input(
+    w: &mut impl std::io::Write,
+    pending: &mut VecDeque<u8>,
+) -> std::io::Result<()> {
+    while !pending.is_empty() {
+        let front = pending.as_slices().0;
+        if front.is_empty() {
+            break;
+        }
+        match w.write(front) {
             Ok(0) => break,
-            Ok(n) => written += n,
+            Ok(n) => {
+                pending.drain(..n);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) => {
-                pending.drain(..written);
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         }
-    }
-    if written > 0 {
-        pending.drain(..written);
     }
     Ok(())
 }
@@ -1146,7 +1149,7 @@ mod tests {
             }
         }
 
-        let mut pending = b"wheel-report".to_vec();
+        let mut pending = VecDeque::from(b"wheel-report".to_vec());
         let start = std::time::Instant::now();
         flush_pending_input(&mut Blocked, &mut pending).expect("WouldBlock 不算错误");
         assert!(
@@ -1155,7 +1158,8 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(
-            pending, b"wheel-report",
+            pending.iter().copied().collect::<Vec<u8>>(),
+            b"wheel-report",
             "写不进去的字节必须留着，等下一轮继续"
         );
     }
@@ -1182,9 +1186,28 @@ mod tests {
             }
         }
 
-        let mut pending = b"abcdef".to_vec();
+        let mut pending = VecDeque::from(b"abcdef".to_vec());
         flush_pending_input(&mut Short(3), &mut pending).expect("暂时写不进去不算错误");
-        assert_eq!(pending, b"def", "已经写出的前缀不能再发一次");
+        assert_eq!(
+            pending.iter().copied().collect::<Vec<u8>>(),
+            b"def",
+            "已经写出的前缀不能再发一次"
+        );
+    }
+
+    /// `VecDeque` 环形回绕（`as_slices().1` 非空）时必须按原序完整写出两段。
+    #[test]
+    fn flush_pending_input_drains_wrapped_vecdeque_in_order() {
+        let mut pending: VecDeque<u8> = VecDeque::with_capacity(8);
+        pending.extend(b"123456".iter().copied());
+        pending.drain(..4);
+        pending.extend(b"abcdef".iter().copied());
+        assert!(!pending.as_slices().1.is_empty(), "测试前置条件：队列需发生回绕");
+
+        let mut out = Vec::new();
+        flush_pending_input(&mut out, &mut pending).expect("应完整写出");
+        assert_eq!(out, b"56abcdef");
+        assert!(pending.is_empty());
     }
 
     /// 真正的写错误要吵出来：PTY 没了继续留着输入毫无意义。
@@ -1200,7 +1223,7 @@ mod tests {
             }
         }
 
-        let mut pending = b"x".to_vec();
+        let mut pending = VecDeque::from(b"x".to_vec());
         assert!(flush_pending_input(&mut Broken, &mut pending).is_err());
     }
 
@@ -1297,7 +1320,7 @@ mod tests {
     fn resize_hands_the_size_report_to_the_write_path() {
         let replies = DaemonReplySink::new();
         let mut scanner = test_scanner(&replies);
-        let mut pending = Vec::new();
+        let mut pending = VecDeque::new();
 
         // 第一次 resize：几何首次就位，`?2048` 置位中 → 一份带像素的上报。
         resize_viewer(
@@ -1311,7 +1334,8 @@ mod tests {
             },
             &mut pending,
         );
-        let first = String::from_utf8_lossy(&pending).into_owned();
+        let first_bytes: Vec<u8> = pending.iter().copied().collect();
+        let first = String::from_utf8_lossy(&first_bytes).into_owned();
         assert!(
             first.contains("\x1b[48;30;100;540;900t"),
             "几何就位时应上报 30x100 / 540x900，实际 {first:?}"
@@ -1331,7 +1355,8 @@ mod tests {
             },
             &mut pending,
         );
-        let text = String::from_utf8_lossy(&pending);
+        let text_bytes: Vec<u8> = pending.iter().copied().collect();
+        let text = String::from_utf8_lossy(&text_bytes);
         assert!(
             text.contains("\x1b[48;40;120;"),
             "resize 必须把网格 40x120 的尺寸上报交给回写通道，实际 {text:?}"
@@ -1485,15 +1510,16 @@ mod tests {
     /// 恰恰是那种场景下唯一想按的键。
     #[test]
     fn overflow_drops_the_oldest_input_not_the_newest() {
-        let mut pending: Vec<u8> = vec![b'a'; MAX_PENDING_INPUT];
+        let mut pending: VecDeque<u8> = VecDeque::from(vec![b'a'; MAX_PENDING_INPUT]);
         // 模拟 `run_terminal` 里的截断逻辑。
-        pending.extend_from_slice(b"CTRL-C");
+        pending.extend(b"CTRL-C".iter().copied());
         if pending.len() > MAX_PENDING_INPUT {
             let excess = pending.len() - MAX_PENDING_INPUT;
             pending.drain(..excess);
         }
+        let bytes: Vec<u8> = pending.iter().copied().collect();
         assert!(
-            pending.ends_with(b"CTRL-C"),
+            bytes.ends_with(b"CTRL-C"),
             "最新输入必须留下，否则用户按 Ctrl-C 也救不回来"
         );
     }

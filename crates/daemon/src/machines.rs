@@ -1645,7 +1645,10 @@ impl Machines {
         let attachment = RemoteAttachment {
             runtime: runtime.clone(),
             remote_address: remote_address.to_string(),
-            remote_channel: Arc::new(Mutex::new(remote_channel)),
+            bound: Arc::new(Mutex::new(Some(BoundChannel {
+                generation: line.generation,
+                channel: remote_channel,
+            }))),
             size: Arc::new(Mutex::new(size)),
             stop: Arc::new(AtomicBool::new(false)),
         };
@@ -1695,24 +1698,41 @@ fn localize_reply(runtime: &MachineRuntime, reply: &mut Value) {
     }
 }
 
+/// 远端通道号与其所属的 line 代际绑定。
+///
+/// 断线重连时 supervisor 会先发布 generation N+1 的新 line，随后 `RemoteAttachment::run`
+/// 才完成新 line 上的 `attach_once` 并获得新的 `channel`。两者必须原子绑定并在发送前
+/// 校验 `line.generation == bound.generation`，否则旧 channel 号会被误投到新 line 上
+/// 恰好同号的另一个终端。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundChannel {
+    generation: u64,
+    channel: u32,
+}
+
 /// 一个 app 连接对远端终端的订阅。可克隆给中继线程共享停止标志。
 #[derive(Clone)]
 pub struct RemoteAttachment {
     runtime: Arc<MachineRuntime>,
     remote_address: String,
-    remote_channel: Arc<Mutex<u32>>,
+    bound: Arc<Mutex<Option<BoundChannel>>>,
     size: Arc<Mutex<Option<(u16, u16)>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl RemoteAttachment {
     pub fn send(&self, kind: Kind, payload: Vec<u8>) {
-        let channel = *self
-            .remote_channel
+        let Some(bound) = *self
+            .bound
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(line) = self.runtime.current_line() {
-            let _ = line.client.send(Frame::new(channel, kind, payload));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return;
+        };
+        if let Some(line) = self.runtime.current_line()
+            && line.generation == bound.generation
+        {
+            let _ = line.client.send(Frame::new(bound.channel, kind, payload));
         }
     }
 
@@ -1726,13 +1746,17 @@ impl RemoteAttachment {
 
     pub fn detach(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let channel = *self
-            .remote_channel
+        let bound = self
+            .bound
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(line) = self.runtime.current_line() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(bound) = bound
+            && let Some(line) = self.runtime.current_line()
+            && line.generation == bound.generation
+        {
             let _ = line.client.call_timeout(
-                json!({"op": "detach", "channel": channel}),
+                json!({"op": "detach", "channel": bound.channel}),
                 Duration::from_secs(1),
             );
             // **必须注销本地的接收端。**
@@ -1741,7 +1765,7 @@ impl RemoteAttachment {
             // 而 detach 之后远端不再产帧，于是它永远等下去——每关一个远端
             // 标签就漏一条线程加一个 `Arc<RemoteAttachment>`，直到整台机器
             // 被移除、`client.close()` 把所有 route sender 一起丢弃。
-            line.client.detach_channel(channel);
+            line.client.detach_channel(bound.channel);
         }
     }
 
@@ -1772,6 +1796,13 @@ impl RemoteAttachment {
                     return;
                 }
             }
+
+            // 流已断开：立刻解绑旧的 `(generation, channel)`，确保重连窗口内
+            // 到达的按键/Resize/Credit 暂停丢弃、绝不跨代误投到新 line。
+            *self
+                .bound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
             // 流断开不是终端结束：写一行提示，然后等同一台机器的新 line。
             let name = self
@@ -1844,9 +1875,13 @@ impl RemoteAttachment {
                         }
                         generation = line.generation;
                         *self
-                            .remote_channel
+                            .bound
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = channel;
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(BoundChannel {
+                                generation,
+                                channel,
+                            });
                         receiver = line.client.attach_channel(channel);
                         break;
                     }
@@ -2569,5 +2604,89 @@ mod tests {
             let text = format!("boom（kind: {}）", other.as_str());
             assert!(!crate::session::is_rebuilt_machine_error(&text), "{text}");
         }
+    }
+
+    /// 断线重连进入新 generation 后，仍绑定在旧 generation 上的 `RemoteAttachment`
+    /// 必须丢弃输入，绝不能把旧 channel 号的帧误投到新 line 上。
+    #[test]
+    fn remote_attachment_drops_input_when_line_generation_changes() {
+        struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (book, path) = book();
+        let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let client = Arc::new(
+            Client::from_transport(
+                std::io::Cursor::new(Vec::<u8>::new()),
+                RecordingWriter(written.clone()),
+            )
+            .expect("in-memory client"),
+        );
+        let runtime = Arc::new(MachineRuntime {
+            book,
+            id: "box".into(),
+            state: Mutex::new(RuntimeState {
+                status: LinkStatus {
+                    kind: LinkKind::Connected,
+                    since_ms: now_ms(),
+                    why: None,
+                },
+                live: Some(LiveLine {
+                    generation: 2,
+                    client: client.clone(),
+                    config: SshConnectionConfig::new("host", "u", AuthMethod::Agent),
+                }),
+                generation: 2,
+            }),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+            install_requested: AtomicBool::new(false),
+            install_force: AtomicBool::new(false),
+            port_forward_inflight: AtomicBool::new(false),
+            port_forward_pending: AtomicBool::new(false),
+        });
+
+        let attachment = RemoteAttachment {
+            runtime,
+            remote_address: "t1".into(),
+            bound: Arc::new(Mutex::new(Some(BoundChannel {
+                generation: 1,
+                channel: 7,
+            }))),
+            size: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+
+        attachment.send(Kind::Data, b"stale-keystroke".to_vec());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "旧 generation 的输入绝不能被写进新 generation 的 line"
+        );
+
+        *attachment.bound.lock().unwrap() = Some(BoundChannel {
+            generation: 2,
+            channel: 7,
+        });
+        attachment.send(Kind::Data, b"fresh-keystroke".to_vec());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while written.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !written.lock().unwrap().is_empty(),
+            "匹配当前 generation 的输入应当正常发往 line"
+        );
+
+        client.close();
+        let _ = std::fs::remove_file(path);
     }
 }

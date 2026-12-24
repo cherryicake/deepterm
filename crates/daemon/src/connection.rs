@@ -4,8 +4,8 @@
 //! 那边是可以单测的决策逻辑。
 
 use std::collections::HashMap;
-use std::io::BufWriter;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::io::{BufReader, BufWriter};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
@@ -29,6 +29,104 @@ const ATTACH_CHUNK_BYTES: usize = 64 * 1024;
 /// 每条线程最多阻塞一个远端调用（`list` 是 1.5 秒），没有上限时客户端
 /// 可以凭空造出成千上万条线程。
 const MAX_CONTROL_THREADS: usize = 64;
+
+type RpcJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Debug)]
+enum RpcSubmitError {
+    Busy,
+    SpawnFailed(std::io::Error),
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// 单条连接复用的控制请求线程池。
+///
+/// 按并发峰值惰性扩容到 `max_workers`，空闲线程阻塞在 channel 上等待下一次
+/// RPC，避免每条控制请求（`list` / `attach` / `server.status`）都反复创建与销毁
+/// OS 线程。
+struct RpcPool {
+    tx: Option<async_channel::Sender<RpcJob>>,
+    rx: async_channel::Receiver<RpcJob>,
+    in_flight: Arc<AtomicUsize>,
+    max_workers: usize,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl RpcPool {
+    fn new(max_workers: usize) -> Self {
+        let cap = max_workers.max(1);
+        let (tx, rx) = async_channel::bounded(cap);
+        Self {
+            tx: Some(tx),
+            rx,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_workers: cap,
+            workers: Vec::new(),
+        }
+    }
+
+    fn submit(&mut self, job: RpcJob) -> Result<(), RpcSubmitError> {
+        let prev = self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.max_workers {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(RpcSubmitError::Busy);
+        }
+        let needed = (prev + 1).min(self.max_workers);
+        if self.workers.len() < needed {
+            let rx = self.rx.clone();
+            let in_flight = self.in_flight.clone();
+            let handle = match std::thread::Builder::new()
+                .name("daemon-conn-rpc".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        let _guard = InFlightGuard(in_flight.clone());
+                        job();
+                    }
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err(RpcSubmitError::SpawnFailed(error));
+                }
+            };
+            self.workers.push(handle);
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(RpcSubmitError::Busy);
+        };
+        if tx.try_send(job).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(RpcSubmitError::Busy);
+        }
+        Ok(())
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    fn join(mut self) {
+        drop(self.tx.take());
+        for worker in self.workers {
+            if worker.join().is_err() {
+                log::error!("控制请求线程异常退出");
+            }
+        }
+    }
+}
 
 /// 一个 GUI channel 指向的 holder 与 holder 侧 channel。
 ///
@@ -153,19 +251,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 监听循环与各条客户端连接共享的服务端上下文。
+pub struct ServeContext {
+    pub registry: Arc<Registry>,
+    pub shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub backend: Backend,
+    pub machines: Arc<Machines>,
+    pub socket_path: std::path::PathBuf,
+    pub identity: Arc<ServerIdentity>,
+    pub connections: Arc<AtomicUsize>,
+}
+
 /// 在已建立的连接上跑完整生命周期。
 ///
 /// 返回时连接已关闭。这个函数由 accept 线程 spawn 出去，**不能**阻塞在
 /// 接受循环里。
-pub fn serve_connection(
-    stream: super::transport::Stream,
-    registry: Arc<Registry>,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    backend: Backend,
-    machines: Arc<Machines>,
-    socket_path: std::path::PathBuf,
-    identity: Arc<ServerIdentity>,
-) {
+pub fn serve_connection(stream: super::transport::Stream, ctx: Arc<ServeContext>) {
+    let registry = &ctx.registry;
+    let shutdown = &ctx.shutdown;
+    let backend = ctx.backend;
+    let machines = &ctx.machines;
+    let socket_path = &ctx.socket_path;
+    let identity = &ctx.identity;
+    let connections = &ctx.connections;
     let write_stream = match super::transport::try_clone(&stream) {
         Ok(s) => s,
         Err(e) => {
@@ -181,10 +289,27 @@ pub fn serve_connection(
         .spawn(move || {
             let mut buf = BufWriter::new(write_stream);
             while let Ok(frame) = out_rx.recv_blocking() {
-                if frame.write_to(&mut buf).is_err() {
+                if frame.write_buffered(&mut buf).is_err() {
+                    break;
+                }
+                // 队列里已就绪的连续帧合并进同一次 flush，降低高频输出与滚轮时的 syscall 次数。
+                let mut failed = false;
+                for _ in 0..63 {
+                    match out_rx.try_recv() {
+                        Ok(next) => {
+                            if next.write_buffered(&mut buf).is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if failed || std::io::Write::flush(&mut buf).is_err() {
                     break;
                 }
             }
+            let _ = std::io::Write::flush(&mut buf);
         });
 
     let writer_thread = match writer {
@@ -198,18 +323,20 @@ pub fn serve_connection(
     let conn = Arc::new(Connection::new(out_tx.clone()));
 
     let mut reader = stream;
-    // 控制请求各自执行；读循环只继续接收输入和 resize。连接关闭时再统一
-    // 等这些请求结束，避免它们在本连接清理后又注册回一条死连接。
-    let mut controls: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // 控制请求在按需扩容的复用线程池里执行；读循环只继续接收输入和 resize。
+    // 连接关闭时再统一等这些请求结束，避免它们在本连接清理后又注册回一条死连接。
+    let mut rpc_pool = RpcPool::new(MAX_CONTROL_THREADS);
 
     // 鉴权：第一条控制帧必须是带正确 token 的 `hello`。
     //
     // 本地 socket 有 0700 目录保护，但远端部署走 TCP，`127.0.0.1:port`
     // 对同机所有用户开放——不验 token 的话，服务器上任何人都能连上来
     // 拿到别人的全部终端。
-    if !authenticate(&mut reader, &conn, &socket_path, &identity) {
+    if !authenticate(&mut reader, &conn, socket_path, identity) {
         return;
     }
+    // 鉴权完成且读超时已清除后套上 BufReader：单帧读取不再拆成 3 次裸 read() syscall。
+    let mut reader = BufReader::new(reader);
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -235,71 +362,90 @@ pub fn serve_connection(
                 // `machines.terminals` 里阻塞 1.5 秒。一个灌 `{"op":"list"}`
                 // 的客户端能凭空造出成千上万条线程。超过上限就明确回一条
                 // `busy`，而不是让守护进程被自己的线程数拖垮。
-                controls.retain(|handle| !handle.is_finished());
-                if controls.len() >= MAX_CONTROL_THREADS {
-                    log::warn!("连接上并发控制请求过多（{}），拒绝一条", controls.len());
-                    let mut response = json!({
-                        "ok": false,
-                        "error": "守护进程繁忙，请稍后重试",
-                        "kind": "busy",
-                    });
-                    if let Some(id) = request.get("id").cloned()
-                        && let Some(object) = response.as_object_mut()
-                    {
-                        object.insert("id".into(), id);
-                    }
-                    let bytes = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
-                    let _ = conn.outgoing.try_send(Frame::json(bytes));
-                    continue;
-                }
+                let request_id = request.get("id").cloned();
                 let worker_conn = conn.clone();
                 let worker_registry = registry.clone();
                 let worker_machines = machines.clone();
                 let worker_identity = identity.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("daemon-conn-rpc".into())
-                    .spawn(move || {
-                        let mut response = match request.get("op").and_then(Value::as_str) {
-                            Some("server.status") => server_status(&worker_identity, &request),
-                            _ => dispatch_with(
-                                &worker_registry,
-                                &request,
-                                &worker_conn,
-                                backend,
-                                &worker_machines,
-                            ),
-                        };
-                        // 回填请求 id：客户端按 id 匹配回复，不回填的话它会
-                        // 一直等到超时再失败。
-                        if let Some(id) = request.get("id")
-                            && let Some(object) = response.as_object_mut()
-                        {
-                            object.insert("id".into(), id.clone());
+                let worker_connections = connections.clone();
+                let submitted = rpc_pool.submit(Box::new(move || {
+                    let mut response = match request.get("op").and_then(Value::as_str) {
+                        Some("server.status") => {
+                            let stats = ServerStats {
+                                connections: worker_connections.load(Ordering::Relaxed),
+                                terminals: if backend == Backend::Holder {
+                                    super::core_holder::tracked_terminal_count()
+                                } else {
+                                    worker_registry.len()
+                                },
+                                holders: if backend == Backend::Holder {
+                                    super::core_holder::active_holder_count()
+                                } else {
+                                    0
+                                },
+                            };
+                            server_status_with_stats(&worker_identity, &request, Some(stats))
                         }
-                        let resumed = response
-                            .get("channel")
-                            .and_then(Value::as_u64)
-                            .and_then(|channel| worker_conn.take_paused(channel as u32));
-                        let bytes =
-                            serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
-                        if worker_conn.outgoing.try_send(Frame::json(bytes)).is_ok()
-                            && let Some(ticket) = resumed
-                            && let Some(route) = worker_conn.holder_route(
-                                response
-                                    .get("channel")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or_default() as u32,
-                            )
+                        _ => dispatch_with(
+                            &worker_registry,
+                            &request,
+                            &worker_conn,
+                            backend,
+                            &worker_machines,
+                        ),
+                    };
+                    // 回填请求 id：客户端按 id 匹配回复，不回填的话它会
+                    // 一直等到超时再失败。
+                    if let Some(id) = request.get("id")
+                        && let Some(object) = response.as_object_mut()
+                    {
+                        object.insert("id".into(), id.clone());
+                    }
+                    let channel_id = response
+                        .get("channel")
+                        .and_then(Value::as_u64)
+                        .map(|channel| channel as u32);
+                    let resumed = channel_id.and_then(|channel| worker_conn.take_paused(channel));
+                    let bytes = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
+                    if worker_conn.outgoing.try_send(Frame::json(bytes)).is_ok() {
+                        if let (Some(ticket), Some(channel)) = (resumed, channel_id)
+                            && let Some(route) = worker_conn.holder_route(channel)
                         {
                             // 回复已经入队后才放行这一个 attach 的数据流。
                             // 不能像旧的串行实现那样一次 drain 全部票据：并发
                             // attach 时那会把别的 channel 也提前开闸。
                             route.holder.resume(vec![ticket]);
                         }
-                    });
-                match spawned {
-                    Ok(handle) => controls.push(handle),
-                    Err(error) => {
+                    } else if resumed.is_some()
+                        && let Some(channel) = channel_id
+                    {
+                        // 回复未能入队（连接已断）：立即清理刚挂上的 paused 路由，
+                        // 避免它一直停在 holder 侧积压帧直到连接收尾。
+                        lock(&worker_conn.channels).remove(&channel);
+                        if let Some(route) = lock(&worker_conn.holder_channels).remove(&channel) {
+                            detach_from_holder(&route.holder, route.channel);
+                        }
+                    }
+                }));
+                match submitted {
+                    Ok(()) => {}
+                    Err(RpcSubmitError::Busy) => {
+                        log::warn!("连接上并发控制请求过多（{}），拒绝一条", rpc_pool.in_flight());
+                        let mut response = json!({
+                            "ok": false,
+                            "error": "守护进程繁忙，请稍后重试",
+                            "kind": "busy",
+                        });
+                        if let Some(id) = request_id
+                            && let Some(object) = response.as_object_mut()
+                        {
+                            object.insert("id".into(), id);
+                        }
+                        let bytes =
+                            serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
+                        let _ = conn.outgoing.try_send(Frame::json(bytes));
+                    }
+                    Err(RpcSubmitError::SpawnFailed(error)) => {
                         log::error!("无法启动控制请求线程: {error}");
                         break;
                     }
@@ -413,7 +559,7 @@ pub fn serve_connection(
                 if frame.channel == CONTROL {
                     break;
                 }
-                detach_channel(&conn, &registry, frame.channel);
+                detach_channel(&conn, registry, frame.channel);
             }
             _ => {}
         }
@@ -421,11 +567,7 @@ pub fn serve_connection(
 
     // 控制请求可能正在等远端 SSH。先等它们退出，再清理路由；否则一个
     // 迟到的 attach 会在清理之后又往已关闭的连接里登记订阅。
-    for control in controls {
-        if control.join().is_err() {
-            log::error!("控制请求线程异常退出");
-        }
-    }
+    rpc_pool.join();
 
     // 清理：把本连接名下的**所有**订阅退掉。
     //
@@ -869,16 +1011,9 @@ fn dispatch_local(registry: &Arc<Registry>, request: &Value, conn: &Connection) 
                     cell_width: 0,
                     cell_height: 0,
                 });
-                // 等网格真的长到新尺寸再取快照：`resize` 是投递给读线程的
-                // 消息，异步生效。这里短暂等一个上限，避免把旧尺寸的画面
-                // 当成新尺寸发出去。
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
-                while std::time::Instant::now() < deadline {
-                    if handle.size() == (cols, rows) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
+                // 事件驱动地等网格长到新尺寸再取快照：`resize` 异步在终端线程
+                // 生效，完成后由 `notify_resized` 立即唤醒，不再用 2ms 轮询睡眠。
+                let _ = handle.wait_for_size((cols, rows), std::time::Duration::from_millis(120));
             }
 
             // 尺寸随回复返回：客户端用它建本地 VT。正常情况就是它报上来的
@@ -1075,6 +1210,29 @@ mod tests {
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["core_id"], "core-test");
         assert_eq!(reply["keeps_running_after_logout"], false);
+        assert_eq!(reply["pid"], std::process::id());
+        assert!(reply["draining"].is_boolean());
+    }
+
+    #[test]
+    fn status_replies_with_stats_report_runtime_diagnostics() {
+        let request = json!({"id": 9, "op": "server.status"});
+        let reply = server_status_with_stats(
+            &identity(),
+            &request,
+            Some(ServerStats {
+                connections: 3,
+                terminals: 12,
+                holders: 2,
+            }),
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["op"], "server.status");
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["connections"], 3);
+        assert_eq!(reply["terminals"], 12);
+        assert_eq!(reply["holders"], 2);
+        assert_eq!(reply["pid"], std::process::id());
     }
 
     /// **本连接的 channel 号与 holder 的 channel 号必须分开记账。**
@@ -1221,6 +1379,59 @@ mod tests {
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["kind"], "holder_unavailable");
         assert!(reply["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+
+    #[test]
+    fn rpc_pool_reuses_worker_threads_for_sequential_jobs() {
+        let mut pool = RpcPool::new(4);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut seen_threads = Vec::new();
+        for _ in 0..5 {
+            let tx = done_tx.clone();
+            pool.submit(Box::new(move || {
+                let _ = tx.send(std::thread::current().id());
+            }))
+            .expect("submit should succeed");
+            let tid = done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("job should finish");
+            seen_threads.push(tid);
+            // 等 worker 退出 InFlightGuard 后再提交下一条，验证串行场景只起 1 条线程。
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while pool.in_flight() > 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(pool.worker_count(), 1, "串行 RPC 应复用同一条 worker 线程");
+        assert!(seen_threads.windows(2).all(|w| w[0] == w[1]));
+        pool.join();
+    }
+
+    #[test]
+    fn rpc_pool_rejects_when_at_capacity() {
+        let mut pool = RpcPool::new(2);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = async_channel::bounded::<()>(2);
+        for _ in 0..2 {
+            let started = started_tx.clone();
+            let release = release_rx.clone();
+            pool.submit(Box::new(move || {
+                let _ = started.send(());
+                let _ = release.recv_blocking();
+            }))
+            .expect("within capacity");
+        }
+        for _ in 0..2 {
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("worker should start");
+        }
+        assert!(matches!(pool.submit(Box::new(|| {})), Err(RpcSubmitError::Busy)));
+        let _ = release_tx.try_send(());
+        let _ = release_tx.try_send(());
+        let in_flight = pool.in_flight.clone();
+        pool.join();
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
     }
 }
 
@@ -1397,11 +1608,27 @@ fn hello_reply(identity: &ServerIdentity, request: &Value) -> Value {
     reply
 }
 
+/// `server.status` 返回的运行时诊断指标（参考 Rex 的可观测性设计，全内存只读采集）。
+#[derive(Clone, Copy, Debug)]
+struct ServerStats {
+    connections: usize,
+    terminals: usize,
+    holders: usize,
+}
+
 /// 不重新鉴权即可查询的进程身份与保活状态。
 ///
 /// 远端机器监督线程用它在长连接期间刷新 linger 状态，避免只在握手时
 /// 读一次、用户后来执行 `loginctl enable-linger` 却一直显示旧值。
 fn server_status(identity: &ServerIdentity, request: &Value) -> Value {
+    server_status_with_stats(identity, request, None)
+}
+
+fn server_status_with_stats(
+    identity: &ServerIdentity,
+    request: &Value,
+    stats: Option<ServerStats>,
+) -> Value {
     let mut reply = json!({
         "ok": true,
         "op": "server.status",
@@ -1409,11 +1636,20 @@ fn server_status(identity: &ServerIdentity, request: &Value) -> Value {
         "core_id": identity.core_id.as_str(),
         "generation": identity.generation.as_str(),
         "hostname": identity.hostname.as_str(),
+        "pid": std::process::id(),
+        "draining": super::holder::draining(),
         "keeps_running_after_logout": identity.keeps_running_after_logout(),
         "logout_linger_user": identity.logout_linger_user(),
     });
-    if let (Some(id), Some(object)) = (request.get("id"), reply.as_object_mut()) {
-        object.insert("id".into(), id.clone());
+    if let Some(object) = reply.as_object_mut() {
+        if let Some(stats) = stats {
+            object.insert("connections".into(), json!(stats.connections));
+            object.insert("terminals".into(), json!(stats.terminals));
+            object.insert("holders".into(), json!(stats.holders));
+        }
+        if let Some(id) = request.get("id") {
+            object.insert("id".into(), id.clone());
+        }
     }
     reply
 }

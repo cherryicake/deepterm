@@ -29,6 +29,10 @@ use super::protocol::Frame;
 /// 只写一次，第一次的连接一旦关闭，后面所有调用都会拿到那条死连接，
 /// 表现为"守护进程明明重启了，终端却再也接不回来"。
 static CLIENT: std::sync::Mutex<Option<Arc<Client>>> = std::sync::Mutex::new(None);
+/// 串行化冷启动与断线重连：防止并发恢复多个标签页时惊群拉起 N 个 `deepcore connect`。
+///
+/// 锁序恒为 `CONNECT_LOCK` → `CLIENT`，绝不反向持锁。
+static CONNECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 取（必要时建立）全局连接。失败时返回 `None` 并记日志——终端不该因为
 /// 守护进程起不来就打不开，调用方应退回普通本地终端。
@@ -39,7 +43,17 @@ pub fn client() -> Option<Arc<Client>> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
 
-    // 已有一条活着的连接就复用（守护进程侧每条连接要占两个线程）。
+    // 快路径：已有一条活着的连接就直接复用（不抢 CONNECT_LOCK）。
+    if let Some(client) = guard().as_ref()
+        && !client.is_closed()
+    {
+        return Some(client.clone());
+    }
+
+    // 慢路径：单飞建连，避免冷启动并发恢复 N 个标签时同时拉起 N 个桥进程。
+    let _connecting = CONNECT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(client) = guard().as_ref()
         && !client.is_closed()
     {
@@ -51,17 +65,10 @@ pub fn client() -> Option<Arc<Client>> {
     match Client::connect_or_start() {
         Ok(client) => {
             let client = Arc::new(client);
-            // 竞态下另一线程可能已经先建好了一条：用它的，我们这条随
-            // `Arc` 的最后一个引用一起关闭，不会泄漏。
             let mut slot = guard();
-            match slot.as_ref().filter(|existing| !existing.is_closed()) {
-                Some(existing) => Some(existing.clone()),
-                None => {
-                    *slot = Some(client.clone());
-                    log::info!("已（重新）建立与终端守护进程的连接");
-                    Some(client)
-                }
-            }
+            *slot = Some(client.clone());
+            log::info!("已（重新）建立与终端守护进程的连接");
+            Some(client)
         }
         Err(e) => {
             log::error!("无法连接终端守护进程: {e}");
@@ -172,34 +179,28 @@ impl SessionHandle {
 
     /// 装上新会话；同一视图内的重挂也走这里。
     pub fn bind(&self, session: Session) {
-        let pending_size = {
+        // 在单次加锁内原子完成绑定、去重判定与 `last_sent` 更新，避免并发
+        // `resize` 插在多次加锁之间把较新的 `last_sent` 覆写成旧值。
+        let to_send = {
             let mut state = self.lock();
             state.current = Some(session.clone());
-            state.size
-        };
-        let Some((cols, rows, cell_width, cell_height)) = pending_size else {
-            return;
-        };
-        // 网格与最近一次发送一致时**不要**再发一次 resize。
-        //
-        // 刚 attach 回来的会话本来就是这个尺寸，补发一次会让守护进程做一次
-        // 多余的 reflow，并触发一整屏重绘；那份重绘与客户端本地 VT 的网格
-        // 之间还可能存在时序竞态（重绘先到、本地布局后到），正是"恢复瞬间
-        // 画面花一下"的来源。但 cell 像素尺寸变化（字体/缩放/新显示器）
-        // 必须发出去：否则守护进程的 `CSI 16 t` 与 kitty 几何停在 0/旧值。
-        {
-            let state = self.lock();
-            if state.last_sent == Some((cols, rows, cell_width, cell_height)) {
-                return;
+            match state.size {
+                Some((cols, rows, cell_width, cell_height))
+                    if state.last_sent != Some((cols, rows, cell_width, cell_height))
+                        && (cols != session.cols
+                            || rows != session.rows
+                            || cell_width > 0
+                            || cell_height > 0) =>
+                {
+                    state.last_sent = Some((cols, rows, cell_width, cell_height));
+                    Some((cols, rows, cell_width, cell_height))
+                }
+                _ => None,
             }
+        };
+        if let Some((cols, rows, cell_width, cell_height)) = to_send {
+            session.resize(cols, rows, cell_width, cell_height);
         }
-        let send =
-            cols != session.cols || rows != session.rows || cell_width > 0 || cell_height > 0;
-        if !send {
-            return;
-        }
-        session.resize(cols, rows, cell_width, cell_height);
-        self.lock().last_sent = Some((cols, rows, cell_width, cell_height));
     }
 
     /// 连接彻底不可用时停止把输入发往已经不存在的 channel。
@@ -218,11 +219,15 @@ impl SessionHandle {
     }
 
     pub fn resize(&self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        let next = (cols, rows, cell_width, cell_height);
         let session = {
             let mut state = self.lock();
-            state.size = Some((cols, rows, cell_width, cell_height));
+            if state.size == Some(next) && state.last_sent == Some(next) {
+                return;
+            }
+            state.size = Some(next);
             if state.current.is_some() {
-                state.last_sent = Some((cols, rows, cell_width, cell_height));
+                state.last_sent = Some(next);
             }
             state.current.clone()
         };
@@ -937,6 +942,41 @@ mod tests {
         };
         handle.bind(session2);
         assert_eq!(handle.lock().last_sent, Some((80, 24, 9, 18)));
+    }
+
+    /// 重复的相同尺寸 resize 应去重，避免 GPUI 布局重算反复触发远端 reflow 与重绘。
+    #[cfg(unix)]
+    #[test]
+    fn session_handle_deduplicates_identical_resizes() {
+        use std::os::unix::net::UnixStream;
+
+        let (read_stream, _peer_write) = UnixStream::pair().expect("read pair");
+        let (write_stream, mut peer_read) = UnixStream::pair().expect("write pair");
+        peer_read
+            .set_read_timeout(Some(std::time::Duration::from_millis(80)))
+            .unwrap();
+        let client = Arc::new(Client::from_transport(read_stream, write_stream).expect("client"));
+        let session = Session {
+            address: "t1".into(),
+            channel: 1,
+            cols: 80,
+            rows: 24,
+            client,
+        };
+        let handle = SessionHandle::new();
+        handle.bind(session);
+        handle.resize(100, 30, 9, 18);
+        handle.resize(100, 30, 9, 18);
+
+        let first = super::super::protocol::read_frame(&mut peer_read)
+            .expect("应收到首次 resize")
+            .expect("帧不应为空");
+        assert_eq!(first.kind, super::super::protocol::Kind::Resize);
+        assert_eq!(Frame::decode_resize(&first.payload), Some((100, 30, 9, 18)));
+
+        // 第二次相同尺寸不应再发帧（读超时即证明没有多余帧）。
+        let second = super::super::protocol::read_frame(&mut peer_read);
+        assert!(second.is_err(), "重复 resize 不应再次发送帧: {second:?}");
     }
 
     /// 重建机器时按**目标**找条目，不看昵称。
