@@ -156,7 +156,13 @@ impl Cx {
                         border: mix(look.label_bg, color, 0.6),
                         ..look
                     };
-                    draw_shape(shape, r, tinted, out);
+                    draw_shape(
+                        shape,
+                        &super::super::parser::NodeStyle::default(),
+                        r,
+                        tinted,
+                        out,
+                    );
                     self.put_label(&spot.label, cx, cy, out);
                 }
             }

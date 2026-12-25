@@ -78,8 +78,8 @@ const MAX_PIXELS: u64 = 8000 * 8000;
 /// 纹理 = 100 MB，一张图就能吃掉上百 MB；16 张图的文档实测涨到 ~340 MB。
 ///
 /// 展示侧最宽是 640 px 卡片、全宽约 1200 px（Retina 下设备像素 2400），
-/// 取 2048 设备像素留够余量：`2048² × 4 B ≈ 16 MB` 是单张的上限。
-const MAX_RASTER_DEVICE_EDGE: f64 = 2048.0;
+/// 取 2560 设备像素保证大图在全宽与放大态下文字依然锐利：`2560² × 4 B ≈ 25 MB` 是单张上限。
+const MAX_RASTER_DEVICE_EDGE: f64 = 2560.0;
 
 /// 自然尺寸下允许的像素面积：把上面的设备像素按 gpui 的 2× 折算回去。
 const MAX_RASTER_PIXELS: f64 = (MAX_RASTER_DEVICE_EDGE / 2.0) * (MAX_RASTER_DEVICE_EDGE / 2.0);
@@ -219,9 +219,21 @@ fn blend(fg: Hsla, bg: Hsla, t: f32) -> Hsla {
 // 渲染管线
 // ---------------------------------------------------------------------------
 
-/// 一块渲染完成的 mermaid 图（SVG 字节 + 逻辑尺寸）。
+/// 一块渲染完成的 mermaid 图内容。
+pub(crate) enum MermaidContent {
+    /// Winc 原生矢量绘制项：直接由 `MermaidCanvasElement` 在 GPUI paint 阶段画图形与
+    /// CoreText 文字，不经过 SVG 位图栅格化，任何缩放倍率下都保持 100% 锐利。
+    Vector {
+        items: Arc<[crate::editor::markdown_live::mermaid_winc::Item]>,
+        bg: Hsla,
+    },
+    /// merman 0.11 SVG 回退（仅用于 Winc 尚未覆盖的图类型，如 xychart-beta）。
+    Svg(Arc<Image>),
+}
+
+/// 一块渲染完成的 mermaid 图（原生矢量项或 SVG 回退 + 逻辑尺寸）。
 pub(crate) struct RenderedMermaid {
-    image: Arc<Image>,
+    content: MermaidContent,
     width: f32,
     height: f32,
 }
@@ -253,8 +265,34 @@ impl RenderedMermaid {
         ((w * s).max(1.0), (h * s).max(1.0))
     }
 
-    pub(crate) fn image(&self) -> &Arc<Image> {
-        &self.image
+    /// 生成 GPUI 绘制元素：Winc 矢量图直接走 `MermaidCanvasElement` 原生 GPU 绘制，
+    /// 仅 Winc 未覆盖图类型回退 `gpui::img`。
+    pub(crate) fn render_element(&self, dw: f32, dh: f32) -> gpui::AnyElement {
+        use gpui::{IntoElement, Styled, StyledImage, px};
+        match &self.content {
+            MermaidContent::Vector { items, bg } => {
+                crate::editor::markdown_live::mermaid_winc::canvas::MermaidCanvasElement::new(
+                    items.clone(),
+                    self.width,
+                    self.height,
+                    dw,
+                    dh,
+                    *bg,
+                )
+                .into_any_element()
+            }
+            MermaidContent::Svg(image) => gpui::img(image.clone())
+                .w(px(dw))
+                .h(px(dh))
+                .flex_shrink_0()
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_vector(&self) -> bool {
+        matches!(self.content, MermaidContent::Vector { .. })
     }
 }
 
@@ -354,51 +392,57 @@ pub(crate) fn render_to_image(
 ) -> Result<Arc<RenderedMermaid>, String> {
     use merman::{OperationControl, RenderOutput, RenderRequest, Renderer, SemanticParser};
 
-    // 优先使用 Winc 纯 Rust 矢量布局引擎（支持 flowchart/state/sequence/pie/
-    // class/er/mindmap/gitGraph/gantt，零 foreignObject、主题融合配色、正交折线与
-    // 窄栏自动折行）。Winc 暂不支持的图类型（如 quadrantChart/sankey/journey）
-    // 自动回退到 merman 0.11。
-    let svg = if let Some(winc_svg) = crate::editor::markdown_live::mermaid_winc::render_svg(
+    // 优先使用 Winc 纯 Rust 矢量引擎：直接输出原生 GPU 绘制项（Item），由 GPUI
+    // `MermaidCanvasElement` 实时绘制矢量与 CoreText 文字，不经过 SVG 位图栅格化。
+    if let Some((items, w, h)) = crate::editor::markdown_live::mermaid_winc::render_items(
         source,
         colors.text,
         colors.canvas,
         colors.accent,
         colors.is_dark,
-        740.0,
-        FONT_STACK,
+        960.0,
     ) {
-        winc_svg
-    } else {
-        // 非图文本：merman 在解析路径上会失败，错误文案对用户没意义
-        // （"No diagram type detected…"）。先探测让 footer 说人话；
-        // 探测通过后的失败才是真·渲染失败（保留原因）。
-        //
-        // 探测用**不带主题**的默认 parser：主题只影响出图样式，不影响图类型判定。
-        if merman::DetectorRegistry::pinned_mermaid_baseline()
-            .detect_type(source, &mut merman::SourcePresentationConfig::default())
-            .is_err()
-        {
-            return Err("未识别为 Mermaid 图，以源码展示".to_string());
+        if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+            return Err("Mermaid 尺寸非法".to_string());
         }
+        if w > MAX_DIM || h > MAX_DIM || (w as u64) * (h as u64) > MAX_PIXELS {
+            return Err("Mermaid 图过大，拒绝渲染".to_string());
+        }
+        return Ok(Arc::new(RenderedMermaid {
+            content: MermaidContent::Vector {
+                items: items.into(),
+                bg: colors.canvas,
+            },
+            width: w,
+            height: h,
+        }));
+    }
 
-        let parser = SemanticParser::new().with_site_config(theme_config(colors));
-        let renderer = Renderer::new().with_semantic_parser(parser);
-        let svg_request = merman::SvgRequest {
-            pipeline: Some(merman::svg::SvgPipeline::resvg_safe()),
-            ..Default::default()
-        };
-        let output = renderer
-            .render(RenderRequest::svg(
-                source,
-                OperationControl::new(),
-                svg_request,
-            ))
-            .map_err(|e| format!("Mermaid 渲染失败：{e}"))?;
-        let RenderOutput::Svg(Some(svg)) = output else {
-            return Err("未识别为 Mermaid 图，以源码展示".to_string());
-        };
-        svg.svg().to_string()
+    // 仅对 Winc 尚未覆盖的图类型（如 xychart-beta / sankey-beta 等）回退 merman 0.11。
+    if merman::DetectorRegistry::pinned_mermaid_baseline()
+        .detect_type(source, &mut merman::SourcePresentationConfig::default())
+        .is_err()
+    {
+        return Err("未识别为 Mermaid 图，以源码展示".to_string());
+    }
+
+    let parser = SemanticParser::new().with_site_config(theme_config(colors));
+    let renderer = Renderer::new().with_semantic_parser(parser);
+    let svg_request = merman::SvgRequest {
+        pipeline: Some(merman::svg::SvgPipeline::resvg_safe()),
+        ..Default::default()
     };
+    let output = renderer
+        .render(RenderRequest::svg(
+            source,
+            OperationControl::new(),
+            svg_request,
+        ))
+        .map_err(|e| format!("Mermaid 渲染失败：{e}"))?;
+    let RenderOutput::Svg(Some(svg)) = output else {
+        return Err("未识别为 Mermaid 图，以源码展示".to_string());
+    };
+    let svg = svg.svg().to_string();
 
     // usvg 校验 + 量尺寸（gpui 栅格化走同一 usvg 解析，这里等价于预检）。
     let bytes = svg.as_bytes();
@@ -416,12 +460,10 @@ pub(crate) fn render_to_image(
         return Err("Mermaid 图过大，拒绝渲染".to_string());
     }
 
-    // 栅格化尺寸封顶：见 [`MAX_RASTER_PIXELS`]。`width`/`height` 仍保留
-    // **原始**自然尺寸（展示布局按它算），只有交给 GPU 的纹理被缩小。
     let bytes = clamp_svg_raster_size(&svg, w, h);
     let image = Image::from_bytes(ImageFormat::Svg, bytes);
     Ok(Arc::new(RenderedMermaid {
-        image: Arc::new(image),
+        content: MermaidContent::Svg(Arc::new(image)),
         width: w,
         height: h,
     }))
@@ -1098,8 +1140,9 @@ mod tests {
 
     #[test]
     fn display_size_caps_width() {
+        let dummy = Arc::new(Image::from_bytes(ImageFormat::Png, vec![0]));
         let big = RenderedMermaid {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, vec![0])),
+            content: MermaidContent::Svg(dummy.clone()),
             width: 1280.0,
             height: 640.0,
         };
@@ -1108,7 +1151,7 @@ mod tests {
         assert!((h - MAX_DISPLAY_W / 2.0).abs() < 0.01);
 
         let small = RenderedMermaid {
-            image: big.image.clone(),
+            content: MermaidContent::Svg(dummy),
             width: 300.0,
             height: 200.0,
         };
@@ -1121,7 +1164,7 @@ mod tests {
     #[test]
     fn fit_width_fills_viewport_without_changing_ratio() {
         let img = |w: f32, h: f32| RenderedMermaid {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, vec![0])),
+            content: MermaidContent::Svg(Arc::new(Image::from_bytes(ImageFormat::Png, vec![0]))),
             width: w,
             height: h,
         };
@@ -1198,5 +1241,178 @@ mod tests {
         assert_eq!(st.zoom(0), Some(ZOOM_MAX));
         st.set_zoom(0, 0.0);
         assert_eq!(st.zoom(0), Some(ZOOM_MIN));
+    }
+
+    /// 回归：真实 19 节点多子图 + classDef 密集架构图必须走 Winc 原生矢量管线，
+    /// 呈现纵向堆叠布局（宽高比 < 1.35）、完整保留 classDef 样式且不经过 SVG 位图栅格化。
+    #[test]
+    fn dense_real_architecture_diagram_renders_vertically_with_styles() {
+        let diag = r#"flowchart TB
+    subgraph host["宿主机（唯一发布端口的容器是 ingress）"]
+        subgraph ingress_box["ingress · Nginx"]
+            ING_API["listen :8000<br/>平台 API"]
+            ING_GW["listen :8050<br/>LLM 网关"]
+        end
+
+        API["platform-api<br/>:8000<br/>矿工 / 验证者签名 API"]
+        COORD["run-coordinator<br/>:8000<br/>出题 / 派单 / 收卷 / 发布"]
+        RES["results<br/>:8000<br/>榜单 / 激励"]
+        META["metagraph<br/>:8000<br/>唯一链连接 · 不连 PG"]
+        GW1["gateway-1<br/>:8050"]
+        GW2["gateway-2<br/>:8050"]
+        RESTARTER["auto-run-restarter<br/>无端口 · 重试 worker"]
+        PG[("PostgreSQL<br/>共享 schema")]
+    end
+
+    subgraph ext["外部依赖（不在本仓库部署）"]
+        FLEET["sandbox fleet<br/>:8001"]
+        S3[("S3 对象存储")]
+        DH["Docker Hub"]
+        HF["Hugging Face"]
+        OPENROUTER["OpenRouter<br/>LLM provider"]
+        SSM["AWS SSM<br/>密钥"]
+        CHAIN[("Bittensor 链<br/>netuid 114")]
+    end
+
+    CALLER["矿工 / 验证者 / 运维 / 前端<br/>签名 HTTP"]
+    AGENT["sandbox 内的 agent / proxy<br/>LLM 流式请求"]
+
+    CALLER -->|":8000"| ING_API
+    AGENT -->|":8050"| ING_GW
+
+    ING_API -->|"/api/private/sandbox/*"| COORD
+    ING_API -->|"/api/private/frontend/*<br/>/api/private/incentives/*"| RES
+    ING_API -->|"其余路径"| API
+    ING_GW --> GW1
+    ING_GW --> GW2
+
+    API --> PG
+    COORD --> PG
+    RES --> PG
+    GW1 --> PG
+    GW2 --> PG
+    RESTARTER --> PG
+
+    API -.->|"缓存快照"| META
+    RES -.->|"缓存快照"| META
+
+    COORD ==>|"POST /run_compact_bench_task"| FLEET
+    FLEET -.->|"POST 回调 report"| COORD
+    FLEET -->|"上传 artifact"| S3
+    COORD -->|"presign + 写 patch"| S3
+    API -->|"脚本落盘"| S3
+    COORD -->|"镜像同步 / 可见性翻转"| DH
+    COORD -->|"任务行同步"| HF
+    GW1 --> OPENROUTER
+    GW2 --> OPENROUTER
+    GW1 -->|"读 miner key"| SSM
+    GW2 -->|"读 miner key"| SSM
+    META <-->|"同步 / 设权重"| CHAIN
+
+    classDef public stroke-width:4px
+    classDef state stroke-width:2px
+    classDef external stroke-width:2px,stroke-dasharray:5 5
+    classDef worker stroke-width:3px
+
+    class ING_API,ING_GW public
+    class PG,S3,CHAIN state
+    class FLEET,DH,HF,OPENROUTER,SSM external
+    class RESTARTER worker"#;
+        let rendered =
+            render_to_image(diag, &colors()).expect("密集架构图应由 Winc 原生矢量管线渲染成功");
+        assert!(
+            rendered.is_vector(),
+            "密集架构图必须走 Winc 原生矢量绘制，而非 SVG 位图"
+        );
+        let ratio = rendered.width / rendered.height;
+        assert!(
+            ratio < 1.35,
+            "密集架构图应纵向堆叠（宽高比 < 1.35），实际 {ratio:.2}（{:.1}x{:.1}）",
+            rendered.width,
+            rendered.height
+        );
+        let MermaidContent::Vector { items, .. } = &rendered.content else {
+            unreachable!();
+        };
+        let has_thick = items.iter().any(|it| {
+            matches!(
+                it,
+                crate::editor::markdown_live::mermaid_winc::Item::Path { width, .. } if (*width - 4.0).abs() < 0.01
+            )
+        });
+        assert!(has_thick, "public classDef (stroke-width:4px) 必须落到矢量 Path 上");
+    }
+
+    /// 回归：连线直接指向子图 ID（`ROLES --> R_API`）且 `class` 作用于子图的图，
+    /// 必须走 Winc 原生矢量管线，不得回退 SVG 位图。
+    #[test]
+    fn subgraph_target_edges_render_natively_as_vector() {
+        let diag = r#"flowchart TB
+    ROOT["common/app/bootstrap.py · create_app(role)<br/>唯一组合根，被所有服务 import"]
+    ROLES["common/app/runtime/roles.py:18-29<br/>ROLES = { api, coordinator, results, metagraph }"]
+    ROOT -->|"get_role(name)"| ROLES
+
+    ROLES --> R_API
+    ROLES --> R_COORD
+    ROLES --> R_RES
+    ROLES --> R_META
+
+    subgraph R_API["role = api → platform-api"]
+        A1["routers: miner, validator"]
+        A2["metagraph_client ✓ · heartbeat ✓ · database ✓"]
+        A3["后台: heartbeat 线程"]
+    end
+
+    subgraph R_COORD["role = coordinator → run-coordinator"]
+        C1["routers: sandbox"]
+        C2["database ✓ · coordinator ✓"]
+        C3["后台: ①发布循环 ②编排循环"]
+    end
+
+    subgraph R_RES["role = results → results"]
+        S1["routers: frontend, incentive_admin"]
+        S2["metagraph_client ✓ · results ✓ · database ✓"]
+        S3["后台: 聚合刷新循环"]
+    end
+
+    subgraph R_META["role = metagraph → metagraph"]
+        M1["routers: metagraph"]
+        M2["metagraph ✓ · database ✗（唯一不连 PG）"]
+        M3["后台: 独立线程跑链同步"]
+    end
+
+    PG[("共享 PostgreSQL<br/>同一个 schema · 无分库 · 无事件总线")]
+    A3 -.-> PG
+    C3 -.-> PG
+    S3 -.-> PG
+
+    %% 不指定 fill / color，交给当前 Mermaid 主题决定，深浅主题都能自适应
+    classDef role stroke-width:2px
+    classDef root stroke-width:3px
+    class R_API,R_COORD,R_RES,R_META role
+    class ROOT,ROLES root"#;
+        let rendered =
+            render_to_image(diag, &colors()).expect("指向子图的流程图应由 Winc 原生矢量管线渲染");
+        assert!(
+            rendered.is_vector(),
+            "指向子图的流程图必须走 Winc 原生矢量绘制，而非 SVG 位图"
+        );
+        let MermaidContent::Vector { items, .. } = &rendered.content else {
+            unreachable!();
+        };
+        let has_root_3 = items.iter().any(|it| {
+            matches!(
+                it,
+                crate::editor::markdown_live::mermaid_winc::Item::Path { width, .. } if (*width - 3.0).abs() < 0.01
+            )
+        });
+        let has_role_2 = items.iter().any(|it| {
+            matches!(
+                it,
+                crate::editor::markdown_live::mermaid_winc::Item::Path { width, .. } if (*width - 2.0).abs() < 0.01
+            )
+        });
+        assert!(has_root_3, "root classDef (stroke-width:3px) 必须生效");
+        assert!(has_role_2, "role classDef (stroke-width:2px) 必须落到子图边框上");
     }
 }

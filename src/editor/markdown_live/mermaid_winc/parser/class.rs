@@ -100,9 +100,11 @@ pub(super) fn parse(lines: &[&str]) -> Option<Class> {
         } else if let Some(rest) = line.strip_prefix("namespace ") {
             let title = rest.trim_end_matches('{').trim();
             b.class.groups.push(Group {
+                id: None,
                 title: label(title),
                 members: Vec::new(),
                 dir: None,
+                style: super::NodeStyle::default(),
             });
             b.open.push(b.class.groups.len() - 1);
         } else if line == "}" {

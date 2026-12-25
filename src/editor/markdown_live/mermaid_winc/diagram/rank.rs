@@ -351,6 +351,75 @@ pub(crate) fn layout(
             }
         }
     }
+    // 2.5 顶层兄弟子图分层错开：若两个顶层子图 A、B 之间的 DAG 跨组边严格单向（全从 A 指向 B），
+    // 且两子图当前在层号上有重叠（会并排横摊成极宽图），将下游子图 B 整体下推到 A 之下，
+    // 让上下游架构分组自然纵向堆叠、大幅减少跨组横穿连线。
+    if groups >= 2 {
+        let top_groups: Vec<usize> = (0..groups)
+            .filter(|&g| tree.parent[g].is_none() && !f.groups[g].members.is_empty())
+            .collect();
+        if top_groups.len() >= 2 {
+            let top_of = |v: usize| -> Option<usize> {
+                tree.path(tree.home[v]).first().copied()
+            };
+            let mut g_edges: std::collections::HashMap<(usize, usize), usize> =
+                std::collections::HashMap::new();
+            for &(_, a, b, _) in &dag {
+                if let (Some(ga), Some(gb)) = (top_of(a), top_of(b)) {
+                    if ga != gb {
+                        *g_edges.entry((ga, gb)).or_insert(0) += 1;
+                    }
+                }
+            }
+            for _ in 0..top_groups.len() {
+                let mut shifted = false;
+                for &ga in &top_groups {
+                    for &gb in &top_groups {
+                        if ga == gb {
+                            continue;
+                        }
+                        let fwd = g_edges.get(&(ga, gb)).copied().unwrap_or(0);
+                        let rev = g_edges.get(&(gb, ga)).copied().unwrap_or(0);
+                        if fwd == 0 || rev > 0 {
+                            continue;
+                        }
+                        if f.groups[ga].members.len() + f.groups[gb].members.len() < 6 {
+                            continue;
+                        }
+                        let max_a = f.groups[ga]
+                            .members
+                            .iter()
+                            .map(|&m| rank[m])
+                            .max()
+                            .unwrap_or(0);
+                        let min_b = f.groups[gb]
+                            .members
+                            .iter()
+                            .map(|&m| rank[m])
+                            .min()
+                            .unwrap_or(0);
+                        if min_b <= max_a {
+                            let delta = max_a + 2 - min_b;
+                            for &m in &f.groups[gb].members {
+                                rank[m] += delta;
+                            }
+                            for &v in &order {
+                                for &(_, a, b, len) in &dag {
+                                    if a == v {
+                                        rank[b] = rank[b].max(rank[v] + len);
+                                    }
+                                }
+                            }
+                            shifted = true;
+                        }
+                    }
+                }
+                if !shifted {
+                    break;
+                }
+            }
+        }
+    }
     let max_rank = rank.iter().copied().max().unwrap_or(0);
     if max_rank >= MAX_RANKS {
         let mut unique: Vec<usize> = rank.clone();
@@ -941,6 +1010,7 @@ fn long_chain_bounds_ranks_and_vertices() {
             id: format!("N{i}"),
             label: format!("N{i}"),
             shape: Shape::Rect,
+            style: super::super::parser::NodeStyle::default(),
         })
         .collect();
     let edges: Vec<Edge> = (0..n - 1)
@@ -952,6 +1022,8 @@ fn long_chain_bounds_ranks_and_vertices() {
             head: Head::Arrow,
             tail: Head::None,
             span: 16,
+            from_group: None,
+            to_group: None,
         })
         .collect();
     let flow = Flow {

@@ -10293,23 +10293,24 @@ impl Render for LiveMarkdownView {
                                 },
                                 None => image.display_size(),
                             };
-                            let img = gpui::img(image.image().clone())
+                            let fig_box = div()
                                 .w(px(dw))
                                 .h(px(dh))
                                 .flex_shrink_0()
-                                .object_fit(gpui::ObjectFit::Contain);
+                                .child(image.render_element(dw, dh));
                             // 重渲染中：旧图继续显示 + 呼吸提示（不闪回源码）。
                             let fig = if *pending {
-                                img.with_animation(
-                                    ("live-mm-pulse", block_id),
-                                    Animation::new(Duration::from_millis(1600))
-                                        .repeat()
-                                        .with_easing(gpui::pulsating_between(0.45, 1.0)),
-                                    |el, delta| el.opacity(delta),
-                                )
-                                .into_any_element()
+                                fig_box
+                                    .with_animation(
+                                        ("live-mm-pulse", block_id),
+                                        Animation::new(Duration::from_millis(1600))
+                                            .repeat()
+                                            .with_easing(gpui::pulsating_between(0.45, 1.0)),
+                                        |el, delta| el.opacity(delta),
+                                    )
+                                    .into_any_element()
                             } else {
-                                img.into_any_element()
+                                fig_box.into_any_element()
                             };
                             // 图比视口窄时居中；比视口宽时 `min_w` 顶开内容宽度
                             //（`justify_center` 在溢出时自然退化为从左开始 ——
@@ -10715,22 +10716,23 @@ impl Render for LiveMarkdownView {
                                     },
                                     None => image.display_size(),
                                 };
-                                let img = gpui::img(image.image().clone())
+                                let fig_box = div()
                                     .w(px(dw))
                                     .h(px(dh))
                                     .flex_shrink_0()
-                                    .object_fit(gpui::ObjectFit::Contain);
+                                    .child(image.render_element(dw, dh));
                                 let fig = if *pending {
-                                    img.with_animation(
-                                        ("live-mm-edit-pulse", block_id),
-                                        Animation::new(Duration::from_millis(1600))
-                                            .repeat()
-                                            .with_easing(gpui::pulsating_between(0.45, 1.0)),
-                                        |el, delta| el.opacity(delta),
-                                    )
-                                    .into_any_element()
+                                    fig_box
+                                        .with_animation(
+                                            ("live-mm-edit-pulse", block_id),
+                                            Animation::new(Duration::from_millis(1600))
+                                                .repeat()
+                                                .with_easing(gpui::pulsating_between(0.45, 1.0)),
+                                            |el, delta| el.opacity(delta),
+                                        )
+                                        .into_any_element()
                                 } else {
-                                    img.into_any_element()
+                                    fig_box.into_any_element()
                                 };
                                 card = card.child(
                                     div()

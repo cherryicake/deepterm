@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use gpui::{Hsla, Rgba};
 
+pub(crate) mod canvas;
 pub(crate) mod diagram;
 pub(crate) mod parser;
 
@@ -44,6 +45,16 @@ impl Color {
             b: rgba.b.clamp(0.0, 1.0),
             a: rgba.a.clamp(0.0, 1.0),
         }
+    }
+
+    pub(crate) fn to_hsla(self) -> Hsla {
+        Rgba {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a,
+        }
+        .into()
     }
 
     pub(crate) fn alpha(self, a: f32) -> Self {
@@ -578,8 +589,26 @@ fn wrap_line(line: &str, size: f32, bold: bool, max_w: f32) -> Vec<(String, f32)
     out
 }
 
-/// 入口：使用 Winc 引擎把 Mermaid 源码排版并输出纯净矢量 SVG（无 `<foreignObject>`）。
+/// 主入口：使用 Winc 引擎把 Mermaid 源码排版为原生矢量绘制项 `(items, width, height)`。
+/// 由 `canvas::MermaidCanvasElement` 直接在 GPUI paint 阶段绘制，不经过 SVG 栅格化。
 /// 若源码不是 Mermaid 或属于 Winc 尚未支持的图类型，返回 `None`（由调用方回退 `merman`）。
+pub(crate) fn render_items(
+    source: &str,
+    text: Hsla,
+    page: Hsla,
+    accent: Hsla,
+    is_dark: bool,
+    max_width: f32,
+) -> Option<(Vec<Item>, f32, f32)> {
+    let text_c = Color::from_hsla(text);
+    let page_c = Color::from_hsla(page);
+    let accent_c = Color::from_hsla(accent);
+    let look = diagram::Look::new(text_c, page_c, accent_c, is_dark);
+    let mut cx = Cx::new(16.0);
+    cx.render_diagram(source, look, max_width)
+}
+
+/// 调试 / 导出用入口：输出纯净矢量 SVG（无 `<foreignObject>`）。
 pub(crate) fn render_svg(
     source: &str,
     text: Hsla,
@@ -589,12 +618,8 @@ pub(crate) fn render_svg(
     max_width: f32,
     font_stack: &str,
 ) -> Option<String> {
-    let text_c = Color::from_hsla(text);
     let page_c = Color::from_hsla(page);
-    let accent_c = Color::from_hsla(accent);
-    let look = diagram::Look::new(text_c, page_c, accent_c, is_dark);
-    let mut cx = Cx::new(16.0);
-    let (items, w, h) = cx.render_diagram(source, look, max_width)?;
+    let (items, w, h) = render_items(source, text, page, accent, is_dark, max_width)?;
     Some(items_to_svg(&items, w, h, page_c, font_stack))
 }
 
@@ -923,5 +948,99 @@ mod tests {
         if std::env::var_os("DUMP_MERMAID_SVG").is_some() {
             let _ = std::fs::write("/tmp/deepterm_mermaid_preview.svg", &svg);
         }
+    }
+
+    #[test]
+    fn dense_styled_arch_flowchart_renders_natively_with_styles() {
+        let diag = r#"flowchart TB
+    subgraph host["宿主机（唯一发布端口的容器是 ingress）"]
+        subgraph ingress_box["ingress · Nginx"]
+            ING_API["listen :8000<br/>平台 API"]
+            ING_GW["listen :8050<br/>LLM 网关"]
+        end
+
+        API["platform-api<br/>:8000<br/>矿工 / 验证者签名 API"]
+        COORD["run-coordinator<br/>:8000<br/>出题 / 派单 / 收卷 / 发布"]
+        RES["results<br/>:8000<br/>榜单 / 激励"]
+        META["metagraph<br/>:8000<br/>唯一链连接 · 不连 PG"]
+        GW1["gateway-1<br/>:8050"]
+        GW2["gateway-2<br/>:8050"]
+        RESTARTER["auto-run-restarter<br/>无端口 · 重试 worker"]
+        PG[("PostgreSQL<br/>共享 schema")]
+    end
+
+    subgraph ext["外部依赖（不在本仓库部署）"]
+        FLEET["sandbox fleet<br/>:8001"]
+        S3[("S3 对象存储")]
+        DH["Docker Hub"]
+        HF["Hugging Face"]
+        OPENROUTER["OpenRouter<br/>LLM provider"]
+        SSM["AWS SSM<br/>密钥"]
+        CHAIN[("Bittensor 链<br/>netuid 114")]
+    end
+
+    CALLER["矿工 / 验证者 / 运维 / 前端<br/>签名 HTTP"]
+    AGENT["sandbox 内的 agent / proxy<br/>LLM 流式请求"]
+
+    CALLER -->|":8000"| ING_API
+    AGENT -->|":8050"| ING_GW
+
+    ING_API -->|"/api/private/sandbox/*"| COORD
+    ING_API -->|"/api/private/frontend/*<br/>/api/private/incentives/*"| RES
+    ING_API -->|"其余路径"| API
+    ING_GW --> GW1
+    ING_GW --> GW2
+
+    API --> PG
+    COORD --> PG
+    RES --> PG
+    GW1 --> PG
+    GW2 --> PG
+    RESTARTER --> PG
+
+    API -.->|"缓存快照"| META
+    RES -.->|"缓存快照"| META
+
+    COORD ==>|"POST /run_compact_bench_task"| FLEET
+    FLEET -.->|"POST 回调 report"| COORD
+    FLEET -->|"上传 artifact"| S3
+    COORD -->|"presign + 写 patch"| S3
+    API -->|"脚本落盘"| S3
+    COORD -->|"镜像同步 / 可见性翻转"| DH
+    COORD -->|"任务行同步"| HF
+    GW1 --> OPENROUTER
+    GW2 --> OPENROUTER
+    GW1 -->|"读 miner key"| SSM
+    GW2 -->|"读 miner key"| SSM
+    META <-->|"同步 / 设权重"| CHAIN
+
+    classDef public stroke-width:4px
+    classDef state stroke-width:2px
+    classDef external stroke-width:2px,stroke-dasharray:5 5
+    classDef worker stroke-width:3px
+
+    class ING_API,ING_GW public
+    class PG,S3,CHAIN state
+    class FLEET,DH,HF,OPENROUTER,SSM external
+    class RESTARTER worker"#;
+        let (text, page, accent, is_dark) = dark_palette();
+        let (items, w, h) = render_items(diag, text, page, accent, is_dark, 960.0)
+            .expect("多子图 + classDef 的大型架构图应由 Winc 原生矢量引擎排版");
+        assert!(w > 200.0 && h > 200.0, "尺寸异常：{w}x{h}");
+        let has_thick_4 = items
+            .iter()
+            .any(|it| matches!(it, Item::Path { width, .. } if (*width - 4.0).abs() < 0.01));
+        assert!(has_thick_4, "public classDef (stroke-width:4px) 必须生效");
+        let has_worker_3 = items
+            .iter()
+            .any(|it| matches!(it, Item::Path { width, .. } if (*width - 3.0).abs() < 0.01));
+        assert!(has_worker_3, "worker classDef (stroke-width:3px) 必须生效");
+        let has_dashed_border = items.iter().any(|it| {
+            matches!(
+                it,
+                Item::Path { strokes, width, .. } if (*width - 2.0).abs() < 0.01 && strokes.len() > 12
+            )
+        });
+        assert!(has_dashed_border, "external classDef (stroke-dasharray:5 5) 必须生效");
     }
 }

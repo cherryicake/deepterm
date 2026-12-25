@@ -2,7 +2,7 @@
 //!
 //! 坐标在布局的方向里计算（见 [`Plan`]），最后按图的方向换成屏幕坐标。
 
-use super::super::parser::{Dir, Flow, Head, Shape};
+use super::super::parser::{Dir, Flow, Head, Line, Shape};
 
 use super::rank::{Plan, Route};
 use super::{Label, Point};
@@ -89,8 +89,15 @@ pub(super) fn square_routes(
             (half - s * CORNER).max(half * 0.4)
         }
     };
-    let routes: Vec<Option<&Route>> = (plan.routes.iter())
-        .map(|route| route.as_ref().filter(|r| r.points.len() >= 2))
+    let routes: Vec<Option<&Route>> = plan
+        .routes
+        .iter()
+        .enumerate()
+        .map(|(k, route)| {
+            (flow.edges[k].line != Line::Hidden)
+                .then(|| route.as_ref().filter(|r| r.points.len() >= 2))
+                .flatten()
+        })
         .collect();
 
     // 检测相邻两节点间的双向边对（A -> B 且 B -> A），避免两端接点抢同一列导致交叉。

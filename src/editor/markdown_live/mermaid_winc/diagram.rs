@@ -37,9 +37,9 @@ const EDGE_THICK: f32 = 2.5;
 
 /// 图中文字的字号与正文字号之比：正文 16 逻辑像素时为 14 逻辑像素。
 const TEXT_RATIO: f32 = 0.875;
-/// 宽于可用宽度的图字号缩小的下限，为默认字号的比例：正文 16 逻辑像素时约 7 逻辑像素，再小
-/// 难以辨认。
-const FIT_MIN_SCALE: f32 = 0.5;
+/// 宽于可用宽度的图字号缩小的下限，为默认字号的比例：正文 16 逻辑像素时约 11.9 逻辑像素。
+/// DeepTerm 卡片本身支持适配宽度与自由缩放，不得在 SVG 内把字号压到 7px 导致双重缩放模糊。
+const FIT_MIN_SCALE: f32 = 0.85;
 
 /// 高于上限（`Cx::tall`）的图字号缩小的下限，为默认字号的比例。
 const TALL_MIN_SCALE: f32 = 0.6;
@@ -171,7 +171,7 @@ pub(crate) struct Label {
 
 impl Cx {
     /// 排版一张 mermaid 图，返回 `(items, width, height)`（左上角在 `(0, 0)`，逻辑像素）。
-    /// 无法识别或不支持绘制的图返回 `None`（上层回退到 `merman` 渲染）。
+    /// 仅当源码无法识别或属于 Winc 尚未支持的图类型时返回 `None`。
     pub(crate) fn render_diagram(
         &mut self,
         source: &str,
@@ -417,7 +417,7 @@ impl Cx {
                 Rect::new(cx - w / 2.0, cy - h / 2.0, w, h)
             })
             .collect();
-        let (boxes, outer_first) = group_frames(&plan, flow.dir, look, out);
+        let (boxes, outer_first) = group_frames(&plan, &flow.groups, flow.dir, look, out);
         let (w, h) = if matches!(flow.dir, Dir::Down | Dir::Up) {
             (plan.cross, plan.along)
         } else {
@@ -508,7 +508,7 @@ impl Cx {
             return None;
         }
 
-        let remap_edges = |map: &[Option<usize>]| -> Vec<Edge> {
+        let remap_edges = |map: &[Option<usize>], g_map: &[Option<usize>]| -> Vec<Edge> {
             f.edges
                 .iter()
                 .filter_map(|e| {
@@ -516,6 +516,8 @@ impl Cx {
                     Some(Edge {
                         from,
                         to,
+                        from_group: e.from_group.and_then(|g| g_map[g]),
+                        to_group: e.to_group.and_then(|g| g_map[g]),
                         ..e.clone()
                     })
                 })
@@ -535,19 +537,23 @@ impl Cx {
                 remap[old_i] = Some(new_i);
                 nodes.push(f.nodes[old_i].clone());
             }
-            let edges = remap_edges(&remap);
+            let mut sub_g_remap = vec![None; f.groups.len()];
             let mut groups = Vec::new();
             for (oi, og) in f.groups.iter().enumerate() {
                 if !og.members.is_empty() && og.members.iter().all(|&m| remap[m].is_some()) {
                     absorbed_groups[oi] = true;
+                    sub_g_remap[oi] = Some(groups.len());
                     groups.push(Group {
+                        id: og.id.clone(),
                         title: og.title.clone(),
                         members: og.members.iter().filter_map(|&m| remap[m]).collect(),
                         // 当前子图外框已用 `dir` 排版，清掉避免无限递归；更内层子图保留局部方向。
                         dir: if oi == gi { None } else { og.dir },
+                        style: og.style.clone(),
                     });
                 }
             }
+            let edges = remap_edges(&remap, &sub_g_remap);
             let sub = Flow {
                 dir,
                 nodes,
@@ -583,22 +589,29 @@ impl Cx {
                 id: String::new(),
                 label: String::new(),
                 shape: Shape::Rect,
+                style: super::parser::NodeStyle::default(),
             });
             embedded.push((idx, items, size));
         }
-        let outer_edges = remap_edges(&outer_remap);
-        let outer_groups = f
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|&(oi, _)| !absorbed_groups[oi])
-            .map(|(_, g)| Group {
-                title: g.title.clone(),
-                members: g.members.iter().filter_map(|&m| outer_remap[m]).collect(),
-                dir: g.dir,
-            })
-            .filter(|g| !g.members.is_empty())
-            .collect();
+        let mut outer_g_remap = vec![None; f.groups.len()];
+        let mut outer_groups = Vec::new();
+        for (oi, g) in f.groups.iter().enumerate() {
+            if absorbed_groups[oi] {
+                continue;
+            }
+            let members: Vec<usize> = g.members.iter().filter_map(|&m| outer_remap[m]).collect();
+            if !members.is_empty() {
+                outer_g_remap[oi] = Some(outer_groups.len());
+                outer_groups.push(Group {
+                    id: g.id.clone(),
+                    title: g.title.clone(),
+                    members,
+                    dir: g.dir,
+                    style: g.style.clone(),
+                });
+            }
+        }
+        let outer_edges = remap_edges(&outer_remap, &outer_g_remap);
         let outer = Flow {
             dir: f.dir,
             nodes: outer_nodes,
@@ -622,7 +635,10 @@ impl Cx {
         let labels: Vec<Label> = f
             .nodes
             .iter()
-            .map(|n| self.label(&n.label, s, look.text, s * 14.0 * wrap))
+            .map(|n| {
+                let text_color = n.style.color.map(Color::hex).unwrap_or(look.text);
+                self.label(&n.label, s, text_color, s * 14.0 * wrap)
+            })
             .collect();
         let sizes: Vec<(f32, f32)> = f
             .nodes
@@ -666,17 +682,22 @@ impl Cx {
         };
 
         // 子图的框，外面的先画；标题等连线画完再写，不被线压住。
-        let (boxes, outer_first) = group_frames(&plan, f.dir, look, out);
+        let (boxes, outer_first) = group_frames(&plan, &f.groups, f.dir, look, out);
         let mut placed = Vec::new();
         for (k, edge) in f.edges.iter().enumerate() {
             let Some(route) = plan.routes[k].as_ref() else {
                 continue;
             };
             let ends = [edge.from, edge.to].map(|i| (f.nodes[i].shape, rect_of(i)));
-            let (points, label_at) = match &squared[k] {
+            let (mut points, label_at) = match &squared[k] {
                 Some(squared) => squared.clone(),
                 None => curve(&plan, route, f.dir, ends, edge.from == edge.to, s),
             };
+            let from_box = edge.from_group.and_then(|g| boxes.get(g).copied().flatten());
+            let to_box = edge.to_group.and_then(|g| boxes.get(g).copied().flatten());
+            if from_box.is_some() || to_box.is_some() {
+                clip_polyline_to_groups(&mut points, from_box, to_box);
+            }
             self.edge(edge, &points, s, look, out);
             if !edge.label.is_empty() {
                 let at = label_at.unwrap_or(points[points.len() / 2]);
@@ -693,7 +714,7 @@ impl Cx {
                 out.extend(sub_items.iter().map(|item| item.moved(r.x, r.y, 0)));
                 continue;
             }
-            draw_shape(node.shape, r, look, out);
+            draw_shape(node.shape, &node.style, r, look, out);
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let dy = if node.shape == Shape::Cylinder {
                 cylinder_ry(r.w) / 2.0
@@ -756,6 +777,7 @@ impl Cx {
 /// 返回各框的位置（框内没有节点时为 `None`，与 [`Plan::boxes`] 一一对应）和由外到内的顺序。
 fn group_frames(
     plan: &Plan,
+    groups: &[super::parser::Group],
     dir: Dir,
     look: Look,
     out: &mut Vec<Item>,
@@ -778,18 +800,112 @@ fn group_frames(
     });
     for &g in &outer_first {
         let Some(rect) = boxes[g] else { continue };
+        let style = groups.get(g).map(|gr| &gr.style);
+        let fill = style
+            .and_then(|st| st.fill)
+            .map(Color::hex)
+            .unwrap_or(look.group_fill);
+        let border = style
+            .and_then(|st| st.stroke)
+            .map(Color::hex)
+            .unwrap_or(look.group_border);
+        let width = style
+            .and_then(|st| st.stroke_width)
+            .unwrap_or(1.0)
+            .clamp(0.5, 6.0);
+        let dash = style.and_then(|st| st.dasharray);
         out.push(Item::Fill {
             rect,
-            color: look.group_fill,
+            color: fill,
             radius: GROUP_RADIUS,
         });
         out.push(Item::path(
-            outline(rect, GROUP_RADIUS),
-            1.0,
-            look.group_border,
+            dash_strokes(outline(rect, GROUP_RADIUS), dash),
+            width,
+            border,
         ));
     }
     (boxes, outer_first)
+}
+
+/// Liang-Barsky 线段与矩形求交：返回交集参数区间 `[t0, t1]`（位于 `[0.0, 1.0]` 内）。
+fn segment_rect_clip(a: Point, b: Point, r: Rect) -> Option<(f32, f32)> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [
+        (-dx, a.0 - r.x),
+        (dx, r.right() - a.0),
+        (-dy, a.1 - r.y),
+        (dy, r.bottom() - a.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-6 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return None;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return None;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+/// 将指向或来自子图的连线端点裁剪到对应子图外框边界，使箭头干净落在子图边框上。
+fn clip_polyline_to_groups(points: &mut Vec<Point>, from_box: Option<Rect>, to_box: Option<Rect>) {
+    let in_rect = |p: Point, r: Rect| {
+        p.0 >= r.x && p.0 <= r.right() && p.1 >= r.y && p.1 <= r.bottom()
+    };
+    let lerp = |a: Point, b: Point, t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+
+    if let Some(r) = to_box {
+        for i in 0..points.len().saturating_sub(1) {
+            let (a, b) = (points[i], points[i + 1]);
+            if !in_rect(a, r) {
+                if let Some((t0, _)) = segment_rect_clip(a, b, r) {
+                    let hit = lerp(a, b, t0);
+                    points.truncate(i + 1);
+                    if (hit.0 - a.0).hypot(hit.1 - a.1) > 0.5 {
+                        points.push(hit);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(r) = from_box {
+        for i in (0..points.len().saturating_sub(1)).rev() {
+            let (a, b) = (points[i], points[i + 1]);
+            if !in_rect(b, r) {
+                if let Some((_, t1)) = segment_rect_clip(a, b, r) {
+                    let hit = lerp(a, b, t1);
+                    let mut rest = Vec::with_capacity(points.len() - i);
+                    if (hit.0 - b.0).hypot(hit.1 - b.1) > 0.5 {
+                        rest.push(hit);
+                    }
+                    rest.extend_from_slice(&points[i + 1..]);
+                    *points = rest;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// 屏幕上的一点（逻辑像素）。
@@ -920,16 +1036,49 @@ fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, from: f32, to: f32, n: usize) -> 
         .collect()
 }
 
-/// 画节点的形状（填色和边框）。
-///
-/// 边框线宽为 1 逻辑像素。
-fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>) {
-    let (fill, border) = (look.fill, look.border);
-    let width = 1.0;
+/// 将一组描边按虚线样式 `(on, off)` 切分（支持直线与圆弧/圆）。
+fn dash_strokes(strokes: Vec<Stroke>, dash: Option<(f32, f32)>) -> Vec<Stroke> {
+    let Some((on, off)) = dash else {
+        return strokes;
+    };
+    let on = on.max(1.0);
+    let off = off.max(1.0);
+    let mut out = Vec::new();
+    for s in strokes {
+        match s {
+            Stroke::Line(ax, ay, bx, by) => {
+                out.extend(dashed(&[(ax, ay), (bx, by)], on, off));
+            }
+            Stroke::Circle(cx, cy, r) => {
+                let pts = ellipse(cx, cy, r, r, 0.0, std::f32::consts::TAU, 32);
+                out.extend(dashed(&pts, on, off));
+            }
+            Stroke::Arc(cx, cy, r, start, end) => {
+                let pts = ellipse(cx, cy, r, r, start, end, 8);
+                out.extend(dashed(&pts, on, off));
+            }
+        }
+    }
+    out
+}
+
+/// 画节点的形状（填色和边框），支持 `classDef` / `style` 的边框线宽、虚线与配色覆盖。
+fn draw_shape(
+    shape: Shape,
+    style: &super::parser::NodeStyle,
+    r: Rect,
+    look: Look,
+    out: &mut Vec<Item>,
+) {
+    let fill = style.fill.map(Color::hex).unwrap_or(look.fill);
+    let border = style.stroke.map(Color::hex).unwrap_or(look.border);
+    let width = style.stroke_width.unwrap_or(1.0).clamp(0.5, 6.0);
+    let dash = style.dasharray;
     let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
     let (cx, cy) = (x0 + r.w / 2.0, y0 + r.h / 2.0);
     let polygon = |points: Vec<(f32, f32)>, out: &mut Vec<Item>| {
-        out.push(Item::path(closed(&points), width, border));
+        let border_strokes = dash_strokes(closed(&points), dash);
+        out.push(Item::path(border_strokes, width, border));
         out.insert(out.len() - 1, Item::polygon(points, fill));
     };
     match shape {
@@ -944,7 +1093,7 @@ fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>) {
                 color: fill,
                 radius,
             });
-            out.push(Item::path(outline(r, radius), width, border));
+            out.push(Item::path(dash_strokes(outline(r, radius), dash), width, border));
             if shape == Shape::Subroutine {
                 let inset = r.h.min(16.0) / 2.0;
                 out.push(Item::path(

@@ -13,11 +13,11 @@ mod gantt;
 mod git;
 mod mindmap;
 
-pub use class::{Class, ClassBox, End, Relation};
-pub use er::{Attribute, Card, Entity, Er, Link};
+pub use class::{Class, End};
+pub use er::{Card, Er};
 pub use gantt::{Gantt, Task, format_time, month_start};
-pub use git::{Commit, CommitKind, Git};
-pub use mindmap::{MindNode, MindShape, Mindmap};
+pub use git::{CommitKind, Git};
+pub use mindmap::{MindShape, Mindmap};
 
 /// 一个 mermaid 图的结构。
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +94,90 @@ pub enum Shape {
     Bar,
 }
 
+/// 节点的自定义样式（来自 `classDef` / `class` / `:::` / `style`）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeStyle {
+    pub fill: Option<u32>,
+    pub stroke: Option<u32>,
+    pub color: Option<u32>,
+    pub stroke_width: Option<f32>,
+    pub dasharray: Option<(f32, f32)>,
+}
+
+impl NodeStyle {
+    fn merge(&mut self, other: &NodeStyle) {
+        if other.fill.is_some() {
+            self.fill = other.fill;
+        }
+        if other.stroke.is_some() {
+            self.stroke = other.stroke;
+        }
+        if other.color.is_some() {
+            self.color = other.color;
+        }
+        if other.stroke_width.is_some() {
+            self.stroke_width = other.stroke_width;
+        }
+        if other.dasharray.is_some() {
+            self.dasharray = other.dasharray;
+        }
+    }
+}
+
+/// 解析 `stroke-width:4px,stroke-dasharray:5 5,fill:#123456` 等样式属性串。
+fn parse_style_props(props: &str) -> NodeStyle {
+    let mut out = NodeStyle::default();
+    for part in props.split(',') {
+        let Some((k, v)) = part.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "fill" => out.fill = parse_hex_color(val),
+            "stroke" => out.stroke = parse_hex_color(val),
+            "color" => out.color = parse_hex_color(val),
+            "stroke-width" => {
+                let num = val.trim_end_matches("px").trim();
+                if let Ok(w) = num.parse::<f32>() {
+                    if w.is_finite() && w > 0.0 {
+                        out.stroke_width = Some(w);
+                    }
+                }
+            }
+            "stroke-dasharray" => {
+                let nums: Vec<f32> = val
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.trim_end_matches("px").parse::<f32>().ok())
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .collect();
+                if let Some(&on) = nums.first() {
+                    let off = nums.get(1).copied().unwrap_or(on);
+                    out.dasharray = Some((on, off));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_hex_color(s: &str) -> Option<u32> {
+    let hex = s.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok(),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let r = (v >> 8) & 0xf;
+            let g = (v >> 4) & 0xf;
+            let b = v & 0xf;
+            Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+        }
+        _ => None,
+    }
+}
+
 /// 流程图的一个节点。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -103,6 +187,8 @@ pub struct Node {
     pub label: String,
     /// 形状。
     pub shape: Shape,
+    /// 自定义样式（未指定时全为 `None`，回退主题默认样式）。
+    pub style: NodeStyle,
 }
 
 /// 连线的线型样式。
@@ -148,17 +234,25 @@ pub struct Edge {
     pub tail: Head,
     /// 连线至少跨越的层数：连字符每多一个增加一层（`--->` 为 2，`-->` 为 1）。
     pub span: usize,
+    /// 连线起点指向整个子图时对应的 [`Flow::groups`] 序号（绘制时裁到子图外框）。
+    pub from_group: Option<usize>,
+    /// 连线终点指向整个子图时对应的 [`Flow::groups`] 序号（绘制时裁到子图外框）。
+    pub to_group: Option<usize>,
 }
 
 /// `subgraph` 声明的一组节点及其外框。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
+    /// 源码中声明的子图 ID（用于连线目标与 `class`/`style` 匹配）。
+    pub id: Option<String>,
     /// 外框上的标题。
     pub title: String,
     /// 直接或间接属于该框的节点（[`Flow::nodes`] 的序号）。
     pub members: Vec<usize>,
     /// 子图内部声明的局部绘制方向（`direction TB/BT/LR/RL`），未声明时为 `None`。
     pub dir: Option<Dir>,
+    /// 子图外框的自定义样式（来自 `classDef`/`class`/`style`）。
+    pub style: NodeStyle,
 }
 
 /// 按节点与连线排布的流程图，状态图也排成这种结构。
@@ -429,6 +523,9 @@ fn flowchart(dir: Dir, lines: &[&str]) -> Option<Flow> {
         open: Vec::new(),
         ids: HashMap::new(),
         subgraphs: Vec::new(),
+        class_defs: HashMap::new(),
+        node_classes: HashMap::new(),
+        node_styles: HashMap::new(),
         members: 0,
         overflow: false,
     };
@@ -508,29 +605,207 @@ struct FlowBuilder {
     /// 尚未遇到 `end` 的 `subgraph`，内容为 [`Flow::groups`] 的序号，用于确定嵌套层级。
     open: Vec<usize>,
     /// 节点名到 [`Flow::nodes`] 中序号的对应关系。
-    ///
     ids: HashMap<String, usize>,
     /// `subgraph` 的名字。
     subgraphs: Vec<String>,
+    /// `classDef` 声明的样式表。
+    class_defs: HashMap<String, NodeStyle>,
+    /// 节点关联的样式类名列表（按声明顺序）。
+    node_classes: HashMap<String, Vec<String>>,
+    /// `style <id> ...` 声明的内联样式。
+    node_styles: HashMap<String, NodeStyle>,
     members: usize,
     overflow: bool,
 }
 
 impl FlowBuilder {
-    /// 整理子图成员并返回流程图。连线超过 `MAX_EDGES` 条，或有节点与子图同名（连线连到子图，
-    /// 布局只能连到节点）时返回 `None`。
+    /// 整理子图成员、解析指向/来自子图的连线、应用 `classDef`/`class`/`style` 样式并返回流程图。
     fn finish(mut self) -> Option<Flow> {
-        let named = |n: &Node| self.subgraphs.contains(&n.id);
-        if self.overflow || self.flow.edges.len() > MAX_EDGES || self.flow.nodes.iter().any(named) {
+        if self.overflow || self.flow.edges.len() > MAX_EDGES {
             return None;
         }
-        // 子图的成员也算进外面的子图。
-        let groups = &mut self.flow.groups;
-        for g in groups.iter_mut() {
+        for g in &mut self.flow.groups {
             g.members.sort_unstable();
             g.members.dedup();
         }
-        self.flow.groups.retain(|g| !g.members.is_empty());
+
+        // 建立「子图 ID -> 子图序号」映射（仅对非空子图生效；若子图为空则保留同名节点）。
+        let mut sg_by_id: HashMap<String, usize> = HashMap::new();
+        for (gi, g) in self.flow.groups.iter().enumerate() {
+            if !g.members.is_empty() {
+                if let Some(id) = &g.id {
+                    sg_by_id.entry(id.clone()).or_insert(gi);
+                }
+            }
+        }
+
+        // 找出因 `A --> SubgraphID` 或 `SubgraphID --> B` 而产生的占位节点。
+        let mut node_to_sg: HashMap<usize, usize> = HashMap::new();
+        for (ni, node) in self.flow.nodes.iter().enumerate() {
+            if let Some(&gi) = sg_by_id.get(&node.id) {
+                node_to_sg.insert(ni, gi);
+            }
+        }
+
+        if !node_to_sg.is_empty() {
+            for g in &mut self.flow.groups {
+                g.members.retain(|m| !node_to_sg.contains_key(m));
+            }
+            node_to_sg.retain(|_, gi| !self.flow.groups[*gi].members.is_empty());
+        }
+
+        let mut sg_referenced = vec![false; self.flow.groups.len()];
+        for edge in &self.flow.edges {
+            if let Some(&gi) = node_to_sg.get(&edge.from) {
+                sg_referenced[gi] = true;
+            }
+            if let Some(&gi) = node_to_sg.get(&edge.to) {
+                sg_referenced[gi] = true;
+            }
+        }
+
+        if !node_to_sg.is_empty() {
+            let group_count = self.flow.groups.len();
+            let mut hidden_edges: Vec<Edge> = Vec::new();
+            for (gi, g) in self.flow.groups.iter().enumerate() {
+                if !sg_referenced[gi] || g.members.len() < 2 {
+                    continue;
+                }
+                // 仅对不含子子图且内部无显式连线的叶子子图追加隐藏顺序边，避免内部节点横向摊开。
+                let has_child_group = (0..group_count).any(|oi| {
+                    oi != gi
+                        && !self.flow.groups[oi].members.is_empty()
+                        && self.flow.groups[oi].members.len() <= g.members.len()
+                        && self.flow.groups[oi]
+                            .members
+                            .iter()
+                            .all(|m| g.members.binary_search(m).is_ok())
+                });
+                if has_child_group {
+                    continue;
+                }
+                let has_internal_edge = self.flow.edges.iter().any(|e| {
+                    !node_to_sg.contains_key(&e.from)
+                        && !node_to_sg.contains_key(&e.to)
+                        && g.members.binary_search(&e.from).is_ok()
+                        && g.members.binary_search(&e.to).is_ok()
+                });
+                if has_internal_edge {
+                    continue;
+                }
+                for pair in g.members.windows(2) {
+                    if self.flow.edges.len() + hidden_edges.len() >= MAX_EDGES {
+                        break;
+                    }
+                    hidden_edges.push(Edge {
+                        from: pair[0],
+                        to: pair[1],
+                        label: String::new(),
+                        line: Line::Hidden,
+                        head: Head::None,
+                        tail: Head::None,
+                        span: 1,
+                        from_group: None,
+                        to_group: None,
+                    });
+                }
+            }
+            self.flow.edges.extend(hidden_edges);
+
+            let mut in_deg = vec![0usize; self.flow.nodes.len()];
+            let mut out_deg = vec![0usize; self.flow.nodes.len()];
+            for e in &self.flow.edges {
+                if !node_to_sg.contains_key(&e.from) && !node_to_sg.contains_key(&e.to) {
+                    out_deg[e.from] += 1;
+                    in_deg[e.to] += 1;
+                }
+            }
+            let entry_of = |gi: usize| -> usize {
+                let members = &self.flow.groups[gi].members;
+                *members
+                    .iter()
+                    .min_by_key(|&&m| (in_deg[m], m))
+                    .unwrap_or(&members[0])
+            };
+            let exit_of = |gi: usize| -> usize {
+                let members = &self.flow.groups[gi].members;
+                *members
+                    .iter()
+                    .min_by_key(|&&m| (out_deg[m], std::cmp::Reverse(m)))
+                    .unwrap_or(&members[members.len() - 1])
+            };
+
+            for edge in &mut self.flow.edges {
+                if let Some(&gi) = node_to_sg.get(&edge.from) {
+                    edge.from = exit_of(gi);
+                    edge.from_group = Some(gi);
+                }
+                if let Some(&gi) = node_to_sg.get(&edge.to) {
+                    edge.to = entry_of(gi);
+                    edge.to_group = Some(gi);
+                }
+            }
+
+            let mut remap: Vec<Option<usize>> = vec![None; self.flow.nodes.len()];
+            let mut new_nodes = Vec::with_capacity(self.flow.nodes.len() - node_to_sg.len());
+            for (old_i, node) in self.flow.nodes.into_iter().enumerate() {
+                if !node_to_sg.contains_key(&old_i) {
+                    remap[old_i] = Some(new_nodes.len());
+                    new_nodes.push(node);
+                }
+            }
+            self.flow.nodes = new_nodes;
+            for edge in &mut self.flow.edges {
+                edge.from = remap[edge.from]?;
+                edge.to = remap[edge.to]?;
+            }
+            for g in &mut self.flow.groups {
+                g.members = g.members.iter().filter_map(|&m| remap[m]).collect();
+                g.members.sort_unstable();
+                g.members.dedup();
+            }
+        }
+
+        for node in &mut self.flow.nodes {
+            if let Some(classes) = self.node_classes.get(&node.id) {
+                for cls in classes {
+                    if let Some(def) = self.class_defs.get(cls) {
+                        node.style.merge(def);
+                    }
+                }
+            }
+            if let Some(inline) = self.node_styles.get(&node.id) {
+                node.style.merge(inline);
+            }
+        }
+        for g in &mut self.flow.groups {
+            if let Some(id) = &g.id {
+                if let Some(classes) = self.node_classes.get(id) {
+                    for cls in classes {
+                        if let Some(def) = self.class_defs.get(cls) {
+                            g.style.merge(def);
+                        }
+                    }
+                }
+                if let Some(inline) = self.node_styles.get(id) {
+                    g.style.merge(inline);
+                }
+            }
+        }
+
+        let mut g_remap: Vec<Option<usize>> = vec![None; self.flow.groups.len()];
+        let mut kept_groups = Vec::with_capacity(self.flow.groups.len());
+        for (old_g, g) in self.flow.groups.into_iter().enumerate() {
+            if !g.members.is_empty() {
+                g_remap[old_g] = Some(kept_groups.len());
+                kept_groups.push(g);
+            }
+        }
+        self.flow.groups = kept_groups;
+        for edge in &mut self.flow.edges {
+            edge.from_group = edge.from_group.and_then(|g| g_remap[g]);
+            edge.to_group = edge.to_group.and_then(|g| g_remap[g]);
+        }
         Some(self.flow)
     }
 
@@ -547,6 +822,7 @@ impl FlowBuilder {
                     id: id.to_owned(),
                     label: id.to_owned(),
                     shape: Shape::Rect,
+                    style: NodeStyle::default(),
                 });
                 let i = self.flow.nodes.len() - 1;
                 self.ids.insert(id.to_owned(), i);
@@ -583,14 +859,19 @@ impl FlowBuilder {
                     }
                     _ => (rest, rest),
                 };
-                if !id.is_empty() && !id.contains(char::is_whitespace) {
+                let group_id = if !id.is_empty() && !id.contains(char::is_whitespace) {
                     self.subgraphs.push(id.to_owned());
-                }
+                    Some(id.to_owned())
+                } else {
+                    None
+                };
                 let title = label(title);
                 self.flow.groups.push(Group {
+                    id: group_id,
                     title,
                     members: Vec::new(),
                     dir: None,
+                    style: NodeStyle::default(),
                 });
                 self.open.push(self.flow.groups.len() - 1);
                 return;
@@ -608,7 +889,44 @@ impl FlowBuilder {
                 }
                 return;
             }
-            "classDef" | "class" | "style" | "linkStyle" | "click" | "accTitle" | "accDescr" => {
+            "classDef" => {
+                let rest = s["classDef".len()..].trim();
+                if let Some((name, props)) = rest.split_once(char::is_whitespace) {
+                    let style = parse_style_props(props);
+                    self.class_defs
+                        .entry(name.trim().to_owned())
+                        .or_default()
+                        .merge(&style);
+                }
+                return;
+            }
+            "class" => {
+                let rest = s["class".len()..].trim();
+                if let Some((ids_part, cls_part)) = rest.split_once(char::is_whitespace) {
+                    let cls = cls_part.trim();
+                    if !cls.is_empty() {
+                        for id in ids_part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            self.node_classes
+                                .entry(id.to_owned())
+                                .or_default()
+                                .push(cls.to_owned());
+                        }
+                    }
+                }
+                return;
+            }
+            "style" => {
+                let rest = s["style".len()..].trim();
+                if let Some((id, props)) = rest.split_once(char::is_whitespace) {
+                    let style = parse_style_props(props);
+                    self.node_styles
+                        .entry(id.trim().to_owned())
+                        .or_default()
+                        .merge(&style);
+                }
+                return;
+            }
+            "linkStyle" | "click" | "accTitle" | "accDescr" => {
                 return;
             }
             _ => {}
@@ -673,7 +991,14 @@ impl FlowBuilder {
             rest = after;
         }
         if let Some(after) = rest.strip_prefix(":::") {
-            rest = &after[id_end(after)..];
+            let cls_end = id_end(after);
+            if cls_end > 0 {
+                self.node_classes
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(after[..cls_end].to_owned());
+            }
+            rest = &after[cls_end..];
         }
         Some((i, rest))
     }
@@ -809,6 +1134,8 @@ fn edge(s: &str) -> Option<(Edge, &str)> {
             head,
             tail,
             span: dashes.saturating_sub(2).clamp(1, 16),
+            from_group: None,
+            to_group: None,
         },
         rest,
     ))
@@ -889,6 +1216,9 @@ fn state(lines: &[&str]) -> Option<Flow> {
         open: Vec::new(),
         ids: HashMap::new(),
         subgraphs: Vec::new(),
+        class_defs: HashMap::new(),
+        node_classes: HashMap::new(),
+        node_styles: HashMap::new(),
         members: 0,
         overflow: false,
     };
@@ -949,9 +1279,11 @@ fn state(lines: &[&str]) -> Option<Flow> {
                 };
                 let i = state_node(&mut b, &id, &scope, false);
                 b.flow.groups.push(Group {
+                    id: Some(id.clone()),
                     title,
                     members: vec![i],
                     dir: None,
+                    style: NodeStyle::default(),
                 });
                 b.open.push(b.flow.groups.len() - 1);
                 scopes.push(std::mem::replace(&mut scope, format!("@{id}")));
@@ -987,6 +1319,8 @@ fn state(lines: &[&str]) -> Option<Flow> {
                 head: Head::Arrow,
                 tail: Head::None,
                 span: 1,
+                from_group: None,
+                to_group: None,
             });
             continue;
         }
