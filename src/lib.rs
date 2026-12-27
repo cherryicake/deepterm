@@ -22,6 +22,7 @@ pub mod editor;
 pub mod file_manager;
 pub mod keymap;
 pub mod settings;
+pub mod settings_view;
 pub mod sidebar_view;
 pub mod single_instance;
 pub mod ssh_view;
@@ -42,7 +43,7 @@ pub use daemon;
 pub use ssh;
 pub use support as utils;
 
-pub use workspace::app_window::{AppWindow, NewWindow, Quit};
+pub use workspace::app_window::{AppWindow, NewWindow, OpenSettings, Quit};
 
 /// 测试二进制的分配计数器装配（见 [`utils::alloc_probe`]）。
 /// 仅 `cargo test`（lib 自身 harness）时存在；bench 由各自的

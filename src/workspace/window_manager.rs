@@ -4,11 +4,12 @@
 
 use gpui::{
     App, AppContext, BorrowAppContext, Entity, Global, WeakEntity, WindowBackgroundAppearance,
-    WindowDecorations, WindowOptions,
+    WindowDecorations, WindowHandle, WindowOptions,
 };
 
 use super::title_bar::TitleBar;
 use crate::AppWindow;
+use crate::settings_view::{SettingsPage, SettingsWindow};
 
 /// Manages all open DeepTerm windows.
 ///
@@ -20,13 +21,18 @@ pub struct WindowManager {
     /// `PersistenceManager` 时，后落盘的窗口会整体覆盖先落盘的窗口，
     /// 导致其他窗口的标签页与 SSH 会话全部丢失。因此只有主窗口写盘。
     main_window: Option<WeakEntity<AppWindow>>,
+    /// 单例 macOS 风格设置窗口句柄：重复打开时直接激活并切换页面。
+    settings_window: Option<WindowHandle<SettingsWindow>>,
 }
 
 impl Global for WindowManager {}
 
 impl WindowManager {
     pub fn init(cx: &mut App) {
-        cx.set_global(Self { main_window: None });
+        cx.set_global(Self {
+            main_window: None,
+            settings_window: None,
+        });
 
         // Quit the application when the last window is closed.
         cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
@@ -174,5 +180,88 @@ impl WindowManager {
         // 窗口打开失败要留痕（旧代码是 `if let Err(e)`），所以用带日志的
         // detach 而不是静默丢弃。
         gpui::TaskExt::detach_and_log_err(opened, cx);
+    }
+
+    /// 打开（或激活已有）macOS 风格独立设置窗口。
+    pub fn open_settings_window(cx: &mut App, initial_page: SettingsPage) {
+        if cx.has_global::<Self>()
+            && let Some(existing) = cx.global::<Self>().settings_window
+        {
+            let focused = existing.update(cx, |view, window, cx| {
+                view.navigate_to(initial_page, cx);
+                window.activate_window();
+            });
+            if focused.is_ok() {
+                return;
+            }
+            cx.update_global::<Self, _>(|this, _| {
+                this.settings_window = None;
+            });
+        }
+
+        let size = gpui::size(gpui::px(960.0), gpui::px(720.0));
+        let bounds = gpui::Bounds::centered(None, size, cx);
+
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(gpui::px(840.0), gpui::px(660.0))),
+                titlebar: Some(TitleBar::title_bar_options()),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("deepterm-settings".to_string()),
+                #[cfg(target_os = "macos")]
+                is_movable: false,
+                #[cfg(not(target_os = "macos"))]
+                is_movable: true,
+                window_background: WindowBackgroundAppearance::Blurred,
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let settings_window = cx.new(|cx| SettingsWindow::new(initial_page, window, cx));
+                window.defer(cx, |window, _cx| {
+                    window.activate_window();
+                });
+                settings_window
+            },
+        );
+
+        cx.spawn(async move |cx| {
+            match opened.await {
+                Ok(handle) => {
+                    let _ = cx.update(|cx| {
+                        if cx.has_global::<Self>() {
+                            cx.update_global::<Self, _>(|this, _| {
+                                this.settings_window = Some(handle);
+                            });
+                        }
+                    });
+                }
+                Err(err) => {
+                    log::error!("打开设置窗口失败: {err}");
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 从独立设置窗口（如「远程主机」页面）触发 SSH 连接，在当前已打开的主窗口中新建终端标签并激活窗口。
+    pub fn connect_ssh_host(config: crate::ssh::SshConnectionConfig, cx: &mut App) {
+        let mut target = None;
+        for handle in cx.windows() {
+            if let Some(app_handle) = handle.downcast::<AppWindow>() {
+                target = Some(app_handle);
+                break;
+            }
+        }
+        if let Some(app_handle) = target {
+            let _ = app_handle.update(cx, |app, window, cx| {
+                app.connect_ssh_host(&config, window, cx);
+                window.activate_window();
+            });
+        } else {
+            log::warn!("未找到可用的主窗口，无法发起 SSH 连接: {}", config.host);
+        }
     }
 }

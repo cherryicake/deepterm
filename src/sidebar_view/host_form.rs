@@ -1,12 +1,21 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FocusHandle, IntoElement, Render, SharedString, Window, div, px};
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, MouseButton, Render, SharedString,
+    Window, div, px,
+};
 
-use crate::components::button::{Button, ButtonVariants, Sizable, Size as ButtonSize};
+use crate::assets::Icon;
 use crate::components::callbacks::OptionalAppCallback;
-use crate::components::input::{EditorInput, InputState};
+use crate::components::input::InputState;
 use crate::components::macos_select::MacosSelect;
+use crate::settings_view::controls::{
+    macos_destructive_button, macos_inline_accent_button, macos_input, macos_input_compact,
+    macos_input_password, macos_primary_button, macos_secondary_button, macos_segmented,
+    row_divider, settings_card, settings_form_row, settings_row, settings_section,
+    tinted_label_color,
+};
 use crate::ssh::config::{AuthMethod, SshConnectionConfig, SshGlobalConfig};
 use crate::ssh::get_current_username;
 use crate::ssh::keychain::{KeychainItem, KeychainStore, classify_key_flavor};
@@ -40,17 +49,9 @@ impl AuthType {
 /// 对外暴露必须是用户的显式选择（自己把地址改成 `0.0.0.0`）。
 const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 
-/// 解析地址输入框：去空白后非空即原样采用（IPv6 用方括号形态 `[::1]`）。
-fn parse_address(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-/// 解析端口输入框：只接受 `0..=65535` 的十进制数。
-/// `0` 对远端端口是合法的「让服务器挑」，对本机目标端口则无意义，
-/// 由调用方决定要不要拒绝。
+/// 解析端口输入框：只接受 `1..=65535` 的十进制端口。
 fn parse_port(raw: &str) -> Option<u16> {
-    raw.trim().parse::<u16>().ok()
+    raw.trim().parse::<u16>().ok().filter(|p| *p > 0)
 }
 
 /// Host配置表单
@@ -79,17 +80,14 @@ pub struct NewHostForm {
 
     /// 已添加的端口转发规则（保存时写入 Host 配置）。
     port_forwards: Vec<crate::ssh::port_forward::PortForwardRule>,
-    /// 新增规则的草稿输入：远端 地址/端口 与 本机 地址/端口 各一对，
-    /// 用 `:` 分隔展示（ip 和 port 分框，而不是让用户手拼 `host:port`）。
-    forward_bind_host_input: Entity<InputState>,
-    forward_bind_port_input: Entity<InputState>,
-    forward_target_host_input: Entity<InputState>,
-    forward_target_port_input: Entity<InputState>,
+    /// 新增规则的端口草稿输入：仅需填写单个端口号，自动映射远端端口 → 本机 localhost 同端口。
+    forward_port_input: Entity<InputState>,
 
     error_message: Option<String>,
     success_message: Option<String>,
     on_cancel: OptionalAppCallback,
     on_saved: OptionalAppCallback,
+    on_deleted: OptionalAppCallback,
 }
 
 impl NewHostForm {
@@ -101,68 +99,50 @@ impl NewHostForm {
             let nickname_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("我的服务器")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
             });
             let hostname_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("192.168.1.100 或 example.com")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
             });
-            let port_input = cx.new(|cx| InputState::new(window, cx).font_size(px(13.0)));
+            let port_input = cx.new(|cx| InputState::new(window, cx).font_size(px(12.5)));
             port_input.update(cx, |input, cx| input.set_text("22", cx));
-            let username_input = cx.new(|cx| InputState::new(window, cx).font_size(px(13.0)));
+            let username_input = cx.new(|cx| InputState::new(window, cx).font_size(px(12.5)));
             username_input.update(cx, |input, cx| input.set_text(&default_username, cx));
             let password_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("保存到系统钥匙串")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
                     .masked(true)
             });
             let key_path_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("~/.ssh/id_ed25519")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
             });
             let key_passphrase_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("可选的密钥密码")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
                     .masked(true)
             });
             let credential_label_input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("DeepTerm 自动生成标签")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
             });
-            let forward_bind_host_input = cx.new(|cx| {
+            let forward_port_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(DEFAULT_BIND_HOST)
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
-            });
-            let forward_bind_port_input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("3801")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
-            });
-            let forward_target_host_input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("127.0.0.1")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
-            });
-            let forward_target_port_input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("3801")
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0))
+                    .placeholder("端口")
+                    .placeholder_font_size(px(12.0))
+                    .font_size(px(12.0))
             });
 
             let auth_labels: Vec<SharedString> = AuthType::all()
@@ -237,14 +217,12 @@ impl NewHostForm {
                 group_options: vec![None],
                 selected_group_id: None,
                 port_forwards: Vec::new(),
-                forward_bind_host_input,
-                forward_bind_port_input,
-                forward_target_host_input,
-                forward_target_port_input,
+                forward_port_input,
                 error_message: None,
                 success_message: None,
                 on_cancel: None,
                 on_saved: None,
+                on_deleted: None,
             };
             this.refresh_keychain_options(cx);
             this.refresh_group_options(cx);
@@ -293,6 +271,13 @@ impl NewHostForm {
         F: Fn(&mut App) + Send + Sync + 'static,
     {
         self.on_saved = Some(Box::new(callback));
+    }
+
+    pub fn on_deleted<F>(&mut self, callback: F)
+    where
+        F: Fn(&mut App) + Send + Sync + 'static,
+    {
+        self.on_deleted = Some(Box::new(callback));
     }
 
     fn refresh_keychain_options(&mut self, cx: &mut Context<Self>) {
@@ -355,14 +340,8 @@ impl NewHostForm {
         self.editing_config_id = None;
         self.selected_group_id = None;
         self.port_forwards.clear();
-        for input in [
-            &self.forward_bind_host_input,
-            &self.forward_bind_port_input,
-            &self.forward_target_host_input,
-            &self.forward_target_port_input,
-        ] {
-            input.update(cx, |input, cx| input.clear(cx));
-        }
+        self.forward_port_input
+            .update(cx, |input, cx| input.clear(cx));
         self.refresh_keychain_options(cx);
         self.refresh_group_options(cx);
         self.error_message = None;
@@ -623,89 +602,140 @@ impl NewHostForm {
         }
     }
 
+    fn delete_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing_id) = self.editing_config_id.clone() else {
+            return;
+        };
+        let display_name = {
+            let nick = self.nickname_input.read(cx).value().trim().to_string();
+            if !nick.is_empty() {
+                nick
+            } else {
+                let user = self.username_input.read(cx).value().trim().to_string();
+                let host = self.hostname_input.read(cx).value().trim().to_string();
+                format!("{user}@{host}")
+            }
+        };
+        let weak = cx.weak_entity();
+        let message = format!("确定要删除主机「{}」吗？此操作不可撤销。", display_name);
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            "确认删除主机",
+            Some(&message),
+            &["删除", "取消"],
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            if let Ok(0) = prompt.await
+                && let Some(entity) = weak.upgrade()
+            {
+                entity.update(cx, |this, cx| {
+                    if let Ok(mut global) = SshGlobalConfig::load_or_create() {
+                        global.remove_connection(&editing_id);
+                        let _ = global.save();
+                    }
+                    this.reset(cx);
+                    if let Some(ref cb) = this.on_deleted {
+                        cb(cx);
+                    } else if let Some(ref cb) = this.on_cancel {
+                        cb(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     // ─── Rendering helpers ───────────────────────────────────────────
 
     fn render_header(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme().ui;
-        let (title, subtitle) = if self.editing_config_id.is_some() {
-            ("编辑主机", "修改 SSH 主机配置")
+        let is_dark = cx.theme().appearance.is_dark();
+        let title = if self.editing_config_id.is_some() {
+            "编辑远程主机"
         } else {
-            ("添加新主机", "添加 SSH 主机配置")
+            "新建远程主机"
         };
         div()
             .id("new-host-form-header")
             .debug_selector(|| "new-host-form-header".to_string())
             .w_full()
-            .pb(px(16.))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme.text)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .mt(px(4.))
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child(subtitle),
-            )
-    }
-
-    fn render_row(
-        &self,
-        label: &str,
-        _required: bool,
-        control: impl IntoElement,
-        _cx: &App,
-    ) -> impl IntoElement {
-        let theme = _cx.theme().ui;
-        let label_text = label.to_string();
-
-        div()
-            .w_full()
+            .px(px(16.0))
+            .py(px(13.0))
+            .border_b_1()
+            .border_color(row_divider(theme, is_dark))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.))
+            .gap(px(10.0))
+            .child(
+                gpui::svg()
+                    .size(px(24.0))
+                    .path(Icon::Server.path())
+                    .text_color(theme.text)
+                    .flex_none(),
+            )
             .child(
                 div()
-                    .w(px(60.))
                     .flex()
-                    .justify_end()
-                    .child(div().text_sm().text_color(theme.text).child(label_text)),
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("更改仅保存在本机。"),
+                    ),
             )
-            .child(div().flex_1().min_w_0().child(control))
-    }
-
-    fn render_section_title(&self, title: &str, cx: &App) -> impl IntoElement {
-        let theme = cx.theme().ui;
-        div().w_full().pt(px(4.)).pb(px(2.)).child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text_subtle)
-                .child(title.to_string()),
-        )
     }
 
     fn render_message(&self, cx: &App) -> Option<impl IntoElement> {
         let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
         if let Some(ref err) = self.error_message {
             Some(
                 div()
                     .w_full()
-                    .child(div().text_sm().text_color(theme.error).child(err.clone()))
+                    .px(px(16.0))
+                    .pt(px(6.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(theme.error.opacity(if is_dark { 0.16 } else { 0.10 }))
+                            .border_1()
+                            .border_color(theme.error.opacity(0.32))
+                            .text_size(px(11.5))
+                            .text_color(theme.error)
+                            .child(err.clone()),
+                    )
                     .into_any_element(),
             )
         } else {
             self.success_message.as_ref().map(|succ| {
                 div()
                     .w_full()
+                    .px(px(16.0))
+                    .pt(px(6.0))
                     .child(
                         div()
-                            .text_sm()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(theme.success.opacity(if is_dark { 0.16 } else { 0.10 }))
+                            .border_1()
+                            .border_color(theme.success.opacity(0.32))
+                            .text_size(px(11.5))
                             .text_color(theme.success)
                             .child(succ.clone()),
                     )
@@ -714,262 +744,279 @@ impl NewHostForm {
         }
     }
 
-    /// 端口转发规则编辑器：列出已添加的规则，并提供一行
-    /// 「远端 地址:端口 -> 本机 地址:端口」的草稿。
-    ///
-    /// 逐条显示而不是一个总开关：转发本来就是多条规则（`ssh -R` 可以重复出现），
-    /// 一个开关没法表达「哪一条没建起来」。
-    ///
-    /// 地址与端口分框、用 `:` 连接：手拼 `host:port` 容易写错（IPv6 冒号歧义）
-    /// 也读不出结构。两侧地址框等宽（`flex_1`）、端口框定宽，中间 `->` 表达方向。
-    fn render_port_forwards(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().ui;
-        let rows = self.port_forwards.iter().enumerate().map(|(index, rule)| {
-            let text = rule.summary();
-            div()
-                .id(("forward-row", index))
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .bg(theme.elevated_background)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.text)
-                        .child(text),
-                )
-                .child(
-                    Button::new(("forward-remove", index))
-                        .label("移除")
-                        .ghost()
-                        .with_size(ButtonSize::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if index < this.port_forwards.len() {
-                                this.port_forwards.remove(index);
-                            }
-                            cx.notify();
-                        })),
-                )
-        });
+    /// 构造端口转发展示用的远端主机前缀（如 `zhousong@100.85.46.61`）。
+    fn forward_host_prefix(&self, cx: &App) -> String {
+        let host = self.hostname_input.read(cx).value().trim().to_string();
+        let user = self.username_input.read(cx).value().trim().to_string();
+        match (user.is_empty(), host.is_empty()) {
+            (false, false) => format!("{user}@{host}"),
+            (true, false) => host,
+            (false, true) => format!("{user}@host"),
+            (true, true) => "remote".to_string(),
+        }
+    }
 
-        // 草稿行：远端 [地址]:[端口] -> 本机 [地址]:[端口]。
-        // ip 和端口分成两个框、中间用 `:` 连接——让用户手拼 `host:port`
-        // 既容易写错（IPv6 冒号歧义）也读不出结构。
-        let colon = || {
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(theme.text_subtle)
-                .child(":")
+    /// 端口转发规则编辑器：单端口简洁输入（`<user>@<host>: [ 端口 ] → localhost:端口 [ 添加 ]`）。
+    fn render_port_forwards(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
+        let danger = theme.error;
+        let danger_text = tinted_label_color(danger, is_dark);
+        let host_prefix = self.forward_host_prefix(cx);
+        let mono_font = crate::sidebar_view::font_settings::platform_default_font_family();
+
+        let mut card_rows: Vec<AnyElement> = self
+            .port_forwards
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                let text = if rule.bind_host == DEFAULT_BIND_HOST
+                    && rule.target_host == DEFAULT_BIND_HOST
+                    && rule.bind_port == rule.target_port
+                {
+                    format!(
+                        "{host_prefix}:{} → localhost:{}",
+                        rule.bind_port, rule.target_port
+                    )
+                } else {
+                    rule.summary()
+                };
+                div()
+                    .id(("forward-row", index))
+                    .w_full()
+                    .min_h(px(34.0))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font.clone())
+                            .text_size(px(12.0))
+                            .text_color(theme.text)
+                            .truncate()
+                            .child(text),
+                    )
+                    .child(
+                        div()
+                            .id(("forward-remove", index))
+                            .h(px(22.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .bg(danger.opacity(if is_dark { 0.15 } else { 0.09 }))
+                            .hover(move |s| s.bg(danger.opacity(if is_dark { 0.25 } else { 0.16 })))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(danger_text)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if index < this.port_forwards.len() {
+                                    this.port_forwards.remove(index);
+                                }
+                                cx.notify();
+                            }))
+                            .child("移除"),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let typed_port = self.forward_port_input.read(cx).value().trim().to_string();
+        let local_preview = if typed_port.is_empty() {
+            "localhost:端口".to_string()
+        } else {
+            format!("localhost:{typed_port}")
         };
+
         let draft = div()
             .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.))
+            .justify_between()
+            .gap(px(8.0))
             .child(
                 div()
-                    .id("forward-bind-host-input")
-                    .debug_selector(|| "forward-bind-host-input".to_string())
                     .flex_1()
                     .min_w_0()
-                    .child(EditorInput::new(&self.forward_bind_host_input)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(180.0))
+                            .font_family(mono_font.clone())
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(format!("{host_prefix}:")),
+                    )
+                    .child(
+                        div()
+                            .id("forward-port-input")
+                            .debug_selector(|| "forward-port-input".to_string())
+                            .w(px(68.0))
+                            .flex_shrink_0()
+                            .child(macos_input_compact(
+                                &self.forward_port_input,
+                                window,
+                                cx,
+                                theme,
+                                is_dark,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("→"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono_font.clone())
+                            .text_size(px(12.0))
+                            .text_color(if typed_port.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.text
+                            })
+                            .child(local_preview),
+                    ),
             )
-            .child(colon())
-            .child(
-                div()
-                    .id("forward-bind-port-input")
-                    .debug_selector(|| "forward-bind-port-input".to_string())
-                    .w(px(56.))
-                    .flex_shrink_0()
-                    .child(EditorInput::new(&self.forward_bind_port_input)),
-            )
-            .child(
-                // 箭头：这条规则的方向（远端 -> 本机）。文字 `->` 比 chevron
-                // 图标更明确表达「转发到」；宽度固定，两侧地址框才能等宽。
-                div()
-                    .flex_shrink_0()
-                    .px(px(2.))
-                    .text_xs()
-                    .text_color(theme.text_subtle)
-                    .child("->"),
-            )
-            .child(
-                div()
-                    .id("forward-target-host-input")
-                    .debug_selector(|| "forward-target-host-input".to_string())
-                    .flex_1()
-                    .min_w_0()
-                    .child(EditorInput::new(&self.forward_target_host_input)),
-            )
-            .child(colon())
-            .child(
-                div()
-                    .id("forward-target-port-input")
-                    .debug_selector(|| "forward-target-port-input".to_string())
-                    .w(px(56.))
-                    .flex_shrink_0()
-                    .child(EditorInput::new(&self.forward_target_port_input)),
-            )
-            .child(
-                Button::new("forward-add")
-                    .label("添加")
-                    .with_size(ButtonSize::Small)
-                    .on_click(cx.listener(|this, _, _, cx| this.add_forward_draft(cx))),
-            );
+            .child(macos_inline_accent_button(
+                "forward-add",
+                "添加",
+                theme,
+                is_dark,
+                cx.listener(|this, _, _, cx| {
+                    this.add_forward_draft(cx);
+                }),
+            ))
+            .into_any_element();
+
+        card_rows.push(draft);
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            // 已配置规则之间排紧一点：6px 显得松散，3px 够区分各行即可。
-            .gap(px(3.))
-            // 与上方「地址 / 端口」标签文字的左边缘对齐：标签列 60px 内右对齐，
-            // text_sm 字号 14px、两个汉字 = 28px → 文字起点 60 - 28 = 32px。
-            .pl(px(32.))
-            .children(rows)
-            .child(draft)
+            .gap(px(6.0))
+            .child(settings_section(
+                "端口转发",
+                settings_card(card_rows, theme, is_dark),
+                theme,
+            ))
             .child(
                 div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.text_subtle)
-                    .child("远端 地址:端口 -> 本机 地址:端口；远端地址留空默认 127.0.0.1（只允许远端本机访问）"),
+                    .pl(px(2.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child("只需填写端口号，连接后将自动把远端端口转发到本机 localhost 对应端口。"),
             )
+            .into_any_element()
     }
 
-    /// 把草稿行加进规则列表。
-    ///
-    /// 四个框分别读远端 地址/端口 与本机 地址/端口；解析不出来就在表单上
-    /// 给出原因，而不是静默丢弃（用户会以为加上了）。
+    /// 把端口草稿加进转发规则列表（自动映射为 127.0.0.1:port → 127.0.0.1:port）。
     fn add_forward_draft(&mut self, cx: &mut Context<Self>) {
-        let bind_host_raw = self
-            .forward_bind_host_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let bind_port_raw = self
-            .forward_bind_port_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let target_host_raw = self
-            .forward_target_host_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let target_port_raw = self
-            .forward_target_port_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-
-        // 远端地址留空 = 默认绑回环（对外暴露必须显式填 0.0.0.0）
-        let bind_host = if bind_host_raw.is_empty() {
-            DEFAULT_BIND_HOST.to_string()
-        } else {
-            match parse_address(&bind_host_raw) {
-                Some(v) => v,
-                None => {
-                    self.error_message = Some(format!("远端地址 `{bind_host_raw}` 不合法"));
-                    cx.notify();
-                    return;
-                }
-            }
-        };
-        let Some(bind_port) = parse_port(&bind_port_raw) else {
-            self.error_message = Some(format!(
-                "远端端口 `{bind_port_raw}` 不合法：写 0-65535（0 = 让远端自己挑）"
-            ));
+        let port_raw = self.forward_port_input.read(cx).value().trim().to_string();
+        if port_raw.is_empty() {
+            self.error_message = Some("请填写端口号（1-65535）".to_string());
             cx.notify();
             return;
-        };
-        let Some(target_host) = parse_address(&target_host_raw) else {
-            self.error_message =
-                Some("本机地址不能为空：写服务监听的地址（通常是 127.0.0.1）".to_string());
-            cx.notify();
-            return;
-        };
-        let Some(target_port) = parse_port(&target_port_raw).filter(|p| *p > 0) else {
-            self.error_message = Some(format!("本机端口 `{target_port_raw}` 不合法：写 1-65535"));
+        }
+        let Some(port) = parse_port(&port_raw) else {
+            self.error_message = Some(format!("端口 `{port_raw}` 不合法：请填写 1-65535"));
             cx.notify();
             return;
         };
 
-        // 同一远端绑定重复添加没有意义（建立时会报「已登记过」），当场拦下。
-        // 端口 0 除外：那是「让远端挑端口」，多条并存是合法的。
-        if bind_port != 0
-            && self
-                .port_forwards
-                .iter()
-                .any(|r| r.bind_host == bind_host && r.bind_port == bind_port)
+        if self
+            .port_forwards
+            .iter()
+            .any(|r| r.bind_host == DEFAULT_BIND_HOST && r.bind_port == port)
         {
-            self.error_message = Some(format!("远端绑定 {bind_host}:{bind_port} 已经在列表里了"));
+            self.error_message = Some(format!("端口 {port} 已经在转发列表中"));
             cx.notify();
             return;
         }
 
         self.port_forwards
             .push(crate::ssh::port_forward::PortForwardRule {
-                bind_host,
-                bind_port,
-                target_host,
-                target_port,
+                bind_host: DEFAULT_BIND_HOST.to_string(),
+                bind_port: port,
+                target_host: DEFAULT_BIND_HOST.to_string(),
+                target_port: port,
                 description: String::new(),
             });
-        for input in [
-            &self.forward_bind_host_input,
-            &self.forward_bind_port_input,
-            &self.forward_target_host_input,
-            &self.forward_target_port_input,
-        ] {
-            input.update(cx, |input, cx| input.clear(cx));
-        }
+        self.forward_port_input
+            .update(cx, |input, cx| input.clear(cx));
         self.error_message = None;
         cx.notify();
     }
 
     fn render_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
+        let is_editing = self.editing_config_id.is_some();
+
         div()
             .id("new-host-form-footer")
             .debug_selector(|| "new-host-form-footer".to_string())
-            .mt_2()
+            .w_full()
+            .px(px(16.0))
+            .py(px(11.0))
+            .border_t_1()
+            .border_color(row_divider(theme, is_dark))
             .flex()
-            .gap(px(8.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(if is_editing {
+                macos_destructive_button(
+                    "new-host-delete",
+                    "删除主机…",
+                    theme,
+                    is_dark,
+                    cx.listener(|this, _, window, cx| this.delete_current(window, cx)),
+                )
+            } else {
+                div().into_any_element()
+            })
             .child(
-                div().flex_1().child(
-                    Button::new("new-host-cancel")
-                        .label("取消")
-                        .rounded(px(12.))
-                        .with_size(ButtonSize::Small)
-                        // .width(px(86.))
-                        .px(px(14.))
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                ),
-            )
-            .child(
-                div().flex_1().child(
-                    Button::new("new-host-save")
-                        .label("保存")
-                        .success()
-                        .rounded(px(12.))
-                        .with_size(ButtonSize::Small)
-                        // .width(px(86.))
-                        .px(px(14.))
-                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(macos_secondary_button(
+                        "new-host-cancel",
+                        "取消",
+                        theme,
+                        is_dark,
+                        cx.listener(|this, _, _, cx| this.cancel(cx)),
+                    ))
+                    .child(macos_primary_button(
+                        "new-host-save",
+                        "保存",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.save(cx)),
+                    )),
             )
     }
 }
@@ -977,26 +1024,143 @@ impl NewHostForm {
 crate::impl_focusable!(NewHostForm);
 
 impl Render for NewHostForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
+        let entity = cx.entity();
+
+        // ── 基本信息分组卡片 ──
+        let basic_rows = vec![
+            settings_form_row(
+                "主机地址",
+                macos_input(&self.hostname_input, window, cx, theme, is_dark),
+                theme,
+            ),
+            settings_form_row(
+                "名称",
+                macos_input(&self.nickname_input, window, cx, theme, is_dark),
+                theme,
+            ),
+            settings_form_row(
+                "端口 / 用户",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .flex_shrink_0()
+                            .child(macos_input(&self.port_input, window, cx, theme, is_dark)),
+                    )
+                    .child(div().flex_1().min_w_0().child(macos_input(
+                        &self.username_input,
+                        window,
+                        cx,
+                        theme,
+                        is_dark,
+                    ))),
+                theme,
+            ),
+            settings_row("分组", None, self.group_select.clone(), theme),
+        ];
+        let basic_section =
+            settings_section("主机详情", settings_card(basic_rows, theme, is_dark), theme);
+
+        // ── 身份认证分组卡片 ──
+        let active_auth = match self.auth_type {
+            AuthType::Agent => "agent",
+            AuthType::PrivateKey => "key",
+            AuthType::Password => "password",
+        };
+        let auth_entity = entity.clone();
+        let mut auth_rows = vec![settings_row(
+            "认证方式",
+            None,
+            macos_segmented(
+                "host-auth-type",
+                &[
+                    ("agent", "SSH Agent"),
+                    ("key", "私钥"),
+                    ("password", "密码"),
+                ],
+                active_auth,
+                theme,
+                is_dark,
+                move |value, _window, cx| {
+                    let next = match value {
+                        "key" => AuthType::PrivateKey,
+                        "password" => AuthType::Password,
+                        _ => AuthType::Agent,
+                    };
+                    auth_entity.update(cx, |this, cx| {
+                        if this.auth_type != next {
+                            this.auth_type = next;
+                            this.auth_type_select.update(cx, |select, cx| {
+                                select.set_selected(next.display_name(), cx);
+                            });
+                            this.refresh_keychain_options(cx);
+                            cx.notify();
+                        }
+                    });
+                },
+            ),
+            theme,
+        )];
+
+        if matches!(self.auth_type, AuthType::Password | AuthType::PrivateKey) {
+            auth_rows.push(settings_row(
+                "钥匙串",
+                None,
+                self.keychain_select.clone(),
+                theme,
+            ));
+            if self.selected_keychain_id.is_none() {
+                auth_rows.push(settings_form_row(
+                    "凭据标签",
+                    macos_input(&self.credential_label_input, window, cx, theme, is_dark),
+                    theme,
+                ));
+                if self.auth_type == AuthType::Password {
+                    auth_rows.push(settings_form_row(
+                        "密码",
+                        macos_input_password(&self.password_input, window, cx, theme, is_dark),
+                        theme,
+                    ));
+                } else {
+                    auth_rows.push(settings_form_row(
+                        "私钥路径",
+                        macos_input(&self.key_path_input, window, cx, theme, is_dark),
+                        theme,
+                    ));
+                    auth_rows.push(settings_form_row(
+                        "密钥口令",
+                        macos_input_password(
+                            &self.key_passphrase_input,
+                            window,
+                            cx,
+                            theme,
+                            is_dark,
+                        ),
+                        theme,
+                    ));
+                }
+            }
+        }
+        let auth_section =
+            settings_section("身份认证", settings_card(auth_rows, theme, is_dark), theme);
 
         div()
             .id("new-host-form-macos")
             .track_focus(&self.focus_handle)
-            .w(px(480.))
-            // min_h_0：让表单本体可被弹窗 max_height 夹到 600 多像素。
-            // 不写的话它的自动最小尺寸 = 内容高度，整块不收缩，退化成
-            // 「整个面板一起滚」（标题和按钮跟着内容跑）。
+            .w_full()
+            // min_h_0：让表单本体可被弹窗 max_height 夹住，确保标题和底部固定、中间独立滚动。
             .min_h_0()
-            .p(px(20.))
             .flex()
             .flex_col()
-            .gap(px(10.))
-            // ── 顶部标题固定 ──
-            // 表单被弹窗 max_height 夹住时，标题不参与滚动：滚动只发生在下面
-            // 那一段（flex_1 + min_h_0 把夹完之后的剩余高度全给它）。
             .child(self.render_header(cx))
-            // ── 中间内容单独滚动 ──
             .child(
                 div()
                     .id("new-host-form-scroll")
@@ -1004,184 +1168,27 @@ impl Render for NewHostForm {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .px(px(16.0))
+                    .py(px(12.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    // ── Basic Info ──
-                    .child(self.render_section_title("基本信息", cx))
-                    // 分组行与认证行同构：select 直接作 flex 子项取自然宽度。
-                    // 不能走 render_row 的 flex_1 包裹——那会把触发器拉满整列，
-                    // 弹窗锚在触发器全宽的左上角，跑到列首去（认证行是对的，照它修）。
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .w(px(60.))
-                                    .flex()
-                                    .justify_end()
-                                    .child(div().text_sm().text_color(theme.text).child("分组")),
-                            )
-                            .child(self.group_select.clone()),
-                    )
-                    .child(self.render_row(
-                        "昵称",
-                        false,
-                        EditorInput::new(&self.nickname_input),
-                        cx,
-                    ))
-                    .child(self.render_row(
-                        "地址",
-                        false,
-                        EditorInput::new(&self.hostname_input),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(16.))
-                            // Port group
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .w(px(140.))
-                                    .child(div().w(px(60.)).flex().justify_end().child(
-                                        div().text_sm().text_color(theme.text).child("端口"),
-                                    ))
-                                    .child(
-                                        div().w(px(68.)).child(EditorInput::new(&self.port_input)),
-                                    ),
-                            )
-                            // Username group (fixed width to align with above)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .w(px(324.))
-                                    .child(div().w(px(60.)).flex().justify_end().child(
-                                        div().text_sm().text_color(theme.text).child("用户名"),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(EditorInput::new(&self.username_input)),
-                                    ),
-                            ),
-                    )
-                    // ── Authentication ──
-                    .child(self.render_section_title("认证", cx))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .w(px(60.))
-                                    .flex()
-                                    .justify_end()
-                                    .child(div().text_sm().text_color(theme.text).child("方式")),
-                            )
-                            .child(self.auth_type_select.clone()),
-                    )
-                    .when(
-                        matches!(self.auth_type, AuthType::Password | AuthType::PrivateKey),
-                        |this| {
-                            this.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().w(px(60.)).flex().justify_end().child(
-                                        div().text_sm().text_color(theme.text).child("钥匙串"),
-                                    ))
-                                    .child(self.keychain_select.clone()),
-                            )
-                        },
-                    )
-                    .when(
-                        matches!(self.auth_type, AuthType::Password | AuthType::PrivateKey)
-                            && self.selected_keychain_id.is_none(),
-                        |this| {
-                            this.child(self.render_row(
-                                "标签",
-                                false,
-                                EditorInput::new(&self.credential_label_input),
-                                cx,
-                            ))
-                        },
-                    )
-                    .when(
-                        matches!(self.auth_type, AuthType::Password)
-                            && self.selected_keychain_id.is_none(),
-                        |this| {
-                            this.child(self.render_row(
-                                "密码",
-                                false,
-                                EditorInput::new(&self.password_input).mask_toggle(),
-                                cx,
-                            ))
-                        },
-                    )
-                    .when(
-                        matches!(self.auth_type, AuthType::PrivateKey)
-                            && self.selected_keychain_id.is_none(),
-                        |this| {
-                            this.child(self.render_row(
-                                "密钥路径",
-                                false,
-                                EditorInput::new(&self.key_path_input),
-                                cx,
-                            ))
-                        },
-                    )
-                    // ── Port forward ──
-                    .child(self.render_section_title("端口转发（把本机服务暴露到远端）", cx))
-                    .child(self.render_port_forwards(cx)),
+                    .gap(px(12.0))
+                    .child(basic_section)
+                    .child(auth_section)
+                    .child(self.render_port_forwards(window, cx)),
             )
-            // ── 底部固定 ──
-            // 提示与按钮都留在滚动区之外：内容再长，取消/保存也始终可见，
-            // 校验错误（如「主机地址不能为空」）不用滚回顶部才发现。
             .children(self.render_message(cx))
             .child(self.render_buttons(cx))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn blank_address_is_rejected_so_caller_can_default_it() {
-        // 远端地址留空默认绑回环由 add_forward_draft 负责；解析器只认
-        // 「非空即原样采用」，空白串必须报 None 而不是空串。
-        assert_eq!(parse_address(""), None);
-        assert_eq!(parse_address("   "), None);
-        assert_eq!(parse_address("0.0.0.0"), Some("0.0.0.0".to_string()));
-        assert_eq!(parse_address(" [::1] "), Some("[::1]".to_string()));
-    }
-
-    #[test]
-    fn ports_are_strictly_decimal_u16() {
+    fn ports_are_strictly_decimal_1_to_65535() {
         assert_eq!(parse_port("3801"), Some(3801));
-        // 0 对远端端口合法（让服务器挑端口）；本机端口由调用方拒绝 0
-        assert_eq!(parse_port("0"), Some(0));
+        assert_eq!(parse_port("0"), None, "0 端口应被拒绝");
         assert_eq!(parse_port("65535"), Some(65535));
         assert_eq!(parse_port("65536"), None, "越界端口");
         assert_eq!(parse_port(""), None);
@@ -1230,28 +1237,24 @@ mod view_tests {
             window.draw(cx).clear(cx);
         });
 
-        // 填一条规则并添加：远端地址留空 → 默认绑回环
+        // 只需填写单个端口并添加：自动映射 127.0.0.1:port → 127.0.0.1:port
         cx.update(|cx| {
             form.update(cx, |form, cx| {
                 form.hostname_input
                     .update(cx, |input, cx| input.set_text("example.com", cx));
-                form.forward_bind_port_input
+                form.forward_port_input
                     .update(cx, |input, cx| input.set_text("3801", cx));
-                form.forward_target_host_input
-                    .update(cx, |input, cx| input.set_text("127.0.0.1", cx));
-                form.forward_target_port_input
-                    .update(cx, |input, cx| input.set_text("8080", cx));
                 form.add_forward_draft(cx);
 
                 assert_eq!(form.port_forwards.len(), 1, "草稿应被加进规则列表");
                 let rule = &form.port_forwards[0];
-                assert_eq!(rule.bind_host, "127.0.0.1", "远端地址留空默认绑回环");
+                assert_eq!(rule.bind_host, "127.0.0.1");
                 assert_eq!(rule.bind_port, 3801);
                 assert_eq!(rule.target_host, "127.0.0.1");
-                assert_eq!(rule.target_port, 8080);
+                assert_eq!(rule.target_port, 3801);
                 assert!(form.error_message.is_none(), "合法输入不该报错");
                 assert_eq!(
-                    form.forward_bind_port_input.read(cx).value().as_ref(),
+                    form.forward_port_input.read(cx).value().as_ref(),
                     "",
                     "添加后草稿应清空，方便连着加下一条"
                 );
@@ -1266,72 +1269,39 @@ mod view_tests {
         // 坏输入：报错且不产生规则
         cx.update(|cx| {
             form.update(cx, |form, cx| {
-                form.forward_bind_port_input
+                form.forward_port_input
                     .update(cx, |input, cx| input.set_text("bad-port", cx));
-                form.forward_target_host_input
-                    .update(cx, |input, cx| input.set_text("127.0.0.1", cx));
-                form.forward_target_port_input
-                    .update(cx, |input, cx| input.set_text("8080", cx));
                 form.add_forward_draft(cx);
                 assert_eq!(form.port_forwards.len(), 1, "非法输入不该加规则");
                 assert!(form.error_message.is_some(), "非法输入必须给出原因");
             });
         });
 
-        // 重复的远端绑定当场拦下（端口 0 除外：让远端挑端口可多条并存）
+        // 重复端口当场拦下
         cx.update(|cx| {
             form.update(cx, |form, cx| {
-                form.forward_bind_port_input
+                form.forward_port_input
                     .update(cx, |input, cx| input.set_text("3801", cx));
-                form.forward_target_host_input
-                    .update(cx, |input, cx| input.set_text("127.0.0.1", cx));
-                form.forward_target_port_input
-                    .update(cx, |input, cx| input.set_text("9000", cx));
                 form.add_forward_draft(cx);
-                assert_eq!(form.port_forwards.len(), 1, "重复的远端绑定不该加进去");
+                assert_eq!(form.port_forwards.len(), 1, "重复端口不该加进去");
                 assert!(
                     form.error_message
                         .as_deref()
                         .unwrap_or("")
-                        .contains("已经在列表里"),
+                        .contains("已经在转发列表"),
                     "重复添加必须说明原因：{:?}",
                     form.error_message
                 );
             });
         });
 
-        // 布局：两侧地址框等宽（同一条规则的两端，一宽一窄读不出「A -> B」），
-        // 端口框定宽且等宽，顺序为 远端地址 : 端口 -> 本机地址 : 端口。
-        // debug_bounds 在 VisualTestContext 上（TestAppContext 没有）。
+        // 布局：单个紧凑端口输入框应正确渲染
         let mut visual = gpui::VisualTestContext::from_window(handle, cx);
         visual.run_until_parked();
-        let bind_host = visual
-            .debug_bounds("forward-bind-host-input")
-            .expect("远端地址框应有布局");
-        let bind_port = visual
-            .debug_bounds("forward-bind-port-input")
-            .expect("远端端口框应有布局");
-        let target_host = visual
-            .debug_bounds("forward-target-host-input")
-            .expect("本机地址框应有布局");
-        let target_port = visual
-            .debug_bounds("forward-target-port-input")
-            .expect("本机端口框应有布局");
-        assert_eq!(
-            bind_host.size.width, target_host.size.width,
-            "两侧地址框宽度必须一致：远端 {:?} vs 本机 {:?}",
-            bind_host.size.width, target_host.size.width
-        );
-        assert_eq!(
-            bind_port.size.width, target_port.size.width,
-            "两个端口框宽度必须一致"
-        );
-        assert!(
-            bind_host.right() <= bind_port.left()
-                && bind_port.right() <= target_host.left()
-                && target_host.right() <= target_port.left(),
-            "顺序应为 远端地址:端口 -> 本机地址:端口"
-        );
+        let port_input = visual
+            .debug_bounds("forward-port-input")
+            .expect("端口输入框应有布局");
+        assert!(port_input.size.width > px(0.), "端口框应有正宽度");
 
         // 移除
         cx.update(|cx| {
@@ -1419,7 +1389,7 @@ mod view_tests {
             .debug_bounds("new-host-form-footer")
             .expect("按钮区应有布局");
         let draft = visual
-            .debug_bounds("forward-bind-host-input")
+            .debug_bounds("forward-port-input")
             .expect("草稿行应有布局");
 
         assert!(
@@ -1479,7 +1449,7 @@ mod view_tests {
             .debug_bounds("new-host-form-footer")
             .expect("按钮区应有布局");
         let draft = visual
-            .debug_bounds("forward-bind-host-input")
+            .debug_bounds("forward-port-input")
             .expect("草稿行应有布局");
 
         assert!(

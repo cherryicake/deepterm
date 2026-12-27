@@ -192,7 +192,7 @@ impl Modal {
             min_width: None,
             min_height: None,
             padding: Some(px(24.0)),
-            rounded: Some(px(16.0)),
+            rounded: Some(px(20.0)),
             top_padding: None,
             children: Vec::new(),
             close_on_backdrop: true,
@@ -322,6 +322,7 @@ impl RenderOnce for Modal {
         let panel_anim_id: ElementId = ("modal-panel-anim", epoch).into();
 
         let has_max_h = self.max_height.is_some();
+        let is_dark = cx.theme().appearance.is_dark();
         let panel = div()
             .id("modal-panel")
             .debug_selector(|| "modal-panel-bounds".to_string())
@@ -330,7 +331,7 @@ impl RenderOnce for Modal {
             .items_center()
             .bg(theme.elevated_background)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.text.opacity(if is_dark { 0.06 } else { 0.05 }))
             .text_color(theme.text)
             .when_some(self.rounded, |this, r| this.rounded(r))
             .when_some(self.width, |this, w| this.w(w))
@@ -342,14 +343,10 @@ impl RenderOnce for Modal {
             .when_some(self.padding, |this, p| this.p(p))
             .when(has_max_h, |this| this.overflow_y_scroll())
             .shadow(vec![BoxShadow {
-                color: theme.shadow.opacity(if cx.theme().appearance.is_dark() {
-                    0.48
-                } else {
-                    0.24
-                }),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(32.),
-                spread_radius: px(-8.),
+                color: theme.shadow.opacity(if is_dark { 0.56 } else { 0.22 }),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(40.),
+                spread_radius: px(-6.),
                 inset: false,
             }])
             .occlude()

@@ -1,8 +1,12 @@
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, IntoElement, Render, Window, div, px};
 
-use crate::components::button::{Button, ButtonVariants, Sizable, Size as ButtonSize};
-use crate::components::input::{EditorInput, InputState};
+use crate::assets::Icon;
+use crate::components::input::InputState;
+use crate::settings_view::controls::{
+    macos_input, macos_primary_button, macos_secondary_button, row_divider, settings_card,
+    settings_form_row,
+};
 use crate::theme::ActiveTheme;
 
 pub enum FolderDialogMode {
@@ -38,8 +42,8 @@ impl FolderNameDialog {
             let input = cx.new(|cx| {
                 let mut state = InputState::new(window, cx)
                     .placeholder(placeholder)
-                    .placeholder_font_size(px(13.0))
-                    .font_size(px(13.0));
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5));
                 if !initial.is_empty() {
                     state.set_text(&initial, cx);
                     state.selected_range = (0..initial.len()).into();
@@ -105,59 +109,119 @@ impl FolderNameDialog {
 crate::impl_focusable!(FolderNameDialog);
 
 impl Render for FolderNameDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
         let title = match &self.mode {
             FolderDialogMode::Create => "新建文件夹",
             FolderDialogMode::Rename { .. } => "重命名文件夹",
         };
         let subtitle = match &self.mode {
-            FolderDialogMode::Create => "输入文件夹名称（1-20字符）",
-            FolderDialogMode::Rename { .. } => "修改文件夹名称",
+            FolderDialogMode::Create => "用于归类远程主机（1–20 个字符）。",
+            FolderDialogMode::Rename { .. } => "修改当前分组的显示名称。",
         };
+
+        let header = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(13.0))
+            .border_b_1()
+            .border_color(row_divider(theme, is_dark))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(11.0))
+            .child(
+                gpui::svg()
+                    .size(px(24.0))
+                    .path(Icon::Folder.path())
+                    .text_color(theme.text)
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child(subtitle),
+                    ),
+            );
+
+        let body = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(settings_card(
+                vec![settings_form_row(
+                    "名称",
+                    macos_input(&self.input, window, cx, theme, is_dark),
+                    theme,
+                )],
+                theme,
+                is_dark,
+            ))
+            .when_some(self.error_message.clone(), |this, err| {
+                this.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(theme.error.opacity(if is_dark { 0.16 } else { 0.10 }))
+                        .border_1()
+                        .border_color(theme.error.opacity(0.32))
+                        .text_size(px(11.5))
+                        .text_color(theme.error)
+                        .child(err),
+                )
+            });
+
+        let footer = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(11.0))
+            .border_t_1()
+            .border_color(row_divider(theme, is_dark))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(macos_secondary_button(
+                "folder-cancel",
+                "取消",
+                theme,
+                is_dark,
+                cx.listener(|this, _, _, cx| this.cancel(cx)),
+            ))
+            .child(macos_primary_button(
+                "folder-confirm",
+                "确定",
+                theme,
+                cx.listener(|this, _, _, cx| this.confirm(cx)),
+            ));
 
         div()
             .id("folder-dialog")
             .track_focus(&self.focus_handle)
-            .w(px(400.))
-            .p(px(20.))
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme.text)
-                    .child(title),
-            )
-            .child(div().text_sm().text_color(theme.text_muted).child(subtitle))
-            .when_some(self.error_message.clone(), |this, err| {
-                this.child(div().text_sm().text_color(theme.error).child(err))
-            })
-            .child(EditorInput::new(&self.input))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .justify_end()
-                    .child(
-                        Button::new("folder-cancel")
-                            .label("取消")
-                            .rounded(px(10.))
-                            .with_size(ButtonSize::Small)
-                            .px(px(14.))
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                    )
-                    .child(
-                        Button::new("folder-confirm")
-                            .label("确定")
-                            .success()
-                            .rounded(px(10.))
-                            .with_size(ButtonSize::Small)
-                            .px(px(14.))
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
-                    ),
-            )
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }

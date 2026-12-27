@@ -88,13 +88,25 @@ impl MarkdownStyle {
         let ui = &theme.ui;
         let is_dark = theme.appearance.is_dark();
 
-        // Typora / Notion 阅读体验：正文使用系统无衬线栈（非等宽），
-        // 15px / 1.75 行高，段间距靠容器 margin 统一控制，
-        // 参考 github-markdown-css + Notion 的柔和留白。
+        // Typora / Notion 阅读体验：正文默认使用系统无衬线栈（非等宽）、
+        // 15px / 400 字重 / 1.75 行高，并支持通过 FontState 自定义字体族、字号与字重。
+        let (md_family, md_size, md_weight) = cx
+            .try_global::<crate::settings::FontState>()
+            .map(|font_state| {
+                (
+                    font_state.settings.markdown_font_family.clone(),
+                    font_state.settings.markdown_font_size,
+                    font_state.settings.markdown_font_weight,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), 15.0, 400.0));
+
         let mut base_text_style = window.text_style();
         base_text_style.refine(&TextStyleRefinement {
             color: Some(ui.text),
-            font_size: Some(px(15.).into()),
+            font_family: (!md_family.is_empty()).then(|| SharedString::from(md_family)),
+            font_size: Some(px(md_size).into()),
+            font_weight: Some(gpui::FontWeight(md_weight)),
             line_height: Some(rems(1.75).into()),
             white_space: Some(WhiteSpace::Normal),
             ..Default::default()

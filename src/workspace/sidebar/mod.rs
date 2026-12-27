@@ -27,7 +27,7 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, App, BoxShadow, Context, CursorStyle, Element, Entity, EventEmitter,
     GlobalElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Subscription, WeakEntity, Window,
+    MouseUpEvent, Pixels, Render, SharedString, Subscription, WeakEntity, Window,
     WindowControlArea, anchored, deferred, div, ease_in_out, point, px,
 };
 
@@ -39,14 +39,10 @@ use crate::file_manager::file_tree_event::FileTreeEvent;
 use crate::file_manager::filesystem::{FileSystem, LocalFileSystem, RemoteFileSystem};
 use crate::sidebar_view::file_tree::{FileTreePanel, FileTreePanelTabs, SidebarFileTree};
 use crate::sidebar_view::file_tree_panel_tabs::{self, TAB_ITEMS};
-use crate::sidebar_view::font_view::FontSettingsView;
-use crate::sidebar_view::host_view::HostView;
-use crate::sidebar_view::keychain_view::KeychainSidebarView;
 use crate::sidebar_view::style::{
     border_color, glass_bg, glass_bottom_shade, glass_top_highlight, hover_bg, round_icon_button,
     row_selection_state,
 };
-use crate::sidebar_view::theme_view;
 use crate::ssh::SshConnectionConfig;
 use crate::terminal_view::TerminalView;
 use crate::theme::ActiveTheme;
@@ -159,6 +155,7 @@ impl SidebarMenuSection {
 #[derive(Clone)]
 pub enum SidebarEvent {
     TabGroupsChanged,
+    /// 打开 macOS 风格独立设置窗口。
     /// 文件树根目录工具栏：展开并定位活动编辑器文件。
     LocateActiveFile,
     /// 文件树 Esc：焦点回到当前活动终端。
@@ -277,10 +274,6 @@ impl std::fmt::Debug for SidebarEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarView {
     Menu,
-    Theme,
-    Font,
-    Host,
-    Keychain,
     FileTree,
 }
 
@@ -305,13 +298,6 @@ pub struct MacosSidebar {
     section_epochs: Vec<u32>,
     hovered_section: Option<usize>,
     current_view: SidebarView,
-    theme_scroll_handle: ScrollHandle,
-    /// 主题视图的搜索过滤词（空 = 不过滤）。此前主题搜索框是纯装饰。
-    theme_search_query: String,
-    font_scroll_handle: ScrollHandle,
-    font_view: Option<Entity<FontSettingsView>>,
-    host_view: Option<Entity<HostView>>,
-    keychain_view: Option<Entity<KeychainSidebarView>>,
     file_tree_view: Option<Entity<SidebarFileTree>>,
     file_tree_target_label: Option<String>,
     file_tree_terminal_view: Option<Entity<TerminalView>>,
@@ -347,22 +333,7 @@ impl MacosSidebar {
             animating_out: false,
             epoch: 0,
             selected_id: Some(DEFAULT_TAB_GROUP_ID.to_string()),
-            sections: vec![
-                SidebarMenuSection::new(
-                    Some("已保存"),
-                    vec![
-                        SidebarMenuItem::new("host", "Host", Some(Icon::Host)),
-                        SidebarMenuItem::new("keychain", "Keychain", Some(Icon::KeyShield)),
-                    ],
-                ),
-                SidebarMenuSection::new(
-                    Some("偏好设置"),
-                    vec![
-                        SidebarMenuItem::new("themes", "主题", Some(Icon::Theme)),
-                        SidebarMenuItem::new("font", "字体", Some(Icon::Font)),
-                    ],
-                ),
-            ],
+            sections: Vec::new(),
             tab_groups: Vec::new(),
             tab_group_tabs: HashMap::new(),
             tab_groups_collapsed: false,
@@ -372,15 +343,9 @@ impl MacosSidebar {
             tab_groups_hovered: false,
             hovered_tab_group_id: None,
             next_tab_group_id: 0,
-            section_epochs: vec![0; 2],
+            section_epochs: Vec::new(),
             hovered_section: None,
             current_view: SidebarView::Menu,
-            theme_scroll_handle: ScrollHandle::new(),
-            theme_search_query: String::new(),
-            font_scroll_handle: ScrollHandle::new(),
-            font_view: None,
-            host_view: None,
-            keychain_view: None,
             file_tree_view: None,
             file_tree_target_label: None,
             file_tree_terminal_view: None,
@@ -535,40 +500,9 @@ impl MacosSidebar {
         self.file_tree_view.clone()
     }
 
-    /// 设置字体设置视图
-    pub fn set_font_view(&mut self, view: Entity<FontSettingsView>) {
-        self.font_view = Some(view);
-    }
-
-    /// 设置 Host 视图
-    pub fn set_host_view(&mut self, view: Entity<HostView>) {
-        self.host_view = Some(view);
-    }
-
-    /// 设置 Keychain 视图
-    pub fn set_keychain_view(&mut self, view: Entity<KeychainSidebarView>) {
-        self.keychain_view = Some(view);
-    }
-
     /// 处理侧边栏菜单项点击，统一封装导航逻辑。
     pub fn handle_item_select(&mut self, id: &str, cx: &mut Context<Self>) {
         match id {
-            "themes" => {
-                self.select_item(id);
-                self.navigate_to(SidebarView::Theme);
-            }
-            "font" => {
-                self.select_item(id);
-                self.navigate_to(SidebarView::Font);
-            }
-            "host" => {
-                self.select_item(id);
-                self.navigate_to(SidebarView::Host);
-            }
-            "keychain" => {
-                self.select_item(id);
-                self.navigate_to(SidebarView::Keychain);
-            }
             "__back" => self.go_back(cx),
             _ => self.select_item(id),
         }
@@ -747,10 +681,6 @@ impl Render for MacosSidebar {
             .child(drag_region)
             .child(match self.current_view {
                 SidebarView::Menu => self.render_menu_content(cx, theme).into_any_element(),
-                SidebarView::Theme => self.render_theme_content(cx, theme).into_any_element(),
-                SidebarView::Font => self.render_font_content(cx, theme).into_any_element(),
-                SidebarView::Host => self.render_host_content().into_any_element(),
-                SidebarView::Keychain => self.render_keychain_content().into_any_element(),
                 SidebarView::FileTree => self.render_file_tree_content(cx).into_any_element(),
             })
             // 文件树的滚动条挂在 `inner` 这一层：它需要贴的是**面板**边界

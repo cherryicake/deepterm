@@ -3,8 +3,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use deepterm::{
-    AppWindow, NewWindow, Quit, builtin_commands::executor::init_global_executor,
-    ssh_view::picker::ShowSshPicker, workspace::window_manager::WindowManager,
+    AppWindow, NewWindow, OpenSettings, Quit, builtin_commands::executor::init_global_executor,
+    settings_view::SettingsPage, ssh_view::picker::ShowSshPicker,
+    workspace::window_manager::WindowManager,
 };
 use gpui::App;
 
@@ -116,8 +117,23 @@ fn main() {
                     deepterm::keymap::binding("secondary-q", Quit, None, cx),
                     deepterm::keymap::binding("secondary-k", ShowSshPicker, None, cx),
                     deepterm::keymap::binding("secondary-n", NewWindow, None, cx),
+                    deepterm::keymap::binding("secondary-,", OpenSettings, None, cx),
                 ],
             );
+            cx.set_menus(vec![gpui::Menu {
+                name: "DeepTerm".into(),
+                items: vec![
+                    gpui::MenuItem::action("设置…", OpenSettings),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action("新建窗口", NewWindow),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action("退出 DeepTerm", Quit),
+                ],
+                disabled: false,
+            }]);
+            cx.on_action(|_: &OpenSettings, cx| {
+                WindowManager::open_settings_window(cx, SettingsPage::General);
+            });
             cx.on_action(|_: &Quit, cx| {
                 // 退出前同步落盘所有窗口的待保存会话：
                 // defer_save_session 是 300ms 防抖任务，若刚变更完立刻退出，

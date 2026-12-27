@@ -25,9 +25,7 @@ use gpui::{
 use crate::components::macos_select::{MacosSelect, SelectPopupPosition};
 use crate::components::notification::{NotificationKind, NotificationManager};
 use crate::editor::{Editor, FileTreeEditorState, FileTreeKey};
-use crate::sidebar_view::font_view::FontSettingsView;
-use crate::sidebar_view::host_view::HostView;
-use crate::sidebar_view::keychain_view::KeychainSidebarView;
+use crate::settings_view::SettingsPage;
 use crate::ssh_view::picker::{ShowSshPicker, SshPicker};
 use crate::theme::ActiveTheme;
 use crate::workspace::ToggleSidebar;
@@ -45,22 +43,13 @@ use crate::workspace::window_manager::WindowManager;
 use crate::workspace::workspace::{Workspace, WorkspaceEvent};
 
 // Define application-level actions
-actions!(app, [Quit, NewWindow]);
+actions!(app, [Quit, NewWindow, OpenSettings]);
 
 const CONTEXT: &str = "AppWindow";
 
 /// 编辑器「窗口跟随」时为主区（终端）保留的最小宽度：窗口变窄时编辑器
 /// 按此上限收缩，避免吃掉全部增量把主区挤出窗口。
 const MAIN_AREA_MIN_WIDTH: f32 = 320.0;
-
-/// 顶部标签页组下拉在标签页组之后追加的一级菜单（用分割线隔开），
-/// 让二级页可以直接切换而无需先返回一级菜单。(菜单 id, 显示名)
-const SIDEBAR_QUICK_MENUS: &[(&str, &str)] = &[
-    ("host", "Host"),
-    ("keychain", "Keychain"),
-    ("themes", "主题"),
-    ("font", "字体"),
-];
 
 /// 每个标签页组保留的「非当前」文件树编辑器状态上限（FIFO 淘汰最旧）。
 ///
@@ -259,8 +248,6 @@ pub struct AppWindow {
     /// 当前活动的文件树标识符
     current_file_tree_key: Option<FileTreeKey>,
     _sidebar_hide_task: Option<gpui::Task<()>>,
-    host_view: Entity<HostView>,
-    keychain_view: Entity<KeychainSidebarView>,
     persistence: PersistenceManager,
     /// 本窗口是否负责写盘（多窗口共用 session_state.json，只能有一个写者）
     is_main_window: bool,
@@ -293,8 +280,6 @@ struct BuiltEntities {
     transfer_bell: Entity<TransferBellPanel>,
     title_bar: Entity<TitleBar>,
     ssh_picker: Entity<SshPicker>,
-    host_view: Entity<HostView>,
-    keychain_view: Entity<KeychainSidebarView>,
     sidebar: Entity<MacosSidebar>,
     is_main_window: bool,
 }
@@ -338,8 +323,6 @@ impl AppWindow {
             default_file_tree_editor_states: FileTreeEditorStates::default(),
             current_file_tree_key: None,
             _sidebar_hide_task: None,
-            host_view: bundle.host_view.clone(),
-            keychain_view: bundle.keychain_view.clone(),
             persistence,
             is_main_window: bundle.is_main_window,
             workspace_subscriptions: HashMap::new(),
@@ -399,11 +382,6 @@ impl AppWindow {
             ws.set_ssh_picker(ssh_picker.clone(), cx);
         });
 
-        // 创建侧边栏相关视图
-        let font_settings_view = FontSettingsView::new(window, cx);
-        let host_view = HostView::new(window, cx);
-        let keychain_view = KeychainSidebarView::new(window, cx);
-
         // 创建 Sidebar Entity
         let app_window = cx.entity();
         // 多窗口共用同一个 session_state.json，必须指定唯一窗口负责写盘，
@@ -411,9 +389,6 @@ impl AppWindow {
         let is_main_window = WindowManager::claim_main_window(cx, &app_window);
         let sidebar = cx.new(|_cx| {
             let mut sidebar = MacosSidebar::new();
-            sidebar.set_font_view(font_settings_view);
-            sidebar.set_host_view(host_view.clone());
-            sidebar.set_keychain_view(keychain_view.clone());
             sidebar.bind_app_window(app_window.downgrade());
             sidebar
         });
@@ -422,8 +397,6 @@ impl AppWindow {
             transfer_bell,
             title_bar,
             ssh_picker,
-            host_view: host_view.clone(),
-            keychain_view: keychain_view.clone(),
             sidebar: sidebar.clone(),
             is_main_window,
         }
@@ -440,14 +413,10 @@ impl AppWindow {
             transfer_bell: _,
             title_bar: _,
             ssh_picker: _,
-            host_view,
-            keychain_view,
             sidebar,
             is_main_window: _,
         } = bundle;
         let _workspace = workspace.clone();
-        let host_view = host_view.clone();
-        let keychain_view = keychain_view.clone();
         let sidebar = sidebar.clone();
         let app_window = cx.entity();
 
@@ -477,33 +446,10 @@ impl AppWindow {
                             .read(cx)
                             .tab_group_select_items(format!("{}个标签页", count))
                     };
-                    let tab_count = tab_items.len();
-                    if index < tab_count {
-                        if let Some((group_id, _)) = tab_items.get(index) {
-                            let group_id = group_id.clone();
-                            app_window.update(cx, |this, cx| {
-                                this.switch_tab_group_workspace(&group_id, window, cx);
-                            });
-                        }
-                    } else if let Some((menu_id, menu_label)) =
-                        SIDEBAR_QUICK_MENUS.get(index - tab_count)
-                    {
-                        let menu_id = menu_id.to_string();
-                        let menu_label = menu_label.to_string();
-                        // 延后到下一帧更新 sidebar / MacosSelect，避开
-                        // MacosSelect::confirm 更新栈内的重入 panic
-                        let app_window = app_window.clone();
-                        window.defer(cx, move |_window, cx| {
-                            app_window.update(cx, |this, cx| {
-                                this.sidebar.update(cx, |sidebar, cx| {
-                                    sidebar.handle_item_select(&menu_id, cx);
-                                });
-                                // 二级页本身即为选中态，触发器显示对应一级菜单名
-                                this.tab_group_select.update(cx, |select, cx| {
-                                    select.set_selected(menu_label.clone(), cx);
-                                });
-                                cx.notify();
-                            });
+                    if let Some((group_id, _)) = tab_items.get(index) {
+                        let group_id = group_id.clone();
+                        app_window.update(cx, |this, cx| {
+                            this.switch_tab_group_workspace(&group_id, window, cx);
                         });
                     }
                 }
@@ -550,39 +496,6 @@ impl AppWindow {
                 );
             });
         });
-        let sidebar_for_host = sidebar.clone();
-        host_view.update(cx, |hv, _cx| {
-            hv.on_select(move |id, _window, cx| {
-                sidebar_for_host.update(cx, |this, cx| {
-                    this.handle_item_select(id, cx);
-                    this.notify_app_window(cx);
-                });
-            });
-        });
-        let app_window_for_host = app_window.downgrade();
-        host_view.update(cx, |hv, _cx| {
-            hv.on_connect(move |config, window, cx| {
-                if let Some(app_window) = app_window_for_host.upgrade() {
-                    app_window.update(cx, |this, cx| {
-                        this.workspace.update(cx, |ws, cx| {
-                            ws.create_ssh_terminal_with_config(config, window, cx);
-                        });
-                    });
-                }
-            });
-        });
-
-        // 设置 KeychainSidebarView 回调
-        let sidebar_for_keychain = sidebar.clone();
-        keychain_view.update(cx, |kv, _cx| {
-            kv.on_select(move |id, _window, cx| {
-                sidebar_for_keychain.update(cx, |this, cx| {
-                    this.handle_item_select(id, cx);
-                    this.notify_app_window(cx);
-                });
-            });
-        });
-
         // 创建 Editor
         let editor: Entity<Editor> = cx.new(|cx| Editor::new(window, cx));
         editor.update(cx, |editor, _cx| {
@@ -1278,31 +1191,26 @@ impl AppWindow {
                 .unwrap_or_else(|| default_label.clone().into());
             (items, selected_label)
         };
-        // 根据侧边栏当前视图决定下拉的选中态：二级页时高亮对应一级菜单
-        let current_view = self.sidebar.read(cx).current_view().clone();
-        let selected_label: SharedString = match current_view {
-            crate::workspace::sidebar::SidebarView::Host => "Host".into(),
-            crate::workspace::sidebar::SidebarView::Keychain => "Keychain".into(),
-            crate::workspace::sidebar::SidebarView::Theme => "主题".into(),
-            crate::workspace::sidebar::SidebarView::Font => "字体".into(),
-            _ => tab_selected_label,
-        };
-        let mut item_labels: Vec<SharedString> =
-            items.into_iter().map(|(_, label)| label).collect();
-        let separator_after = item_labels.len().checked_sub(1);
-        // 追加一级菜单，带分隔线与标签页组隔开
-        item_labels.extend(
-            SIDEBAR_QUICK_MENUS
-                .iter()
-                .map(|(_, label)| SharedString::from(*label)),
-        );
+        let item_labels: Vec<SharedString> = items.into_iter().map(|(_, label)| label).collect();
         self.tab_group_select.update(cx, |select, cx| {
-            select.set_items_with_separator(item_labels, separator_after, cx);
-            select.set_selected(selected_label.clone(), cx);
+            select.set_items(item_labels, cx);
+            select.set_selected(tab_selected_label.clone(), cx);
         });
 
         // 顶部「空间胶囊」只在侧边栏关闭（且退出动画结束）时显示。
         self.sync_workspace_chip(cx);
+    }
+
+    /// 从设置窗口等外部入口在当前活动工作区发起 SSH 连接。
+    pub(crate) fn connect_ssh_host(
+        &mut self,
+        config: &crate::ssh::SshConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.update(cx, |ws, cx| {
+            ws.create_ssh_terminal_with_config(config, window, cx);
+        });
     }
 
     /// 只同步终端标签栏上的「x个标签页」胶囊（显隐 / 文案 / 菜单项 / 选中态），
@@ -1984,6 +1892,9 @@ impl Render for AppWindow {
             .on_action(cx.listener(|_this, _: &NewWindow, _window, cx| {
                 WindowManager::open_window(cx, Vec::new());
             }))
+            .on_action(cx.listener(|_this, _: &OpenSettings, _window, cx| {
+                WindowManager::open_settings_window(cx, SettingsPage::General);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.toggle_sidebar(window, cx);
             }))
@@ -1993,16 +1904,6 @@ impl Render for AppWindow {
             .child(top_control)
             .child(self.render_sidebar_toggle(window, cx))
             .child(self.ssh_picker.clone());
-
-        // Host Modal 必须在窗口根节点渲染，才能全屏居中，不被侧边栏裁剪。
-        if let Some(modal) = self.host_view.update(cx, |hv, cx| hv.build_modal(cx)) {
-            root = root.child(modal);
-        }
-
-        // Keychain Modal 同样在窗口根节点渲染
-        if let Some(modal) = self.keychain_view.update(cx, |kv, cx| kv.build_modal(cx)) {
-            root = root.child(modal);
-        }
 
         // 全局通知（macOS 通知中心风格横幅；单条：最新一条覆盖旧的）
         if let Some(notification) = self.notification_manager.read(cx).current() {

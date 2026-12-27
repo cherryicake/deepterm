@@ -7,12 +7,17 @@ use anyhow::anyhow;
 use gpui::prelude::*;
 use gpui::{
     App, Context, CursorStyle, Entity, EntityInputHandler, FocusHandle, IntoElement, KeyDownEvent,
-    MouseButton, Render, ScrollHandle, ScrollWheelEvent, UTF16Selection, Window, div, px,
+    MouseButton, Render, ScrollEvent, ScrollHandle, UTF16Selection, Window, div, px,
 };
 
-use crate::components::button::{Button, ButtonVariants, Sizable, Size as ButtonSize};
+use crate::assets::Icon;
 use crate::components::callbacks::{OptionalAppCallback, OptionalStrAppCallback};
-use crate::components::input::{EditorInput, InputState};
+use crate::components::input::InputState;
+use crate::settings_view::controls::{
+    macos_destructive_button, macos_inline_accent_button, macos_input, macos_input_password,
+    macos_primary_button, macos_secondary_button, macos_segmented, row_divider, settings_card,
+    settings_form_row, settings_row, settings_section,
+};
 use crate::ssh::keychain::{
     KeychainItem, KeychainItemKind, KeychainKeyFlavor, KeychainStore, normalize_private_key_path,
     sibling_certificate_path,
@@ -255,6 +260,7 @@ impl EntityInputHandler for MultilineTextArea {
 impl Render for MultilineTextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
         let is_focused = self.focus_handle.is_focused(window);
         let lines: Vec<String> = if self.text.is_empty() {
             vec![if is_focused {
@@ -279,16 +285,20 @@ impl Render for MultilineTextArea {
             .track_focus(&self.focus_handle)
             .key_context("KeychainMultiline")
             .cursor(CursorStyle::IBeam)
-            .rounded(px(8.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(if is_focused {
-                theme.border_strong
+                theme.accent
             } else {
-                theme.border
+                gpui::transparent_black()
             })
-            .bg(theme.elevated_background)
-            .px(px(12.0))
-            .py(px(10.0))
+            .bg(if is_dark {
+                gpui::black().opacity(0.28)
+            } else {
+                gpui::black().opacity(0.055)
+            })
+            .px(px(11.0))
+            .py(px(8.0))
             .overflow_y_scroll()
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
@@ -298,15 +308,15 @@ impl Render for MultilineTextArea {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|_, _event: &ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|_, _event: &ScrollEvent, _window, cx| {
                 cx.notify();
             }))
             .child(div().w_full().flex().flex_col().gap(px(2.0)).children(
                 rendered_lines.into_iter().map(|line| {
                     div()
-                        .text_sm()
+                        .text_size(px(12.0))
                         .text_color(if self.text.is_empty() && !is_focused {
-                            theme.text_subtle
+                            theme.text_muted
                         } else {
                             theme.text
                         })
@@ -337,6 +347,7 @@ pub struct KeychainEditor {
     success_message: Option<String>,
     on_cancel: OptionalAppCallback,
     on_saved: OptionalAppCallback,
+    on_deleted: OptionalAppCallback,
 }
 
 impl KeychainEditor {
@@ -345,25 +356,25 @@ impl KeychainEditor {
             focus_handle: cx.focus_handle(),
             label_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("添加标签...")
-                    .placeholder_font_size(px(13.))
-                    .font_size(px(13.))
+                    .placeholder("添加标签…")
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
             }),
             username_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("root")
-                    .placeholder_font_size(px(13.))
-                    .font_size(px(13.))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
             }),
             password_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("密码")
-                    .placeholder_font_size(px(13.))
-                    .font_size(px(13.))
+                    .placeholder_font_size(px(12.5))
+                    .font_size(px(12.5))
                     .masked(true)
             }),
             private_key_input: cx
-                .new(|cx| MultilineTextArea::new(cx).placeholder("私钥").height(112.0)),
+                .new(|cx| MultilineTextArea::new(cx).placeholder("私钥").height(104.0)),
             draft_kind: KeychainItemKind::Key,
             editing_item_id: None,
             dropped_key_path: None,
@@ -375,6 +386,7 @@ impl KeychainEditor {
             success_message: None,
             on_cancel: None,
             on_saved: None,
+            on_deleted: None,
         })
     }
 
@@ -390,6 +402,13 @@ impl KeychainEditor {
         F: Fn(&mut App) + Send + Sync + 'static,
     {
         self.on_saved = Some(Box::new(callback));
+    }
+
+    pub fn on_deleted<F>(&mut self, callback: F)
+    where
+        F: Fn(&mut App) + Send + Sync + 'static,
+    {
+        self.on_deleted = Some(Box::new(callback));
     }
 
     pub fn start_new_key(&mut self, cx: &mut Context<Self>) {
@@ -661,6 +680,44 @@ impl KeychainEditor {
         }
     }
 
+    fn delete_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item_id) = self.editing_item_id.clone() else {
+            return;
+        };
+        let label = self.label_input.read(cx).value().trim().to_string();
+        let display_name = if label.is_empty() {
+            "此项目".to_string()
+        } else {
+            label
+        };
+        let message = format!("确定要删除「{}」吗？此操作不可撤销。", display_name);
+        let weak = cx.weak_entity();
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            "确认删除钥匙串项目",
+            Some(&message),
+            &["删除", "取消"],
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            if let Ok(0) = prompt.await
+                && let Some(entity) = weak.upgrade()
+            {
+                entity.update(cx, |this, cx| {
+                    let mut store = KeychainStore::load_or_default();
+                    let _ = store.delete_item(&item_id);
+                    this.reset(cx);
+                    if let Some(ref cb) = this.on_deleted {
+                        cb(cx);
+                    } else if let Some(ref cb) = this.on_cancel {
+                        cb(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn persist_private_key_text(&self, label: &str, text: &str) -> anyhow::Result<PathBuf> {
         if let Some(existing_path) = self.dropped_key_path.clone()
             && self.original_private_key_text == text
@@ -677,70 +734,23 @@ impl KeychainEditor {
         Ok(file_path)
     }
 
-    fn render_labeled_input(
-        &self,
-        label: &str,
-        input: &Entity<InputState>,
-        mask_toggle: bool,
-        cx: &App,
-    ) -> impl IntoElement {
-        let theme = cx.theme().ui;
-        let editor = if mask_toggle {
-            EditorInput::new(input).mask_toggle()
-        } else {
-            EditorInput::new(input)
-        };
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(label.to_string()),
-            )
-            .child(editor)
-    }
-
-    fn render_labeled_multiline_input(
-        &self,
-        label: &str,
-        input: &Entity<MultilineTextArea>,
-        cx: &App,
-    ) -> impl IntoElement {
-        let theme = cx.theme().ui;
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.success)
-                    .child(label.to_string()),
-            )
-            .child(input.clone())
-    }
-
     fn render_message(&self, cx: &App) -> Option<impl IntoElement> {
         let theme = cx.theme().ui;
+        let is_dark = cx.theme().appearance.is_dark();
         if let Some(error) = &self.error_message {
             Some(
                 div()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.error_background)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(theme.error.opacity(if is_dark { 0.16 } else { 0.10 }))
                     .border_1()
-                    .border_color(theme.error)
+                    .border_color(theme.error.opacity(0.32))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.error_foreground)
+                            .text_size(px(11.5))
+                            .text_color(theme.error)
                             .child(error.clone()),
                     )
                     .into_any_element(),
@@ -749,16 +759,16 @@ impl KeychainEditor {
             self.success_message.as_ref().map(|success| {
                 div()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.success_background)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(theme.success.opacity(if is_dark { 0.16 } else { 0.10 }))
                     .border_1()
-                    .border_color(theme.success)
+                    .border_color(theme.success.opacity(0.32))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.success_foreground)
+                            .text_size(px(11.5))
+                            .text_color(theme.success)
                             .child(success.clone()),
                     )
                     .into_any_element()
@@ -770,152 +780,249 @@ impl KeychainEditor {
 crate::impl_focusable!(KeychainEditor);
 
 impl Render for KeychainEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
-        let title = if self.editing_item_id.is_some() {
-            if self.draft_kind == KeychainItemKind::Key {
-                "编辑密钥"
-            } else {
-                "编辑身份"
-            }
-        } else if self.draft_kind == KeychainItemKind::Key {
+        let is_dark = cx.theme().appearance.is_dark();
+        let is_key = self.draft_kind == KeychainItemKind::Key;
+        let is_editing = self.editing_item_id.is_some();
+        let title = if is_editing {
+            if is_key { "编辑密钥" } else { "编辑身份" }
+        } else if is_key {
             "新建密钥"
         } else {
             "新建身份"
         };
 
-        let subtitle = if self.draft_kind == KeychainItemKind::Key {
-            "基于文件的 SSH 凭据"
+        let subtitle = if is_key {
+            "更改仅保存在本机。"
         } else {
-            "存储在系统钥匙串中的密码身份"
+            "密码安全加密存储于本机系统钥匙串。"
         };
 
-        let mut header = div()
-            .pb(px(12.0))
+        let entity = cx.entity();
+        let header = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(13.0))
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(row_divider(theme, is_dark))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
             .child(
                 div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(title),
-            )
-            .child(div().text_xs().text_color(theme.text_muted).child(subtitle));
-
-        // 新建模式：在标题下方显示 Key / Identity 类型切换
-        if self.editing_item_id.is_none() {
-            header = header.child(
-                div()
-                    .w_full()
                     .flex()
                     .flex_row()
-                    .gap(px(4.0))
-                    .mt(px(8.0))
-                    .child({
-                        let mut btn = Button::new("draft-kind-key")
-                            .label("密钥")
-                            .rounded(px(12.))
-                            .with_size(ButtonSize::Small)
-                            .width(px(68.0));
-                        if self.draft_kind == KeychainItemKind::Key {
-                            btn = btn.success();
-                        } else {
-                            btn = btn.secondary();
-                        }
-                        btn.on_click(cx.listener(|this, _, _, cx| {
-                            if this.draft_kind != KeychainItemKind::Key {
+                    .items_center()
+                    .gap(px(11.0))
+                    .min_w_0()
+                    .child(
+                        gpui::svg()
+                            .size(px(24.0))
+                            .path(Icon::KeyShield.path())
+                            .text_color(theme.text)
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .when(!is_editing, |this| {
+                let active_kind = if is_key { "key" } else { "identity" };
+                let entity = entity.clone();
+                this.child(macos_segmented(
+                    "keychain-draft-kind",
+                    &[("key", "密钥"), ("identity", "身份")],
+                    active_kind,
+                    theme,
+                    is_dark,
+                    move |value, _window, cx| {
+                        entity.update(cx, |this, cx| {
+                            if value == "key" && this.draft_kind != KeychainItemKind::Key {
                                 this.start_new_key(cx);
-                            }
-                        }))
-                    })
-                    .child({
-                        let mut btn = Button::new("draft-kind-identity")
-                            .label("身份")
-                            .rounded(px(12.))
-                            .with_size(ButtonSize::Small)
-                            .width(px(68.0));
-                        if self.draft_kind == KeychainItemKind::Identity {
-                            btn = btn.success();
-                        } else {
-                            btn = btn.secondary();
-                        }
-                        btn.on_click(cx.listener(|this, _, _, cx| {
-                            if this.draft_kind != KeychainItemKind::Identity {
+                            } else if value == "identity"
+                                && this.draft_kind != KeychainItemKind::Identity
+                            {
                                 this.start_new_identity(cx);
                             }
-                        }))
+                        });
+                    },
+                ))
+            });
+
+        let body = if is_key {
+            let key_hint = self
+                .dropped_key_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| format!("已关联文件：{}", n.to_string_lossy()))
+                .unwrap_or_else(|| "粘贴 PEM / OpenSSH 私钥，或从 ~/.ssh 导入".to_string());
+            let key_header_row = settings_row(
+                "私钥内容",
+                Some(&key_hint),
+                macos_inline_accent_button(
+                    "import-key-btn",
+                    "从文件导入…",
+                    theme,
+                    is_dark,
+                    cx.listener(|this, _event, window, cx| {
+                        this.import_key_from_file(window, cx);
                     }),
+                ),
+                theme,
             );
-        }
+            let key_area_row = div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .child(self.private_key_input.clone())
+                .into_any_element();
+
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .children(self.render_message(cx))
+                .child(settings_section(
+                    "基本信息",
+                    settings_card(
+                        vec![settings_form_row(
+                            "标签",
+                            macos_input(&self.label_input, window, cx, theme, is_dark),
+                            theme,
+                        )],
+                        theme,
+                        is_dark,
+                    ),
+                    theme,
+                ))
+                .child(settings_section(
+                    "私钥",
+                    settings_card(vec![key_header_row, key_area_row], theme, is_dark),
+                    theme,
+                ))
+        } else {
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .children(self.render_message(cx))
+                .child(settings_section(
+                    "身份凭据",
+                    settings_card(
+                        vec![
+                            settings_form_row(
+                                "标签",
+                                macos_input(&self.label_input, window, cx, theme, is_dark),
+                                theme,
+                            ),
+                            settings_form_row(
+                                "用户名",
+                                macos_input(&self.username_input, window, cx, theme, is_dark),
+                                theme,
+                            ),
+                            settings_form_row(
+                                "密码",
+                                macos_input_password(
+                                    &self.password_input,
+                                    window,
+                                    cx,
+                                    theme,
+                                    is_dark,
+                                ),
+                                theme,
+                            ),
+                        ],
+                        theme,
+                        is_dark,
+                    ),
+                    theme,
+                ))
+        };
+
+        let footer = div()
+            .w_full()
+            .mt_auto()
+            .px(px(16.0))
+            .py(px(11.0))
+            .border_t_1()
+            .border_color(row_divider(theme, is_dark))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(if is_editing {
+                macos_destructive_button(
+                    "delete-keychain-btn",
+                    if is_key { "删除密钥…" } else { "删除身份…" },
+                    theme,
+                    is_dark,
+                    cx.listener(|this, _event, window, cx| {
+                        this.delete_current(window, cx);
+                    }),
+                )
+            } else {
+                div().into_any_element()
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(macos_secondary_button(
+                        "cancel-btn",
+                        "取消",
+                        theme,
+                        is_dark,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.handle_cancel(cx);
+                        }),
+                    ))
+                    .child(macos_primary_button(
+                        "save-btn",
+                        "保存",
+                        theme,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_item(cx);
+                        }),
+                    )),
+            );
 
         div()
             .id("keychain-editor")
             .track_focus(&self.focus_handle)
             .w_full()
-            .h_full()
-            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(16.0))
             .child(header)
-            .children(self.render_message(cx))
-            .child(self.render_labeled_input("标签", &self.label_input, false, cx))
-            .when(self.draft_kind == KeychainItemKind::Identity, |this| {
-                this.child(self.render_labeled_input("用户名", &self.username_input, false, cx))
-                    .child(self.render_labeled_input("密码", &self.password_input, true, cx))
-            })
-            .when(self.draft_kind == KeychainItemKind::Key, |this| {
-                this.child(div().pt(px(4.0)).child(self.render_labeled_multiline_input(
-                    "私钥 *",
-                    &self.private_key_input,
-                    cx,
-                )))
-                .child(
-                    div().pt(px(8.0)).child(
-                        // Import from key file button using Button component
-                        Button::new("import-key-btn")
-                            .label("从密钥文件导入")
-                            .success()
-                            .rounded(px(12.))
-                            .with_size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.import_key_from_file(window, cx);
-                            })),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .mt_auto()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(
-                        // Cancel button using Button component
-                        div().flex_1().child(
-                            Button::new("cancel-btn")
-                                .label("取消")
-                                .rounded(px(12.))
-                                .with_size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.handle_cancel(cx);
-                                })),
-                        ),
-                    )
-                    .child(
-                        // Save button using Button component
-                        div().flex_1().child(
-                            Button::new("save-btn")
-                                .label("保存")
-                                .success()
-                                .rounded(px(12.))
-                                .with_size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.save_item(cx);
-                                })),
-                        ),
-                    ),
-            )
+            .child(body)
+            .child(footer)
     }
 }
 

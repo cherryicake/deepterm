@@ -81,6 +81,18 @@ pub struct FontContent {
     /// 代码编辑器正文的字号。
     #[serde(default = "default_editor_font_size")]
     pub editor_font_size: f32,
+    /// 代码编辑器正文的字重（CSS 数值，默认 400.0 = Normal）。
+    #[serde(default = "default_editor_font_weight")]
+    pub editor_font_weight: f32,
+    /// Markdown 正文的字体族；为空表示使用系统默认 UI 字体。
+    #[serde(default = "default_markdown_font_family")]
+    pub markdown_font_family: String,
+    /// Markdown 正文的字号（默认 15.0px）。
+    #[serde(default = "default_markdown_font_size")]
+    pub markdown_font_size: f32,
+    /// Markdown 正文的字重（CSS 数值，默认 400.0 = Normal）。
+    #[serde(default = "default_markdown_font_weight")]
+    pub markdown_font_weight: f32,
 }
 
 impl Default for FontContent {
@@ -92,6 +104,10 @@ impl Default for FontContent {
             terminal_font_weight: default_terminal_font_weight(),
             editor_font_family: default_editor_font_family(),
             editor_font_size: default_editor_font_size(),
+            editor_font_weight: default_editor_font_weight(),
+            markdown_font_family: default_markdown_font_family(),
+            markdown_font_size: default_markdown_font_size(),
+            markdown_font_weight: default_markdown_font_weight(),
         }
     }
 }
@@ -130,6 +146,23 @@ pub fn default_editor_font_family() -> String {
 
 pub fn default_editor_font_size() -> f32 {
     16.0
+}
+
+pub fn default_editor_font_weight() -> f32 {
+    400.0
+}
+
+/// Markdown 默认字体族：空字符串表示跟随系统默认 UI 字体。
+pub fn default_markdown_font_family() -> String {
+    String::new()
+}
+
+pub fn default_markdown_font_size() -> f32 {
+    15.0
+}
+
+pub fn default_markdown_font_weight() -> f32 {
+    400.0
 }
 
 /// 获取 Linux 系统默认等宽字体名称（带缓存）。

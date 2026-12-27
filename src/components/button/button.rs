@@ -17,6 +17,7 @@ pub enum ButtonRounded {
     #[default]
     Medium,
     Large,
+    Full,
     Size(Pixels),
 }
 
@@ -110,11 +111,6 @@ impl ButtonVariant {
     #[inline]
     fn no_padding(&self) -> bool {
         self.is_link() || self.is_text()
-    }
-
-    #[inline]
-    fn is_default(&self) -> bool {
-        matches!(self, Self::Default)
     }
 }
 
@@ -404,9 +400,10 @@ impl RenderOnce for Button {
 
         // Calculate corner radius based on theme
         let radius = match self.rounded {
-            ButtonRounded::Small => px(3.0),
-            ButtonRounded::Medium => px(6.0),
+            ButtonRounded::Small => px(6.0),
+            ButtonRounded::Medium => px(8.0),
             ButtonRounded::Large => px(12.0),
+            ButtonRounded::Full => px(9999.0),
             ButtonRounded::Size(px_val) => px_val,
             ButtonRounded::None => Pixels::ZERO,
         };
@@ -467,7 +464,7 @@ impl RenderOnce for Button {
             .when(self.border_corners.bottom_right, |this| {
                 this.rounded_br(radius)
             })
-            .when(self.variant.is_default() || self.outline, |this| {
+            .when(self.outline, |this| {
                 this.when(self.border_edges.left, |this| this.border_l_1())
                     .when(self.border_edges.right, |this| this.border_r_1())
                     .when(self.border_edges.top, |this| this.border_t_1())
@@ -581,10 +578,11 @@ impl ButtonVariant {
             return theme.app_background;
         }
 
+        let is_dark = cx.theme().appearance.is_dark();
         match self {
-            Self::Default => theme.app_background,
+            Self::Default => theme.text.opacity(if is_dark { 0.08 } else { 0.06 }),
             Self::Primary => theme.accent,
-            Self::Secondary => theme.panel_background,
+            Self::Secondary => theme.text.opacity(if is_dark { 0.07 } else { 0.055 }),
             Self::Danger => theme.error,
             Self::Warning => theme.warning,
             Self::Success => theme.success,

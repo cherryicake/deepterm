@@ -323,7 +323,7 @@ crate::impl_focusable!(FontSettingsView);
 impl Render for FontSettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().ui;
-        let error_color = gpui::rgb(0xef4444);
+        let error_color = theme.error;
 
         div()
             .w_full()

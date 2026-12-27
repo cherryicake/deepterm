@@ -103,10 +103,22 @@ impl RenderOnce for EditorInput {
 
         let state = self.state.read(cx);
         let is_multi_line = state.mode.is_multi_line();
-        let theme = cx.theme().ui;
-        const LINE_HEIGHT: gpui::DefiniteLength = relative(1.618);
+        // 多行代码编辑器用宽松的黄金比例行高；单行输入框用紧凑行高（1.25×），
+        // 避免光标与选区高度撑满整个胶囊输入框（macOS 原生 NSTextField 光标高度约 1.2–1.25× 字号）。
+        const MULTI_LINE_HEIGHT: gpui::DefiniteLength = relative(1.618);
+        const SINGLE_LINE_HEIGHT: gpui::DefiniteLength = relative(1.25);
+        let line_height = if is_multi_line {
+            MULTI_LINE_HEIGHT
+        } else {
+            SINGLE_LINE_HEIGHT
+        };
+        let single_line_font_size = if !is_multi_line {
+            state.font_size.or(state.placeholder_font_size)
+        } else {
+            None
+        };
 
-        // 代码编辑器用独立的「编辑器字体」（等宽字体 + 独立字号），
+        // 代码编辑器用独立的「编辑器字体」（等宽字体 + 独立字号 + 字重），
         // 与 UI 字体解耦：缩进参考线、列对齐都以等宽字体为前提。
         // 单行输入框（搜索框、设置项等）继续用 UI 字体。
         let editor_font = if state.mode.is_code_editor() {
@@ -114,6 +126,7 @@ impl RenderOnce for EditorInput {
                 (
                     font_state.settings.editor_font_family.clone(),
                     font_state.settings.editor_font_size,
+                    font_state.settings.editor_font_weight,
                 )
             })
         } else {
@@ -121,11 +134,11 @@ impl RenderOnce for EditorInput {
         };
 
         let input_py = match self.size {
-            Size::Large => px(10.0),
-            Size::Medium => px(8.0),
+            Size::Large => px(8.0),
+            Size::Medium => px(4.0),
             Size::Small => px(2.0),
             Size::XSmall => px(0.0),
-            Size::Size(_) => px(8.0),
+            Size::Size(_) => px(4.0),
         };
 
         // 上下文以 `KeyContext` 类型构造，而不是字符串：字符串会被 gpui 当
@@ -162,7 +175,8 @@ impl RenderOnce for EditorInput {
         let actions = div()
             .key_context(key_context)
             .track_focus(&state.focus_handle)
-            .line_height(LINE_HEIGHT)
+            .line_height(line_height)
+            .when_some(single_line_font_size, |this, fs| this.text_size(fs))
             // 整个输入面默认是文本光标（VSCode `.view-lines{cursor:text}`，
             // 迁移前本仓也在根 div 上设 IBeam）：内边距、末行以下的空白都算
             // 编辑器的一部分。行号栏与滚动条条带由 `TextElement` 用更靠后的
@@ -376,8 +390,10 @@ impl RenderOnce for EditorInput {
                 window.listener_for(&self.state, InputState::on_mouse_up),
             )
             .on_scroll_wheel(window.listener_for(&self.state, InputState::on_scroll_wheel))
-            .when_some(editor_font, |this, (family, size)| {
-                this.font_family(family).text_size(px(size))
+            .when_some(editor_font, |this, (family, size, weight)| {
+                this.font_family(family)
+                    .text_size(px(size))
+                    .font_weight(gpui::FontWeight(weight))
             })
             .when(self.transparent, |this| this.flex_1());
 
@@ -411,11 +427,26 @@ impl RenderOnce for EditorInput {
             } else {
                 None
             };
-            let input_pr = if mask_toggle_el.is_some() {
-                px(4.0)
-            } else {
-                px(10.0)
+            let is_dark = cx.theme().appearance.is_dark();
+            let is_focused = state.focus_handle.is_focused(window);
+            let input_h = match self.size {
+                Size::Large => px(32.0),
+                Size::Medium => px(28.0),
+                Size::Small => px(26.0),
+                Size::XSmall => px(22.0),
+                Size::Size(h) => h,
             };
+            let input_pr = if mask_toggle_el.is_some() {
+                px(6.0)
+            } else {
+                px(12.0)
+            };
+            let fill_bg = if is_dark {
+                gpui::black().opacity(0.28)
+            } else {
+                gpui::black().opacity(0.055)
+            };
+            let focus_accent = cx.theme().ui.accent;
 
             actions
                 .w_full()
@@ -424,17 +455,30 @@ impl RenderOnce for EditorInput {
                     div()
                         .w_full()
                         .min_w(px(0.0))
-                        .line_height(LINE_HEIGHT)
+                        .line_height(SINGLE_LINE_HEIGHT)
+                        .when_some(single_line_font_size, |this, fs| this.text_size(fs))
                         .when(!self.transparent, |this| {
-                            this.h(px(28.0))
-                                .pl(px(10.0))
+                            this.h(input_h)
+                                .pl(px(12.0))
                                 .pr(input_pr)
                                 .py(input_py)
-                                .gap(px(8.0))
-                                .rounded(px(12.0))
-                                .bg(theme.tab_hover_background)
-                                .when(state.focus_handle.is_focused(window), |this| {
-                                    this.border(px(3.0)).border_color(theme.accent.opacity(0.5))
+                                .gap(px(6.0))
+                                .rounded_full()
+                                .bg(fill_bg)
+                                .border_1()
+                                .border_color(if is_focused {
+                                    focus_accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .when(is_focused, |this| {
+                                    this.shadow(vec![gpui::BoxShadow {
+                                        color: focus_accent.opacity(0.25),
+                                        offset: gpui::Point::default(),
+                                        blur_radius: px(0.0),
+                                        spread_radius: px(2.0),
+                                        inset: false,
+                                    }])
                                 })
                         })
                         .when(self.transparent, |this| this.h_full())

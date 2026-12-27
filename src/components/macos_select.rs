@@ -25,7 +25,7 @@ const SELECT_SLIDE_PX: f32 = 10.0;
 /// 在触发器正下方弹出时，触发器底边到弹窗边框的间距（像素）需要 > 6px 后才是视觉上真实的间距。
 const POPUP_GAP_BELOW_TRIGGER: f32 = 6.0;
 /// 触发器高度（像素）。
-const SELECT_TRIGGER_H: f32 = 24.0;
+const SELECT_TRIGGER_H: f32 = 26.0;
 /// 下拉项高度（像素）。
 const SELECT_ITEM_H: f32 = 24.0;
 /// 下拉项之间的间距（像素）。
@@ -346,7 +346,7 @@ impl Render for MacosSelect {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .when(is_highlighted, |d| {
                     d.bg(theme_accent).text_color(theme.accent_foreground)
                 })
@@ -441,14 +441,14 @@ impl Render for MacosSelect {
                     .relative()
                     .h(px(SELECT_TRIGGER_H))
                     .max_w_full()
-                    .px(px(6.0))
+                    .px(px(8.0))
                     .flex()
                     .min_w_0()
                     .items_center()
                     .justify_end()
-                    .gap(px(12.0))
-                    .rounded(px(8.0))
-                    .hover(|s| s.bg(theme.tab_hover_background))
+                    .gap(px(8.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(theme.text.opacity(0.08)))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -477,13 +477,13 @@ impl Render for MacosSelect {
                     )
                     .child(
                         div()
-                            .w(px(16.0))
-                            .h(px(16.0))
+                            .w(px(18.0))
+                            .h(px(18.0))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(theme.tab_hover_background)
+                            .bg(theme.text.opacity(0.09))
                             .child(
                                 svg()
                                     .size(px(6.0))
@@ -522,8 +522,8 @@ impl Render for MacosSelect {
                                     .occlude()
                                     .bg(menu_bg)
                                     .border(px(0.5))
-                                    .border_color(menu_border)
-                                    .rounded(px(10.0))
+                                    .border_color(menu_border.opacity(0.45))
+                                    .rounded(px(12.0))
                                     .shadow_lg()
                                     // 四周内边距统一：首个选项到弹窗顶部与末个选项
                                     // 到弹窗底部的间距保持一致。

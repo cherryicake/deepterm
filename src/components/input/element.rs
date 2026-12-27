@@ -405,12 +405,13 @@ impl TextElement {
             // 编辑器维持原语义（`state.font_size` 覆盖，否则用环境样式）。
             let ambient = window.text_style();
             let size = state.font_size.unwrap_or_else(|| match &editor_font {
-                Some((_, size)) => *size,
+                Some((_, size, _)) => *size,
                 None => ambient.font_size.to_pixels(window.rem_size()),
             });
             let mut font = ambient.font();
-            if let Some((family, _)) = &editor_font {
+            if let Some((family, _, weight)) = &editor_font {
                 font.family = family.clone();
+                font.weight = *weight;
             }
             state.display_map.set_font(font, size, cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
@@ -453,11 +454,11 @@ impl TextElement {
         });
     }
 
-    /// 代码编辑器的独立字体（`font.json` 的编辑器字体设置）：`(family, size)`。
+    /// 代码编辑器的独立字体（`font.json` 的编辑器字体设置）：`(family, size, weight)`。
     ///
     /// 非代码编辑器、或设置尚未初始化（`FontState` 全局未注册）时返回
     /// `None`，调用方回落到环境文本样式。
-    fn editor_font_settings(&self, cx: &App) -> Option<(SharedString, Pixels)> {
+    fn editor_font_settings(&self, cx: &App) -> Option<(SharedString, Pixels, gpui::FontWeight)> {
         if !self.state.read(cx).mode.is_code_editor() {
             return None;
         }
@@ -465,6 +466,7 @@ impl TextElement {
         Some((
             font_state.settings.editor_font_family.clone().into(),
             px(font_state.settings.editor_font_size),
+            gpui::FontWeight(font_state.settings.editor_font_weight),
         ))
     }
 
@@ -478,9 +480,10 @@ impl TextElement {
     /// 无论从哪条路径渲染度量都一致。
     fn editor_font_refinement(&self, cx: &App) -> Option<TextStyleRefinement> {
         self.editor_font_settings(cx)
-            .map(|(family, size)| TextStyleRefinement {
+            .map(|(family, size, weight)| TextStyleRefinement {
                 font_family: Some(family),
                 font_size: Some(size.into()),
+                font_weight: Some(weight),
                 ..Default::default()
             })
     }
