@@ -65,24 +65,31 @@ impl InputState {
         cx.notify()
     }
 
-    /// Move the cursor vertically by one line (up or down) while preserving the column if possible.
+    /// 计算垂直移动 `move_lines` 行后的目标字节偏移（复用 `preferred_column`）。
     ///
-    /// move_lines: Number of lines to move vertically (positive for down, negative for up).
-    pub(crate) fn move_vertical(
-        &mut self,
-        move_lines: isize,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// 无布局缓存时退化到按逻辑行列计算，保证无窗口单元测试或首帧前也能正确移动。
+    fn vertical_move_offset(&self, move_lines: isize) -> Option<usize> {
         if self.mode.is_single_line() {
-            return;
+            return None;
         }
-        let Some(last_layout) = &self.last_layout else {
-            return;
-        };
-
         let offset = self.cursor();
         let was_preferred_column = self.preferred_column;
+
+        let Some(last_layout) = &self.last_layout else {
+            let pt = self.text.offset_to_point(offset);
+            let max_row = self.text.lines_len().saturating_sub(1);
+            let target_row = pt.row.saturating_add_signed(move_lines).min(max_row);
+            let target_col = was_preferred_column.map(|(_, c)| c).unwrap_or(pt.column);
+            let line_start = self.text.line_start_offset(target_row);
+            let max_len = self
+                .text
+                .line_content_end_offset(target_row)
+                .saturating_sub(line_start);
+            return Some(
+                self.text
+                    .clip_offset(line_start + target_col.min(max_len), sum_tree::Bias::Left),
+            );
+        };
 
         let mut display_point = self.display_map.offset_to_wrap_display_point(offset);
 
@@ -134,6 +141,26 @@ impl InputState {
             }
         }
 
+        Some(new_offset)
+    }
+
+    /// Move the cursor vertically by one line (up or down) while preserving the column if possible.
+    ///
+    /// move_lines: Number of lines to move vertically (positive for down, negative for up).
+    pub(crate) fn move_vertical(
+        &mut self,
+        move_lines: isize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode.is_single_line() {
+            return;
+        }
+        let was_preferred_column = self.preferred_column;
+        let Some(new_offset) = self.vertical_move_offset(move_lines) else {
+            return;
+        };
+
         self.pause_blink_cursor(cx);
         let direction = if move_lines < 0 {
             MoveDirection::Up
@@ -143,6 +170,31 @@ impl InputState {
         self.move_to(new_offset, Some(direction), cx);
         // Set back the preferred_column
         self.preferred_column = was_preferred_column;
+        cx.notify();
+    }
+
+    /// 垂直扩展选区（Shift+Up / Shift+Down），保持 `preferred_column` 并自动滚动可见。
+    pub(crate) fn select_vertical(&mut self, move_lines: isize, cx: &mut Context<Self>) {
+        if self.mode.is_single_line() {
+            return;
+        }
+        if self.preferred_column.is_none() {
+            self.update_preferred_column();
+        }
+        let was_preferred_column = self.preferred_column;
+        let Some(new_offset) = self.vertical_move_offset(move_lines) else {
+            return;
+        };
+
+        self.pause_blink_cursor(cx);
+        let direction = if move_lines < 0 {
+            MoveDirection::Up
+        } else {
+            MoveDirection::Down
+        };
+        self.select_to(new_offset, cx);
+        self.preferred_column = was_preferred_column;
+        self.scroll_to(new_offset, Some(direction), cx);
         cx.notify();
     }
 

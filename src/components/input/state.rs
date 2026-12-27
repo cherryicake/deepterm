@@ -137,6 +137,9 @@ actions!(
         FoldAll,
         UnfoldAll,
         FoldSelectedRanges,
+        AddSelectionNextOccurrence,
+        AddCursorAbove,
+        AddCursorBelow,
     ]
 );
 
@@ -436,6 +439,13 @@ pub(crate) struct LastLayout {
     pub(crate) text_align: TextAlign,
     /// The content width of the text layout.
     pub(crate) content_width: Pixels,
+    /// 高亮快路径缓存键：`(tree_fingerprint, diagnostics_generation, theme_ptr, rainbow_brackets)`。
+    /// 命中时可直接复用 `runs` 与 `lines`，跳过每帧 Tree-sitter `QueryCursor` 扫描。
+    pub(crate) highlight_key: Option<(Option<usize>, u64, usize, bool)>,
+    /// 最长行宽度缓存：`(longest_row, width)`，避免在 `text_version`/`font_size` 不变时每帧重新 shape。
+    pub(crate) longest_row_cached: Option<(usize, Pixels)>,
+    /// 缩进参考线度量缓存：`(space_width, tab_width)`，按字号复用避免每帧 `paint_inner` 重测。
+    pub(crate) indent_metrics: Option<(Pixels, Pixels)>,
 }
 
 impl LastLayout {
@@ -500,6 +510,8 @@ pub struct InputState {
     /// - "Hello 世界💝" = 16
     /// - "💝" = 4
     pub(crate) selected_range: Selection,
+    /// 多光标附加选区（不与主选区 `selected_range` 重叠，按起点升序维护）。
+    pub(crate) extra_selections: Vec<Selection>,
     pub(crate) searchable: bool,
     /// Whether the editor allows find-replace (replace button in the search
     /// panel). Defaults to true for code editors.
@@ -870,6 +882,7 @@ impl InputState {
             blink_cursor,
             history,
             selected_range: Selection::default(),
+            extra_selections: Vec::new(),
             searchable: false,
             replaceable: false,
             search_panel: None,
@@ -2066,19 +2079,11 @@ impl InputState {
     }
 
     pub(crate) fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.mode.is_single_line() {
-            return;
-        }
-        let offset = self.start_of_line().saturating_sub(1);
-        self.select_to(self.previous_boundary(offset), cx);
+        self.select_vertical(-1, cx);
     }
 
     pub(crate) fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.mode.is_single_line() {
-            return;
-        }
-        let offset = (self.end_of_line() + 1).min(self.text.len());
-        self.select_to(self.next_boundary(offset), cx);
+        self.select_vertical(1, cx);
     }
 
     pub(crate) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -3268,6 +3273,26 @@ impl InputState {
     }
 
     pub(crate) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        // 多光标退格：每个空选区向左扩展 1 个字符边界，非空选区直接删除，统一走原子批量替换。
+        if !self.extra_selections.is_empty() {
+            if self.selected_range.is_empty() {
+                let prev = self.previous_boundary(self.selected_range.start);
+                self.selected_range = Selection::new(prev, self.selected_range.start);
+            }
+            let mut expanded = Vec::with_capacity(self.extra_selections.len());
+            for sel in self.extra_selections.clone() {
+                if sel.is_empty() {
+                    let prev = self.previous_boundary(sel.start);
+                    expanded.push(Selection::new(prev, sel.start));
+                } else {
+                    expanded.push(sel);
+                }
+            }
+            self.extra_selections = expanded;
+            self.apply_multi_cursor_replace("", window, cx);
+            self.pause_blink_cursor(cx);
+            return;
+        }
         // 代码编辑器：空选区时光标夹在空括号/引号对中间 → 一并删除
         if self.selected_range.is_empty()
             && self.mode.is_code_editor()
@@ -3636,6 +3661,14 @@ impl InputState {
             self.set_hover_keyboard_takeover(false);
             cx.notify();
             // 这一层被消费掉：不要再退出 vim Insert / 清选区。
+            cx.stop_propagation();
+            return;
+        }
+
+        // 多光标模式下按 Esc 先退回单光标。
+        if !self.extra_selections.is_empty() {
+            self.extra_selections.clear();
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -4189,6 +4222,64 @@ impl InputState {
         self.selection_reversed = false;
     }
 
+    /// 批量应用 undo/redo 变更组：避免对同组 N 条编辑重复触发 N 次 UTF-16 换算、
+    /// 后台语法解析、搜索更新与 `InputEvent::Change`。
+    fn apply_history_batch(
+        &mut self,
+        edits: Vec<(Range<usize>, std::sync::Arc<str>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let multi = edits.len() > 1;
+        let mut last_end = 0usize;
+        for (raw_range, new_text) in &edits {
+            let text_len = self.text.len();
+            let start = self
+                .text
+                .clip_offset(raw_range.start.min(text_len), Bias::Left);
+            let end = self
+                .text
+                .clip_offset(raw_range.end.min(text_len), Bias::Right)
+                .max(start);
+            let range = start..end;
+            self.text.replace(range.clone(), new_text);
+            last_end = (range.start + new_text.len()).min(self.text.len());
+
+            if let Some(diagnostics) = self.mode.diagnostics_mut() {
+                diagnostics.adjust_for_edit(&range, new_text.len(), &self.text);
+            }
+            self.display_map.adjust_folds_for_edit(&range, new_text);
+            self.adjust_git_diff_for_edit(&range, new_text);
+            self.display_map
+                .on_text_changed(&self.text, &range, &Rope::from(new_text.as_ref()), cx);
+            self.shift_inlay_hints_for_edit(range, new_text.len());
+        }
+
+        self.bump_text_version();
+
+        // 单条编辑走增量语法树更新；多条批量编辑一次全量重解析，避免 N 次后台任务抖动。
+        let bg = if !multi {
+            let (raw_range, new_text) = &edits[0];
+            self.mode
+                .update_highlighter(raw_range, &self.text, new_text, true, cx)
+        } else {
+            let full = 0..self.text.len();
+            self.mode
+                .update_highlighter(&full, &self.text, "", true, cx)
+        };
+        if let Some(bg) = bg {
+            Self::dispatch_background_parse(bg, self.text_version, window, cx);
+        }
+
+        self.selected_range = (last_end..last_end).into();
+        self.ime_marked_range.take();
+        self.update_search(cx);
+        cx.emit(InputEvent::Change);
+    }
+
     pub(crate) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         self.history.ignore = true;
         if let Some(changes) = self.history.undo() {
@@ -4196,10 +4287,11 @@ impl InputState {
             // 最早的编辑 —— 它记录的 `old_selection` 就是整组开始前的光标。
             // 没有它，撤销后光标会停在被恢复文本的末尾而不是编辑前的位置。
             let restore = changes.last().and_then(|c| c.old_selection);
-            for change in changes {
-                let range_utf16 = self.range_to_utf16(&change.new_range);
-                self.replace_text_in_range_silent(Some(range_utf16), &change.old_text, window, cx);
-            }
+            let edits: Vec<(Range<usize>, std::sync::Arc<str>)> = changes
+                .into_iter()
+                .map(|c| (c.new_range, c.old_text))
+                .collect();
+            self.apply_history_batch(edits, window, cx);
             self.restore_selection(restore);
             self.update_preferred_column();
             self.scroll_to(self.cursor(), None, cx);
@@ -4217,10 +4309,11 @@ impl InputState {
             // redo 栈里 `changes` 是正序的（最早的在前），最后一条是本组最近
             // 的编辑，它的 `new_selection` 才是整组完成后的光标位置。
             let restore = changes.last().and_then(|c| c.new_selection);
-            for change in changes {
-                let range_utf16 = self.range_to_utf16(&change.old_range);
-                self.replace_text_in_range_silent(Some(range_utf16), &change.new_text, window, cx);
-            }
+            let edits: Vec<(Range<usize>, std::sync::Arc<str>)> = changes
+                .into_iter()
+                .map(|c| (c.old_range, c.new_text))
+                .collect();
+            self.apply_history_batch(edits, window, cx);
             self.restore_selection(restore);
             self.update_preferred_column();
             self.scroll_to(self.cursor(), None, cx);
@@ -4228,6 +4321,231 @@ impl InputState {
         self.history.ignore = false;
         self.history.break_group();
         cx.notify();
+    }
+
+    pub(crate) fn on_add_selection_next_occurrence(
+        &mut self,
+        _: &AddSelectionNextOccurrence,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_selection_for_next_occurrence(cx);
+    }
+
+    pub(crate) fn on_add_cursor_above(
+        &mut self,
+        _: &AddCursorAbove,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_cursor_vertical(-1, cx);
+    }
+
+    pub(crate) fn on_add_cursor_below(
+        &mut self,
+        _: &AddCursorBelow,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_cursor_vertical(1, cx);
+    }
+
+    /// 是否存在多光标附加选区。
+    pub fn has_extra_selections(&self) -> bool {
+        !self.extra_selections.is_empty()
+    }
+
+    /// 只读访问多光标附加选区。
+    pub fn extra_selections(&self) -> &[Selection] {
+        &self.extra_selections
+    }
+
+    /// 退出多光标模式，仅保留主光标。
+    pub fn clear_extra_selections(&mut self, cx: &mut Context<Self>) {
+        if !self.extra_selections.is_empty() {
+            self.extra_selections.clear();
+            cx.notify();
+        }
+    }
+
+    /// 在指定字节偏移添加次级光标（自动去重并按起点排序）。
+    pub fn add_cursor_at(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let clipped = self.text.clip_offset(offset.min(self.text.len()), Bias::Left);
+        let sel = Selection::new(clipped, clipped);
+        if sel == self.selected_range || self.extra_selections.contains(&sel) {
+            return;
+        }
+        self.extra_selections.push(sel);
+        self.normalize_extra_selections();
+        cx.notify();
+    }
+
+    /// 在主光标或最顶/最底次级光标的上一行/下一行同列位置添加光标（`delta = -1` 上一行，`1` 下一行）。
+    pub fn add_cursor_vertical(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.mode.is_multi_line() {
+            return;
+        }
+        let anchor_offset = if delta < 0 {
+            self.extra_selections
+                .iter()
+                .map(|s| s.start)
+                .min()
+                .map(|m| m.min(self.selected_range.start))
+                .unwrap_or(self.selected_range.start)
+        } else {
+            self.extra_selections
+                .iter()
+                .map(|s| s.end)
+                .max()
+                .map(|m| m.max(self.selected_range.end))
+                .unwrap_or(self.selected_range.end)
+        };
+        let pos = self.text.offset_to_position(anchor_offset);
+        let target_line = if delta < 0 {
+            if pos.line == 0 {
+                return;
+            }
+            pos.line - 1
+        } else {
+            let max_line = self.text.lines_len().saturating_sub(1) as u32;
+            if pos.line >= max_line {
+                return;
+            }
+            pos.line + 1
+        };
+        let line_start = self.text.line_start_offset(target_line as usize);
+        let line_len = self.text.line_content(target_line as usize).len();
+        let target_offset = self
+            .text
+            .clip_offset(line_start + (pos.character as usize).min(line_len), Bias::Left);
+        self.add_cursor_at(target_offset, cx);
+    }
+
+    /// 选中下一个相同词/文本并加入多光标选区（Cmd+D / Ctrl+D 语义）。
+    pub fn add_selection_for_next_occurrence(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selected_range.is_empty() {
+            let cursor = self.cursor();
+            let pos = self.text.offset_to_position(cursor);
+            let line_start = self.text.line_start_offset(pos.line as usize);
+            let line = self.text.line_content(pos.line as usize).to_string();
+            let col = cursor.saturating_sub(line_start).min(line.len());
+            let mut start = col;
+            for (idx, ch) in line[..col].char_indices().rev() {
+                if is_word_char(ch) {
+                    start = idx;
+                } else {
+                    break;
+                }
+            }
+            let mut end = col;
+            for (idx, ch) in line[col..].char_indices() {
+                if is_word_char(ch) {
+                    end = col + idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if start >= end {
+                return false;
+            }
+            self.selected_range = Selection::new(line_start + start, line_start + end);
+            self.selection_reversed = false;
+            cx.notify();
+            return true;
+        }
+        let needle = self.text.slice(self.selected_range.start..self.selected_range.end).to_string();
+        if needle.is_empty() {
+            return false;
+        }
+        let search_from = self
+            .extra_selections
+            .iter()
+            .map(|s| s.end)
+            .max()
+            .unwrap_or(self.selected_range.end)
+            .max(self.selected_range.end);
+        let full = self.text.to_string();
+        let found = full[search_from..]
+            .find(&needle)
+            .map(|i| search_from + i)
+            .or_else(|| full[..self.selected_range.start].find(&needle));
+        let Some(start) = found else {
+            return false;
+        };
+        let sel = Selection::new(start, start + needle.len());
+        if sel == self.selected_range || self.extra_selections.contains(&sel) {
+            return false;
+        }
+        self.extra_selections.push(sel);
+        self.normalize_extra_selections();
+        cx.notify();
+        true
+    }
+
+    /// 对所有活跃选区（主选区 + 附加选区）按逆序原子应用同一替换文本，合并为单次 undo 分组。
+    pub fn apply_multi_cursor_replace(
+        &mut self,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.extra_selections.is_empty() {
+            let range_utf16 = self.range_to_utf16(&self.selected_range.into());
+            self.replace_text_in_range(Some(range_utf16), replacement, window, cx);
+            return;
+        }
+        let mut all: Vec<(Selection, bool)> = Vec::with_capacity(self.extra_selections.len() + 1);
+        all.push((self.selected_range, true));
+        for &sel in &self.extra_selections {
+            all.push((sel, false));
+        }
+        // 按起点降序替换，避免前序编辑偏移影响后续区间。
+        all.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+
+        self.history.start_grouping();
+        let mut new_primary = self.selected_range;
+        let mut new_extras = Vec::with_capacity(self.extra_selections.len());
+        let mut cumulative_deltas: Vec<(usize, isize)> = Vec::with_capacity(all.len());
+
+        for (sel, is_primary) in all {
+            let old_len = sel.end.saturating_sub(sel.start);
+            let range_utf16 = self.range_to_utf16(&(sel.start..sel.end));
+            self.replace_text_in_range_silent(Some(range_utf16), replacement, window, cx);
+            let delta = replacement.len() as isize - old_len as isize;
+            let caret = sel.start + replacement.len();
+            cumulative_deltas.push((sel.start, delta));
+            let updated = Selection::new(caret, caret);
+            if is_primary {
+                new_primary = updated;
+            } else {
+                new_extras.push(updated);
+            }
+        }
+        self.history.end_grouping();
+
+        // 调整每个新光标：凡是位于它之前的编辑产生的 delta 都要累加。
+        let shift_sel = |sel: Selection| -> Selection {
+            let mut pos = sel.start as isize;
+            for &(edit_start, delta) in &cumulative_deltas {
+                if edit_start < sel.start {
+                    pos += delta;
+                }
+            }
+            let clamped = (pos.max(0) as usize).min(self.text.len());
+            let snapped = self.text.clip_offset(clamped, Bias::Left);
+            Selection::new(snapped, snapped)
+        };
+        self.selected_range = shift_sel(new_primary);
+        self.extra_selections = new_extras.into_iter().map(shift_sel).collect();
+        self.normalize_extra_selections();
+        cx.notify();
+    }
+
+    fn normalize_extra_selections(&mut self) {
+        self.extra_selections.sort_by_key(|s| (s.start, s.end));
+        self.extra_selections.dedup();
+        let primary = self.selected_range;
+        self.extra_selections.retain(|s| *s != primary);
     }
 
     /// Get byte offset of the cursor.
@@ -4894,7 +5212,7 @@ impl InputState {
         // 并进 IME 那一组一起撤销。
         self.history.end_grouping();
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
-            diagnostics.reset(&self.text)
+            diagnostics.adjust_for_edit(&range, new_text.len(), &self.text);
         }
         // Adjust folds before updating wrap map (zed's offset-based model:
         // edits inside a fold keep it; boundary-overlapping edits drop it).
@@ -5103,6 +5421,10 @@ impl EntityInputHandler for InputState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range_utf16.is_none() && !self.extra_selections.is_empty() {
+            self.apply_multi_cursor_replace(new_text, window, cx);
+            return;
+        }
         self.replace_text_in_range_inner(range_utf16, new_text, true, window, cx);
     }
 
@@ -5145,7 +5467,7 @@ impl EntityInputHandler for InputState {
         }
 
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
-            diagnostics.reset(&self.text)
+            diagnostics.adjust_for_edit(&range, new_text.len(), &self.text);
         }
         // Adjust folds before updating wrap map (zed's offset-based model:
         // edits inside a fold keep it; boundary-overlapping edits drop it).
@@ -5219,11 +5541,15 @@ impl EntityInputHandler for InputState {
                 break;
             }
 
+            // git 展开区插入行高先行累计（与 index_for_mouse_position / paint_inner 一致）。
+            y_offset += line_height * last_layout.git_insert_delta(vi) as f32;
+
             let index_offset = last_layout.visible_line_byte_offsets[vi];
 
             if start_origin.is_none()
+                && range.start >= index_offset
                 && let Some(p) = line.position_for_index(
-                    range.start.saturating_sub(index_offset),
+                    range.start - index_offset,
                     last_layout,
                     false,
                 )
@@ -5232,8 +5558,9 @@ impl EntityInputHandler for InputState {
             }
 
             if end_origin.is_none()
+                && range.end >= index_offset
                 && let Some(p) = line.position_for_index(
-                    range.end.saturating_sub(index_offset),
+                    range.end - index_offset,
                     last_layout,
                     false,
                 )
@@ -5258,30 +5585,35 @@ impl EntityInputHandler for InputState {
 
     fn character_index_for_point(
         &mut self,
-        point: gpui::Point<Pixels>,
+        pos: gpui::Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let last_layout = self.last_layout.as_ref()?;
         let bounds = self.last_bounds?;
-        let mut line_point = bounds.localize(&point)?;
+        let line_height = last_layout.line_height;
+        let mut line_point = bounds.localize(&pos)?;
         // 坐标系：`localize` 得到的是元素内坐标，而正文从**行号栏之后**开始
         // 绘制（见 paint 段 `origin.x + line_number_width`），这里不减行号栏
         // 就会把 IME 定位整体右移一个 gutter。gutter 又不随横向滚动平移，
         // 所以落在 gutter 里的点另钳到内容左缘（与 `index_for_mouse_position`
         // 同一套规则）。
         let content_left = self.content_left_x();
-        line_point.x = if point.x < content_left {
+        line_point.x = if pos.x < content_left {
             content_left - bounds.origin.x - last_layout.line_number_width
         } else {
             line_point.x - last_layout.line_number_width
         };
 
+        let mut y_offset = last_layout.visible_top;
         for (vi, line) in last_layout.lines.iter().enumerate() {
+            y_offset += line_height * last_layout.git_insert_delta(vi) as f32;
             let offset = last_layout.visible_line_byte_offsets[vi];
-            if let Some(utf8_index) = line.index_for_position(line_point, last_layout) {
+            let local_pos = point(line_point.x, line_point.y - y_offset);
+            if let Some(utf8_index) = line.index_for_position(local_pos, last_layout) {
                 return Some(self.offset_to_utf16(offset + utf8_index));
             }
+            y_offset += line.size(line_height).height;
         }
 
         None

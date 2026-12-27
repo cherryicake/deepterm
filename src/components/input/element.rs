@@ -2285,8 +2285,12 @@ impl TextElement {
             let highlight_theme = cx.theme().highlight_theme.clone();
 
             // Helper to flush a contiguous range of lines
-            let mut flush_range =
-                |start_line: usize, end_line: usize, skip: bool, styles: &mut Vec<_>| {
+            let flush_range =
+                |highlighter: &mut crate::editor::syntax::SyntaxHighlighter,
+                 start_line: usize,
+                 end_line: usize,
+                 skip: bool,
+                 styles: &mut Vec<_>| {
                     let byte_start = text.line_start_offset(start_line);
                     let byte_end = if is_multi_line {
                         // +1 for `\n`
@@ -2317,15 +2321,55 @@ impl TextElement {
             let mut range_start: Option<usize> = None;
 
             while let Some(&line) = visible_iter.next() {
-                // Check if this line is too long for highlighting; use content length without terminator
+                // 超长行窗口化高亮：不再整行放弃高亮，仅围绕当前光标或水平滚动位置
+                // 截取不超过 `MAX_HIGHLIGHT_LINE_LENGTH` 字节的可见窗口跑 Tree-sitter，
+                // 窗口前后以默认样式填充，既保住 minified JSON/JS 可读性，又严格封顶耗时。
                 let line_len = text.line_content(line).len();
                 if line_len > MAX_HIGHLIGHT_LINE_LENGTH {
-                    // Flush any accumulated range first
                     if let Some(start) = range_start.take() {
-                        flush_range(start, line - 1, false, &mut styles);
+                        flush_range(highlighter, start, line - 1, false, &mut styles);
                     }
 
-                    flush_range(line, line, true, &mut styles);
+                    let line_start = text.line_start_offset(line);
+                    let line_end = if is_multi_line {
+                        text.line_start_offset(line + 1)
+                    } else {
+                        text.line_end_offset(line)
+                    };
+                    let cursor = state.cursor();
+                    let approx_scroll_bytes =
+                        ((-f32::from(state.scroll_handle.offset().x)).max(0.0) / 7.5) as usize;
+                    let center = if cursor >= line_start && cursor <= line_end {
+                        cursor
+                    } else {
+                        (line_start + approx_scroll_bytes).min(line_end)
+                    };
+                    let half = MAX_HIGHLIGHT_LINE_LENGTH / 2;
+                    let win_start = text.clip_offset(
+                        center.saturating_sub(half).max(line_start),
+                        sum_tree::Bias::Left,
+                    );
+                    let win_end = text
+                        .clip_offset(
+                            (win_start + MAX_HIGHLIGHT_LINE_LENGTH).min(line_end),
+                            sum_tree::Bias::Right,
+                        )
+                        .max(win_start);
+
+                    if win_start > line_start {
+                        styles.push((line_start..win_start, HighlightStyle::default()));
+                    }
+                    if win_end > win_start {
+                        let win_styles =
+                            highlighter.styles(&(win_start..win_end), &highlight_theme);
+                        styles.extend(combine_highlights_stable(
+                            Vec::<(Range<usize>, HighlightStyle)>::new(),
+                            win_styles,
+                        ));
+                    }
+                    if line_end > win_end {
+                        styles.push((win_end..line_end, HighlightStyle::default()));
+                    }
                     continue;
                 }
 
@@ -2346,7 +2390,7 @@ impl TextElement {
                 let Some(start_line) = range_start.take() else {
                     continue;
                 };
-                flush_range(start_line, line, false, &mut styles);
+                flush_range(highlighter, start_line, line, false, &mut styles);
             }
 
             let diagnostic_styles = diagnostics.styles_for_range(&visible_byte_range, cx);
@@ -2616,18 +2660,61 @@ impl TextElement {
             .text
             .line_end_offset(visible_range.end.saturating_sub(1));
 
-        let highlight_styles = self.highlight_lines(
-            &visible_buffer_lines,
-            visible_top,
-            visible_start_offset..visible_end_offset,
-            cx,
-        );
-        // 括号着色：按嵌套层级给可见括号分色（覆盖语法色，最后合并）
-        let highlight_styles = self.merge_rainbow_brackets(
-            highlight_styles,
-            &(visible_start_offset..visible_end_offset),
-            cx,
-        );
+        // 计算高亮缓存键：当文本版本、可见行、语法树指纹、诊断代数、主题与字号都未变化，
+        // 且无 IME 组合态/悬停跳转链接/空白指示器时，直接跳过 Tree-sitter QueryCursor 与 run 重建。
+        let current_highlight_key = match &state.mode {
+            InputMode::CodeEditor {
+                highlighter,
+                diagnostics,
+                ..
+            } if state.ime_marked_range.is_none()
+                && state.goto_link_range().is_none()
+                && !state.show_whitespaces =>
+            {
+                let tree_fp = highlighter
+                    .borrow()
+                    .as_ref()
+                    .and_then(|h| h.tree().map(|t| t.root_node().id()));
+                let diag_gen = diagnostics.generation();
+                let theme_ptr = std::sync::Arc::as_ptr(&cx.theme().highlight_theme) as usize;
+                Some((tree_fp, diag_gen, theme_ptr, state.rainbow_brackets))
+            }
+            _ => None,
+        };
+        let pre_text_size = match (state.text.len() == 0, state.placeholder_font_size, state.font_size) {
+            (true, Some(placeholder_font_size), _) => placeholder_font_size,
+            (_, _, Some(font_size)) => font_size,
+            _ => style.font_size.to_pixels(window.rem_size()),
+        };
+        let can_fast_reuse_highlight = current_highlight_key.is_some()
+            && state.text.len() > 0
+            && state.last_layout.as_ref().is_some_and(|last| {
+                !last.has_whitespace_indicators
+                    && last.text_version == state.text_version
+                    && last.inlay_hints_version == state.inlay_hints_version()
+                    && last.font_size == pre_text_size
+                    && last.text_align == state.text_align
+                    && last.visible_buffer_lines == visible_buffer_lines
+                    && last.highlight_key == current_highlight_key
+                    && !last.lines.is_empty()
+            });
+
+        let highlight_styles = if can_fast_reuse_highlight {
+            None
+        } else {
+            let highlight_styles = self.highlight_lines(
+                &visible_buffer_lines,
+                visible_top,
+                visible_start_offset..visible_end_offset,
+                cx,
+            );
+            // 括号着色：按嵌套层级给可见括号分色（覆盖语法色，最后合并）
+            self.merge_rainbow_brackets(
+                highlight_styles,
+                &(visible_start_offset..visible_end_offset),
+                cx,
+            )
+        };
 
         let state = self.state.read(cx);
         let multi_line = state.mode.is_multi_line();
@@ -2751,6 +2838,13 @@ impl TextElement {
             cursor_bounds: None,
             text_align: state.text_align,
             content_width: bounds.size.width,
+            highlight_key: current_highlight_key,
+            longest_row_cached: None,
+            indent_metrics: state
+                .last_layout
+                .as_ref()
+                .filter(|last| last.font_size == text_size)
+                .and_then(|last| last.indent_metrics),
         };
 
         let run = TextRun {
@@ -2774,114 +2868,177 @@ impl TextElement {
             strikethrough: None,
         };
 
-        let runs = if !is_empty {
-            if let Some(highlight_styles) = highlight_styles {
-                let mut runs = Vec::with_capacity(highlight_styles.len());
+        let (runs, lines, whitespace_indicators_present) = if can_fast_reuse_highlight {
+            let prev = state.last_layout.as_ref().expect("checked above");
+            (prev.runs.clone(), prev.lines.clone(), false)
+        } else {
+            let runs = if !is_empty {
+                if let Some(highlight_styles) = highlight_styles {
+                    let mut runs = Vec::with_capacity(highlight_styles.len());
 
-                runs.extend(highlight_styles.iter().map(|(range, style)| {
-                    let mut run = text_style.clone().highlight(*style).to_run(range.len());
-                    if let Some(ime_marked_range) = &state.ime_marked_range
-                        && range.start >= ime_marked_range.start
-                        && range.end <= ime_marked_range.end
-                    {
-                        run.color = marked_run.color;
-                        run.strikethrough = marked_run.strikethrough;
-                        run.underline = marked_run.underline;
-                    }
+                    runs.extend(highlight_styles.iter().map(|(range, style)| {
+                        let mut run = text_style.clone().highlight(*style).to_run(range.len());
+                        if let Some(ime_marked_range) = &state.ime_marked_range
+                            && range.start >= ime_marked_range.start
+                            && range.end <= ime_marked_range.end
+                        {
+                            run.color = marked_run.color;
+                            run.strikethrough = marked_run.strikethrough;
+                            run.underline = marked_run.underline;
+                        }
 
-                    run
-                }));
+                        run
+                    }));
 
-                runs.into_iter().filter(|run| run.len > 0).collect()
+                    runs.into_iter().filter(|run| run.len > 0).collect()
+                } else {
+                    vec![run]
+                }
+            } else if let Some(ime_marked_range) = &state.ime_marked_range {
+                // IME marked text
+                vec![
+                    TextRun {
+                        len: ime_marked_range.start,
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: ime_marked_range.end - ime_marked_range.start,
+                        underline: marked_run.underline,
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: display_text.len() - ime_marked_range.end,
+                        ..run.clone()
+                    },
+                ]
+                .into_iter()
+                .filter(|run| run.len > 0)
+                .collect()
             } else {
                 vec![run]
-            }
-        } else if let Some(ime_marked_range) = &state.ime_marked_range {
-            // IME marked text
-            vec![
-                TextRun {
-                    len: ime_marked_range.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: ime_marked_range.end - ime_marked_range.start,
-                    underline: marked_run.underline,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - ime_marked_range.end,
-                    ..run.clone()
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect()
-        } else {
-            vec![run]
+            };
+
+            // Create shaped lines for whitespace indicators before layout
+            let whitespace_indicators =
+                Self::layout_whitespace_indicators(state, text_size, &text_style, window, cx);
+            let has_ws = whitespace_indicators.is_some();
+            let runs = Rc::new(runs);
+
+            // 光标移动/闪烁帧的文本、可见行、run 与字号都没变：直接复用上一帧
+            // 的整形结果，跳过每帧 `shape_line`。whitespace 指示器带 ShapedLine，
+            // 开启时保守重建。
+            let can_reuse_lines = !has_ws
+                && state.last_layout.as_ref().is_some_and(|last| {
+                    !last.has_whitespace_indicators
+                        && last.text_version == state.text_version
+                        && last.inlay_hints_version == state.inlay_hints_version()
+                        && last.font_size == text_size
+                        && last.text_align == state.text_align
+                        && last.visible_buffer_lines == last_layout.visible_buffer_lines
+                        && last.runs.as_ref() == runs.as_ref()
+                });
+            let lines = if can_reuse_lines {
+                state
+                    .last_layout
+                    .as_ref()
+                    .expect("checked above")
+                    .lines
+                    .clone()
+            } else {
+                Rc::new(Self::layout_lines(
+                    state,
+                    display_text,
+                    &last_layout,
+                    text_size,
+                    runs.as_slice(),
+                    hint_color,
+                    whitespace_indicators,
+                    window,
+                ))
+            };
+            (runs, lines, has_ws)
         };
+        last_layout.has_whitespace_indicators = whitespace_indicators_present;
 
-        // Create shaped lines for whitespace indicators before layout
-        let whitespace_indicators =
-            Self::layout_whitespace_indicators(state, text_size, &text_style, window, cx);
-        last_layout.has_whitespace_indicators = whitespace_indicators.is_some();
-        let runs = Rc::new(runs);
-
-        // 光标移动/闪烁帧的文本、可见行、run 与字号都没变：直接复用上一帧
-        // 的整形结果，跳过每帧 `shape_line`。whitespace 指示器带 ShapedLine，
-        // 开启时保守重建。
-        let can_reuse_lines = whitespace_indicators.is_none()
-            && state.last_layout.as_ref().is_some_and(|last| {
-                !last.has_whitespace_indicators
-                    && last.text_version == state.text_version
-                    && last.inlay_hints_version == state.inlay_hints_version()
-                    && last.font_size == text_size
-                    && last.text_align == state.text_align
-                    && last.visible_buffer_lines == last_layout.visible_buffer_lines
-                    && last.runs.as_ref() == runs.as_ref()
-            });
-        let lines = if can_reuse_lines {
-            state
-                .last_layout
-                .as_ref()
-                .expect("checked above")
-                .lines
-                .clone()
-        } else {
-            Rc::new(Self::layout_lines(
-                state,
-                display_text,
-                &last_layout,
-                text_size,
-                runs.as_slice(),
-                hint_color,
-                whitespace_indicators,
-                window,
-            ))
-        };
-
-        let mut longest_line_width = wrap_width.unwrap_or(px(0.));
-        // 1. Single line
-        // 2. Multi-line with soft wrap disabled.
-        if state.mode.is_single_line() || !state.soft_wrap {
-            let longest_row = state.display_map.longest_row();
-            let longest_line: SharedString =
-                state.text.line_content(longest_row).to_string().into();
-            longest_line_width = window
+        // 预计算并缓存缩进参考线度量（按字号复用），避免 paint_inner 每帧 shape " " 和 "\t"
+        if state.indent_guides && last_layout.indent_metrics.is_none() {
+            let space_w = window
                 .text_system()
                 .shape_line(
-                    longest_line.clone(),
+                    SharedString::from(" "),
                     text_size,
                     &[TextRun {
-                        len: longest_line.len(),
+                        len: 1,
                         font: style.font(),
                         color: fg,
                         background_color: None,
                         underline: None,
                         strikethrough: None,
                     }],
-                    wrap_width,
+                    None,
                 )
                 .width;
+            let tab_w = if space_w > px(0.) {
+                window
+                    .text_system()
+                    .shape_line(
+                        SharedString::from("\t"),
+                        text_size,
+                        &[TextRun {
+                            len: 1,
+                            font: style.font(),
+                            color: fg,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width
+                    .max(space_w)
+            } else {
+                space_w
+            };
+            last_layout.indent_metrics = Some((space_w, tab_w));
+        }
+
+        let mut longest_line_width = wrap_width.unwrap_or(px(0.));
+        // 1. Single line
+        // 2. Multi-line with soft wrap disabled.
+        if state.mode.is_single_line() || !state.soft_wrap {
+            let longest_row = state.display_map.longest_row();
+            let cached_width = state.last_layout.as_ref().and_then(|last| {
+                if last.text_version == state.text_version && last.font_size == text_size {
+                    last.longest_row_cached
+                        .filter(|&(row, _)| row == longest_row)
+                        .map(|(_, w)| w)
+                } else {
+                    None
+                }
+            });
+            longest_line_width = if let Some(w) = cached_width {
+                w
+            } else {
+                let longest_line: SharedString =
+                    state.text.line_content(longest_row).to_string().into();
+                window
+                    .text_system()
+                    .shape_line(
+                        longest_line.clone(),
+                        text_size,
+                        &[TextRun {
+                            len: longest_line.len(),
+                            font: style.font(),
+                            color: fg,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        wrap_width,
+                    )
+                    .width
+            };
+            last_layout.longest_row_cached = Some((longest_row, longest_line_width));
         }
         // 整形后的可见行可能因 Inlay Hint 变宽；取较大值，滚动范围才够。
         if let Some(visible_width) = lines.iter().map(|line| line.longest_width).max() {
@@ -3457,6 +3614,49 @@ impl TextElement {
                 window.paint_path(path, cx.theme().selection);
             }
 
+            // 绘制多光标附加选区与次级竖线光标（单光标模式下零开销）
+            if window.is_window_active() && !state.extra_selections.is_empty() {
+                let extra_sel_color = cx.theme().selection;
+                let extra_caret_color = cx.theme().accent;
+                let layout = &prepaint.last_layout;
+                let line_height = layout.line_height;
+                for &sel in &state.extra_selections {
+                    if !sel.is_empty()
+                        && let Some(path) =
+                            Self::layout_match_range(sel.start..sel.end, layout, &bounds)
+                    {
+                        window.paint_path(path, extra_sel_color);
+                    }
+                    let caret_offset = sel.end;
+                    let mut y_offset = layout.visible_top;
+                    for (vi, line) in layout.lines.iter().enumerate() {
+                        y_offset += line_height * layout.git_insert_delta(vi) as f32;
+                        let line_start = layout
+                            .visible_line_byte_offsets
+                            .get(vi)
+                            .copied()
+                            .unwrap_or(0);
+                        let line_end = line_start + line.len();
+                        if caret_offset >= line_start && caret_offset <= line_end {
+                            if let Some(pos) =
+                                line.position_for_index(caret_offset - line_start, layout, false)
+                            {
+                                let caret_bounds = Bounds::new(
+                                    point(
+                                        bounds.left() + layout.line_number_width + pos.x,
+                                        bounds.top() + y_offset + pos.y,
+                                    ),
+                                    size(px(1.5), line_height),
+                                );
+                                window.paint_quad(fill(caret_bounds, extra_caret_color));
+                            }
+                            break;
+                        }
+                        y_offset += line.size(line_height).height;
+                    }
+                }
+            }
+
             // Paint search matches (below the text, above the background): every
             // match gets a faint selection color, the current one a stronger one.
             for (path, is_active) in prepaint.search_match_paths.iter() {
@@ -3488,35 +3688,18 @@ impl TextElement {
             // 层级宽度跟随缩进配置（`TabSize`，默认 4 空格），而不是
             // 写死常量 —— 否则把缩进切成 2 空格后参考线仍按 4 列画。
             let indent_size = state.indent_width();
-            let style = window.text_style();
-            let font_size = state
-                .font_size
-                .unwrap_or_else(|| style.font_size.to_pixels(window.rem_size()));
-            let space_width = window
-                .text_system()
-                .shape_line(
-                    SharedString::from(" "),
-                    font_size,
-                    &[TextRun {
-                        len: 1,
-                        font: style.font(),
-                        color: style.color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    None,
-                )
-                .width;
-            if space_width > px(0.) {
-                // Tab 的真实推进宽度：默认缩进单元已是 4 空格，但打开的历史
-                // 文件里仍可能有 Tab 缩进；若字体给 Tab 的推进量不等于
-                // `indent_size` 个空格，按空格宽度线性外推算出来的参考线 x
-                // 就会与正文整体错位。
-                let tab_width = window
+            // 优先复用 prepaint 按字号缓存的空格/Tab 宽度，避免每帧 paint 重测。
+            let (space_width, tab_width) = if let Some(metrics) = prepaint.last_layout.indent_metrics {
+                metrics
+            } else {
+                let style = window.text_style();
+                let font_size = state
+                    .font_size
+                    .unwrap_or_else(|| style.font_size.to_pixels(window.rem_size()));
+                let sw = window
                     .text_system()
                     .shape_line(
-                        SharedString::from("\t"),
+                        SharedString::from(" "),
                         font_size,
                         &[TextRun {
                             len: 1,
@@ -3528,40 +3711,81 @@ impl TextElement {
                         }],
                         None,
                     )
-                    .width
-                    .max(space_width);
-
+                    .width;
+                let tw = if sw > px(0.) {
+                    window
+                        .text_system()
+                        .shape_line(
+                            SharedString::from("\t"),
+                            font_size,
+                            &[TextRun {
+                                len: 1,
+                                font: style.font(),
+                                color: style.color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            None,
+                        )
+                        .width
+                        .max(sw)
+                } else {
+                    sw
+                };
+                (sw, tw)
+            };
+            if space_width > px(0.) {
                 let total_lines = state.text.lines_len();
-                // 行首缩进列数（空格记 1 列，Tab 向上取整到 indent_size 的倍数）。
-                let leading_columns = |line: &str| -> i32 {
-                    let mut cols = 0;
-                    for ch in line.chars() {
+                // 零分配解析行首缩进列数与每级参考线 x（直接遍历 RopeSlice::chars()，避免逐行 to_string()）。
+                let inspect_line_indent = |row: usize, compute_xs: bool| -> (i32, Vec<Pixels>) {
+                    let slice = state.text.line_content(row);
+                    let mut cols = 0usize;
+                    let mut width = px(0.);
+                    let mut xs = Vec::new();
+                    let mut has_non_ws = false;
+                    for ch in slice.chars() {
                         match ch {
-                            ' ' => cols += 1,
-                            '\t' => cols = cols - cols % indent_size as i32 + indent_size as i32,
-                            _ => break,
+                            ' ' => {
+                                cols += 1;
+                                if compute_xs {
+                                    width += space_width;
+                                    if xs.is_empty() && cols > 0 {
+                                        xs.push(px(0.));
+                                    }
+                                    if xs.len() * indent_size == cols {
+                                        xs.push(width);
+                                    }
+                                }
+                            }
+                            '\t' => {
+                                cols = cols - cols % indent_size + indent_size;
+                                if compute_xs {
+                                    width += tab_width;
+                                    if xs.is_empty() && cols > 0 {
+                                        xs.push(px(0.));
+                                    }
+                                    if xs.len() * indent_size == cols {
+                                        xs.push(width);
+                                    }
+                                }
+                            }
+                            c if c.is_whitespace() => {}
+                            _ => {
+                                has_non_ws = true;
+                                break;
+                            }
                         }
                     }
-                    cols
-                };
-                // 每级参考线的实际 x（相对正文左缘）：按前缀里空格 / Tab 的
-                // 真实推进量累加，而不是 `space_width * 列数`。
-                let guide_xs = |line: &str| -> Vec<Pixels> {
-                    measure_guide_xs(line, indent_size, space_width, tab_width)
-                };
-                // 空行返回 -1：它们的参考线数量由邻近非空行插值得到。
-                let line_indent = |row: usize| -> i32 {
-                    let line = state.text.line_content(row).to_string();
-                    if line.trim().is_empty() {
-                        -1
+                    if !has_non_ws {
+                        (-1, Vec::new())
                     } else {
-                        leading_columns(&line)
+                        (cols as i32, xs)
                     }
                 };
+                let line_indent = |row: usize| -> i32 { inspect_line_indent(row, false).0 };
 
                 // 只有可视区内的行会被真正画出来，所以把整段计算裁到这个窗口上。
-                // 此前每一行都要 `slice_line` 成 String、再跑三趟 O(总行数) 的
-                // 前缀/后缀扫描，10 万行文件每帧就是 10 万次堆分配 + 40 万次迭代。
                 let cursor_line = state.cursor_position().line as usize;
                 let mut win_start = prepaint
                     .last_layout
@@ -3587,14 +3811,9 @@ impl TextElement {
                 let mut indents = Vec::with_capacity(win_lines);
                 let mut indent_xs: Vec<Vec<Pixels>> = Vec::with_capacity(win_lines);
                 for idx in win_start..win_end {
-                    let line = state.text.line_content(idx).to_string();
-                    if line.trim().is_empty() {
-                        indents.push(-1);
-                        indent_xs.push(Vec::new());
-                    } else {
-                        indents.push(leading_columns(&line));
-                        indent_xs.push(guide_xs(&line));
-                    }
+                    let (indent, xs) = inspect_line_indent(idx, true);
+                    indents.push(indent);
+                    indent_xs.push(xs);
                 }
 
                 // 窗口外紧邻的非空行缩进：空行要沿用邻近非空行的缩进，而
@@ -6708,6 +6927,9 @@ mod tests {
                     cursor_bounds: None,
                     text_align: TextAlign::Left,
                     content_width: px(0.),
+                    highlight_key: None,
+                    longest_row_cached: None,
+                    indent_metrics: None,
                 }));
             });
             take_visible_range_scan_lines();

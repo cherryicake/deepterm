@@ -2,19 +2,24 @@
 // 改名会波及全仓 `use crate::editor::editor::...` 路径，收益不足，因此显式允许该 lint。
 #![allow(clippy::module_inception)]
 
+pub mod backup;
 pub mod code_action_menu;
 pub mod completion;
+pub mod core;
 pub mod diff;
 
 pub mod editor;
 pub mod encoding;
 pub mod ex_command;
+pub mod file_io;
 pub mod git_marks;
 pub mod git_repository;
 pub mod git_status;
 pub mod goto_line;
 pub mod hover;
 pub mod image_viewer;
+pub mod indent_detect;
+pub mod large_text;
 pub mod lsp;
 pub mod lsp_lamp;
 pub mod lsp_log_view;

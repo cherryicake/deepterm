@@ -108,6 +108,10 @@ pub struct SearchMatcher {
     /// Is in replacing mode, if true, the next update will update the current
     /// match index based on matched ranges.
     replacing: bool,
+    /// 当前文档超过 `SEARCH_MAX_TEXT_LEN` 上限而跳过扫描。
+    oversized: bool,
+    /// 命中数达到 `SEARCH_MAX_MATCHES` 上限被截断。
+    truncated: bool,
 }
 
 impl Default for SearchMatcher {
@@ -125,6 +129,8 @@ impl SearchMatcher {
             matched_ranges: Rc::new(Vec::new()),
             current_match_ix: 0,
             replacing: false,
+            oversized: false,
+            truncated: false,
         }
     }
 
@@ -135,6 +141,8 @@ impl SearchMatcher {
         self.matched_ranges = Rc::new(Vec::new());
         self.current_match_ix = 0;
         self.replacing = false;
+        self.oversized = false;
+        self.truncated = false;
     }
 
     /// Update source text and re-match.
@@ -149,9 +157,13 @@ impl SearchMatcher {
 
     fn update_matches(&mut self) {
         let mut new_ranges = Vec::new();
-        if self.text.len() <= SEARCH_MAX_TEXT_LEN
-            && let Some(query) = &self.query
-        {
+        self.oversized = false;
+        self.truncated = false;
+        if self.text.len() > SEARCH_MAX_TEXT_LEN {
+            if self.query.is_some() {
+                self.oversized = true;
+            }
+        } else if let Some(query) = &self.query {
             let text = self.text.to_string();
             match query {
                 SearchQuery::Literal(matcher) => {
@@ -169,6 +181,7 @@ impl SearchMatcher {
                         }
                         new_ranges.push(range);
                         if new_ranges.len() >= SEARCH_MAX_MATCHES {
+                            self.truncated = true;
                             break;
                         }
                     }
@@ -177,6 +190,7 @@ impl SearchMatcher {
                     for m in re.find_iter(&text) {
                         new_ranges.push(m.range());
                         if new_ranges.len() >= SEARCH_MAX_MATCHES {
+                            self.truncated = true;
                             break;
                         }
                     }
@@ -302,8 +316,14 @@ impl SearchMatcher {
     }
 
     fn label(&self) -> String {
+        if self.oversized {
+            return format!("文件超过 {}MB，已跳过搜索", SEARCH_MAX_TEXT_LEN / 1_000_000);
+        }
         if self.len() == 0 {
             return "无结果".to_string();
+        }
+        if self.truncated {
+            return format!("第{}项，共{}+项", self.current_match_ix + 1, self.len());
         }
         format!("第{}项，共{}项", self.current_match_ix + 1, self.len())
     }

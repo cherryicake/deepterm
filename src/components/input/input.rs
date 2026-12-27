@@ -346,6 +346,16 @@ impl RenderOnce for EditorInput {
                                 window.listener_for(&self.state, InputState::fold_selected_ranges),
                             )
                             .on_action(window.listener_for(&self.state, InputState::fold_level))
+                            .on_action(window.listener_for(
+                                &self.state,
+                                InputState::on_add_selection_next_occurrence,
+                            ))
+                            .on_action(
+                                window.listener_for(&self.state, InputState::on_add_cursor_above),
+                            )
+                            .on_action(
+                                window.listener_for(&self.state, InputState::on_add_cursor_below),
+                            )
                     })
                     .on_action(window.listener_for(&self.state, InputState::select_all))
                     .on_action(

@@ -146,6 +146,54 @@ impl DiagnosticSet {
         self.clear();
     }
 
+    /// 局部编辑后按字节偏移增量迁移已有诊断，避免每次击键清空导致闪烁。
+    ///
+    /// - 严格位于编辑之前的诊断保持不变；
+    /// - 严格位于编辑之后的诊断按 `new_len - range.len()` 平移并吸附字符边界；
+    /// - 与被替换区间重叠的诊断丢弃（等待下次解析/LSP 推送刷新）。
+    pub fn adjust_for_edit(&mut self, range: &Range<usize>, new_len: usize, text: &Rope) {
+        if !self.non_empty {
+            return;
+        }
+        let old_len = range.len();
+        let delta = new_len as isize - old_len as isize;
+        let text_len = text.len();
+        let mut changed = false;
+
+        self.items.retain_mut(|d| {
+            if d.range.end <= range.start {
+                return true;
+            }
+            if d.range.start >= range.end {
+                if delta != 0 {
+                    let s = (d.range.start as isize + delta).clamp(0, text_len as isize) as usize;
+                    let e = (d.range.end as isize + delta).clamp(0, text_len as isize) as usize;
+                    d.range.start = clip_to_boundary(text, s, Bias::Left);
+                    d.range.end = clip_to_boundary(text, e, Bias::Right);
+                    changed = true;
+                }
+                return d.range.start < d.range.end;
+            }
+            // 与编辑区间重叠：丢弃旧诊断。
+            changed = true;
+            false
+        });
+
+        if !changed {
+            return;
+        }
+
+        self.max_end_prefix.clear();
+        self.max_end_prefix.reserve(self.items.len());
+        let mut running = 0usize;
+        for d in &self.items {
+            running = running.max(d.range.end);
+            self.max_end_prefix.push(running);
+        }
+        self.non_empty = !self.items.is_empty();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
         self.max_end_prefix.clear();
@@ -608,5 +656,32 @@ mod tests {
             .expect("json grammar");
         let tree = parser.parse(r#"{"a": 1}"#, None).expect("parse");
         assert!(syntax_diagnostics(tree.root_node()).is_empty());
+    }
+
+    #[test]
+    fn adjust_for_edit_shifts_and_drops_overlapping_diagnostics() {
+        use crate::components::input::rope_ext::RopeExt as _;
+        let mut rope = Rope::from_str("aaa bbb ccc");
+        let mut set = DiagnosticSet::new(&rope);
+        set.set(
+            vec![
+                Diagnostic::new(0..3, DiagnosticSeverity::Error, "first"),
+                Diagnostic::new(4..7, DiagnosticSeverity::Error, "middle"),
+                Diagnostic::new(8..11, DiagnosticSeverity::Error, "last"),
+            ],
+            &rope,
+        );
+        let gen_before = set.generation();
+        // 把 "bbb"（4..7）替换成 "BBBBBB"（长度 +3）
+        rope.replace(4..7, "BBBBBB");
+        set.adjust_for_edit(&(4..7), 6, &rope);
+
+        assert!(set.generation() > gen_before);
+        let items: Vec<_> = set
+            .items
+            .iter()
+            .map(|d| (d.range.clone(), d.message.as_ref()))
+            .collect();
+        assert_eq!(items, vec![(0..3, "first"), (11..14, "last")]);
     }
 }

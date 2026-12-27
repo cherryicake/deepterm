@@ -428,6 +428,10 @@ impl SimpleHighlighter {
         // coordinate space; offset them into the host document.
         let layers = std::mem::take(&mut self.injection_layers);
         for layer in &layers {
+            // 可见区外层直接跳过，避免对视口外的多个代码块重复跑 query。
+            if layer.byte_range.end <= range.start || layer.byte_range.start >= range.end {
+                continue;
+            }
             let Some(tree) = &layer.tree else {
                 continue;
             };
@@ -518,20 +522,21 @@ impl SimpleHighlighter {
         &mut self,
         tree: Tree,
         _text: &Rope,
-        injection_layers: std::collections::HashMap<gpui::SharedString, InjectionLayer>,
+        injection_layers: Vec<InjectionLayer>,
     ) {
         self.tree = Some(tree);
-        self.injection_layers = injection_layers.into_values().collect();
+        self.injection_layers = injection_layers;
     }
 
     /// Find embedded regions (`injections.scm` of the host language), parse
-    /// each embedded language's content and return one layer per language.
-    /// Single-level only (no recursive injection).
+    /// each embedded region independently, and return all parsed layers sorted
+    /// by byte offset. Single-level only (no recursive injection).
     pub fn compute_injection_layers(
         data: InjectionParseData,
         tree: &Tree,
         text: &Rope,
-    ) -> std::collections::HashMap<gpui::SharedString, InjectionLayer> {
+    ) -> Vec<InjectionLayer> {
+        const MAX_INJECTION_LAYERS: usize = 256;
         // 1. Match the host injections query for (content_range, language).
         let mut regions: Vec<(Range<usize>, gpui::SharedString)> = Vec::new();
         {
@@ -572,16 +577,17 @@ impl SimpleHighlighter {
             }
         }
 
-        // 2. Group by language.
+        // 2. Group by language so each language reuses one Parser instance.
         let mut by_lang: std::collections::HashMap<gpui::SharedString, Vec<Range<usize>>> =
             std::collections::HashMap::new();
         for (range, lang) in regions {
             by_lang.entry(lang).or_default().push(range);
         }
 
-        // 3. Parse each language's embedded content (merged ranges).
-        let mut layers = std::collections::HashMap::new();
-        for (lang, ranges) in by_lang {
+        // 3. Parse every embedded region independently (preserves multiple
+        //    `<script>` / fenced code blocks of the same language).
+        let mut layers = Vec::new();
+        'outer: for (lang, ranges) in by_lang {
             let Some(config) = crate::editor::syntax::LanguageRegistry::singleton().language(&lang)
             else {
                 continue;
@@ -591,12 +597,12 @@ impl SimpleHighlighter {
                 continue;
             }
 
-            // Parse each range independently (embedded regions can be
-            // disjoint); combine into one layer with one tree per range is
-            // complex, so parse the union span and clip styles per region.
             for range in ranges {
-                if range.len() > 64 * 1024 {
-                    continue; // guard against pathological embeddings
+                if layers.len() >= MAX_INJECTION_LAYERS {
+                    break 'outer;
+                }
+                if range.is_empty() || range.len() > 64 * 1024 {
+                    continue; // guard against empty or pathological embeddings
                 }
                 let sub_text = Rope::from(text.slice(range.clone()));
                 let tree = parser.parse_with_options(
@@ -611,25 +617,16 @@ impl SimpleHighlighter {
                     None,
                     None,
                 );
-                let layer = InjectionLayer {
-                    byte_range: range.clone(),
+                layers.push(InjectionLayer {
+                    byte_range: range,
                     language_name: lang.clone(),
                     tree,
                     text: sub_text,
-                };
-                layers
-                    .entry(lang.clone())
-                    .and_modify(|existing: &mut InjectionLayer| {
-                        // Keep the first (or largest) layer per language;
-                        // multi-region embedding is rare.
-                        if range.len() > existing.byte_range.len() {
-                            *existing = layer.clone();
-                        }
-                    })
-                    .or_insert(layer);
+                });
             }
         }
 
+        layers.sort_by_key(|l| l.byte_range.start);
         layers
     }
 }
@@ -1486,5 +1483,47 @@ int main() {
         );
         assert_eq!(color_at("; note"), Some(gpui::red()), "asm comment");
         assert_eq!(color_at("1"), Some(gpui::yellow()), "immediate");
+    }
+
+    #[test]
+    fn test_html_multiple_script_blocks_all_highlighted() {
+        let html = "<html><script>const first = 1;</script><p>mid</p><script>let second = 2;</script></html>";
+        let mut h = SimpleHighlighter::new("html");
+        let rope = Rope::from_str(html);
+        assert!(h.update(None, &rope, None));
+
+        let data = h
+            .injection_parse_data()
+            .expect("html has an injections query");
+        let tree = h.tree().expect("host tree").clone();
+        let layers = SimpleHighlighter::compute_injection_layers(data, &tree, &rope);
+        assert_eq!(
+            layers.len(),
+            2,
+            "both <script> blocks must be preserved as separate injection layers"
+        );
+        h.apply_background_tree(tree, &rope, layers);
+
+        let theme = test_theme();
+        let styles = h.styles(&(0..html.len()), &theme);
+
+        let pos_first = html.find("const").unwrap();
+        let pos_second = html.find("let").unwrap();
+        let color_at = |pos: usize| {
+            styles
+                .iter()
+                .find(|(r, _)| r.start <= pos && r.end > pos)
+                .and_then(|(_, s)| s.color)
+        };
+        assert_eq!(
+            color_at(pos_first),
+            Some(gpui::red()),
+            "first <script> block keyword `const` should be highlighted"
+        );
+        assert_eq!(
+            color_at(pos_second),
+            Some(gpui::red()),
+            "second <script> block keyword `let` should also be highlighted"
+        );
     }
 }

@@ -377,19 +377,20 @@ impl DisplayMap {
     /// Convert byte offset to wrap display point (with soft wrap info).
     #[inline]
     pub(crate) fn offset_to_wrap_display_point(&self, offset: usize) -> WrapDisplayPoint {
-        self.wrap_map.wrapper().offset_to_display_point(offset)
+        self.wrap_map.offset_to_display_point(offset)
     }
 
     /// Convert wrap display point to byte offset.
     #[inline]
     pub(crate) fn wrap_display_point_to_offset(&self, point: WrapDisplayPoint) -> usize {
-        self.wrap_map.wrapper().display_point_to_offset(point)
+        self.wrap_map.display_point_to_offset(point)
     }
 
     /// Convert wrap display point to TreeSitterPoint (buffer line/col).
     #[inline]
     pub(crate) fn wrap_display_point_to_point(&self, point: WrapDisplayPoint) -> TreeSitterPoint {
-        self.wrap_map.wrapper().display_point_to_point(point)
+        let offset = self.wrap_map.display_point_to_offset(point);
+        self.wrap_map.text().offset_to_point(offset)
     }
 
     /// Convert a wrap row to a display row (skipping folded rows).

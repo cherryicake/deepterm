@@ -188,6 +188,63 @@ impl WrapMap {
         self.cached_wrap_row_count = wrap_row_count;
     }
 
+    /// O(1) 行号查前缀和：byte offset → WrapDisplayPoint（替代 TextWrapper 的 O(row) 扫描）。
+    pub(crate) fn offset_to_display_point(&self, offset: usize) -> super::text_wrapper::WrapDisplayPoint {
+        use crate::components::input::rope_ext::RopeExt as _;
+        let text = self.wrapper.text();
+        let row = text.offset_to_point(offset).row;
+        let start = text.line_start_offset(row);
+        let wrapped_row = self.buffer_line_to_first_wrap_row(row);
+
+        let Some(line) = self.wrapper.lines.get(row) else {
+            return super::text_wrapper::WrapDisplayPoint::new(wrapped_row, 0, 0);
+        };
+
+        let local_offset = offset.saturating_sub(start);
+        for (ix, range) in line.wrapped_lines.iter().enumerate() {
+            if range.contains(&local_offset) {
+                return super::text_wrapper::WrapDisplayPoint::new(
+                    wrapped_row + ix,
+                    ix,
+                    local_offset.saturating_sub(range.start),
+                );
+            }
+        }
+
+        let last_range = line.wrapped_lines.last().unwrap_or(&(0..0));
+        let ix = line.lines_len().saturating_sub(1);
+        super::text_wrapper::WrapDisplayPoint::new(wrapped_row + ix, ix, last_range.len())
+    }
+
+    /// O(log N) 二分前缀和：WrapDisplayPoint → byte offset（替代 TextWrapper 的 O(N) 扫描）。
+    pub(crate) fn display_point_to_offset(&self, point: super::text_wrapper::WrapDisplayPoint) -> usize {
+        use crate::components::input::rope_ext::RopeExt as _;
+        let text = self.wrapper.text();
+        if self.buffer_line_starts.is_empty() || self.wrapper.lines.is_empty() {
+            return text.len();
+        }
+        // 找到最后一个 buffer_line_starts[row] <= point.row 的逻辑行。
+        let idx = self.buffer_line_starts.partition_point(|&start| start <= point.row);
+        if idx == 0 {
+            return 0;
+        }
+        let row = idx - 1;
+        let Some(line) = self.wrapper.lines.get(row) else {
+            return text.len();
+        };
+        let wrapped_row = self.buffer_line_starts[row];
+        if point.row >= wrapped_row + line.lines_len() {
+            return text.len();
+        }
+        let line_start = text.line_start_offset(row);
+        let local_row = point.row.saturating_sub(wrapped_row);
+        if let Some(range) = line.wrapped_lines.get(local_row) {
+            line_start + (range.start + point.column).min(range.end)
+        } else {
+            line_start + line.len()
+        }
+    }
+
     /// Get access to the underlying wrapper (for rendering/hit-testing)
     pub(crate) fn wrapper(&self) -> &TextWrapper {
         &self.wrapper

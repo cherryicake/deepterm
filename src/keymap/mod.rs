@@ -275,12 +275,12 @@ mod tests {
     /// 迁移前有 106 条 `KeyBinding::new`：30 条平台无关、46 条 macOS、
     /// 30 条非 macOS。同一平台只生效一半（`#[cfg]` 互斥），且 `shift-enter`
     /// 被后写的 `SearchPrevious` 覆盖；之后又补了 `ctrl-alt-v`（ToggleVim），故：
-    /// - macOS：30 + 46 = 76
-    /// - 其它：30 + 30 = 60
+    /// - macOS：30 + 49 = 79（含 3 条多光标键位）
+    /// - 其它：30 + 33 = 63（含 3 条多光标键位）
     #[test]
     fn default_keymaps_cover_all_migrated_bindings() {
         let total = binding_count(DEFAULT_KEYMAP) + binding_count(PLATFORM_KEYMAP);
-        let expected = if cfg!(target_os = "macos") { 76 } else { 60 };
+        let expected = if cfg!(target_os = "macos") { 79 } else { 63 };
         assert_eq!(
             total, expected,
             "迁移后键位数应与原 state.rs 的有效键位一致"
@@ -398,6 +398,18 @@ mod tests {
                 );
                 assert_eq!(resolve(cx, "cmd-a").as_deref(), Some("editor::SelectAll"));
                 assert_eq!(
+                    resolve(cx, "cmd-d").as_deref(),
+                    Some("editor::AddSelectionNextOccurrence")
+                );
+                assert_eq!(
+                    resolve(cx, "alt-cmd-up").as_deref(),
+                    Some("editor::AddCursorAbove")
+                );
+                assert_eq!(
+                    resolve(cx, "alt-cmd-down").as_deref(),
+                    Some("editor::AddCursorBelow")
+                );
+                assert_eq!(
                     resolve(cx, "alt-cmd-1").as_deref(),
                     Some("editor::FoldLevel")
                 );
@@ -410,6 +422,18 @@ mod tests {
                     "平台专属键位（非 macOS）必须生效"
                 );
                 assert_eq!(resolve(cx, "ctrl-a").as_deref(), Some("editor::SelectAll"));
+                assert_eq!(
+                    resolve(cx, "ctrl-d").as_deref(),
+                    Some("editor::AddSelectionNextOccurrence")
+                );
+                assert_eq!(
+                    resolve(cx, "ctrl-alt-up").as_deref(),
+                    Some("editor::AddCursorAbove")
+                );
+                assert_eq!(
+                    resolve(cx, "ctrl-alt-down").as_deref(),
+                    Some("editor::AddCursorBelow")
+                );
             }
         });
     }

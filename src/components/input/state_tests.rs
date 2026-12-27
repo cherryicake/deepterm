@@ -1991,3 +1991,52 @@ fn rope_eq_ignoring_cr_matches_reference_over_random_inputs() {
         );
     }
 }
+
+#[gpui::test]
+fn multi_cursor_next_occurrence_replace_undo_and_escape(cx: &mut gpui::TestAppContext) {
+    struct Host(#[allow(dead_code)] gpui::Entity<InputState>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+    let cell = std::cell::RefCell::new(None);
+    let (_host, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).multi_line(true);
+            state.set_value("foo + foo + foo", window, cx);
+            state.selected_range = Selection::new(1, 1);
+            state
+        });
+        *cell.borrow_mut() = Some(state.clone());
+        Host(state)
+    });
+    let input = cell.into_inner().unwrap();
+
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            // 第一次 Cmd+D：选中当前词 "foo"
+            assert!(state.add_selection_for_next_occurrence(cx));
+            assert_eq!(state.selected_range, Selection::new(0, 3));
+            assert!(!state.has_extra_selections());
+
+            // 第二、三次 Cmd+D：加入后两处 "foo"
+            assert!(state.add_selection_for_next_occurrence(cx));
+            assert!(state.add_selection_for_next_occurrence(cx));
+            assert_eq!(state.extra_selections().len(), 2);
+
+            // 通过 EntityInputHandler 统一输入路径同时替换 3 处
+            use gpui::EntityInputHandler as _;
+            state.replace_text_in_range(None, "bar", window, cx);
+            assert_eq!(state.text().to_string(), "bar + bar + bar");
+
+            // 单次 Undo 原子回滚整组多光标替换
+            state.undo(&Undo, window, cx);
+            assert_eq!(state.text().to_string(), "foo + foo + foo");
+
+            // 按 Escape 退出多光标模式
+            state.escape(&Escape, window, cx);
+            assert!(!state.has_extra_selections());
+        });
+    });
+}
