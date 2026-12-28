@@ -1985,7 +1985,7 @@ fn rope_eq_ignoring_cr_matches_reference_over_random_inputs() {
             "rope_eq_ignoring_cr diverged for a={a:?} b={b:?}"
         );
         assert_eq!(
-            crate::editor::eq_ignoring_cr(&a, &b),
+            crate::editor::file_io::eq_ignoring_cr(&a, &b),
             reference(&a, &b),
             "eq_ignoring_cr diverged for a={a:?} b={b:?}"
         );

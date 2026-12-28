@@ -998,27 +998,16 @@ pub struct Terminal {
     /// 异常输出（无终止符的 ESC ]）无限占用内存。
     pending_osc: Vec<u8>,
     pub terminal_bounds: TerminalBounds,
-    /// 远程路径的 in-band size reports（DECSET 2048）开关状态。
-    ///
-    /// 本地路径的状态在扫描器里（`KittyGraphicsScanner::mode_2048`）；远程
-    /// 路径没有读线程扫描器参与尺寸嗅探，因此在这里单独跟踪。
-    remote_mode_2048: bool,
-    /// SGR-Pixels 鼠标编码（DECSET 1016）开关状态。
-    ///
-    /// 对齐 ghostty `terminal/modes.zig:318` 的 `mouse_format_sgr_pixels`。
-    /// 与 2048 同理：模式 1016 不在 vte/alacritty 的枚举里，会被当作
-    /// `PrivateMode::Unknown`，因此无法从 `last_content.mode` 读出来——由
-    /// deepterm 自己在字节流里拦截 `DECSET ?1016` 并跟踪。
-    ///
-    /// 本地路径的状态在扫描器里（`KittyGraphicsScanner::mode_1016`），这里
-    /// 单独保存远程路径的状态。
-    remote_mode_1016: bool,
+    /// 远程路径的统一 CSI 探测与私有模式协议状态（2048 / 1016 / 2031 / modifyOtherKeys 等）。
+    remote_protocol: crate::terminal::escape_scan::CsiProtocolState,
     /// 本地路径的 1016 状态句柄（读线程写、UI 线程读）。
-    ///
-    /// 本地终端的字节由读线程里的扫描器消费，模式开关状态留在那边；鼠标报文
-    /// 却在 UI 线程编码，因此需要这个共享原子量把状态送过来。与
-    /// `kitty_images_dirty` 是同一套跨线程做法。
     local_mode_1016: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 本地路径的 2031（配色方案变化上报）状态句柄（读线程写、UI 线程读）。
+    local_mode_2031: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 本地路径的 xterm modifyOtherKeys 级别句柄（0 / 1 / 2，读线程写、UI 线程读）。
+    local_modify_other_keys: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// 当前主题是否为暗色（UI 线程写、读线程和远程探测读；默认 true）。
+    is_dark_theme: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 当前窗口所在的显示缩放（`Window::scale_factor()`，Retina 上为 2.0）。
     ///
     /// `terminal_bounds` 存逻辑点，而尺寸上报必须给物理像素
@@ -1196,9 +1185,11 @@ impl Terminal {
             input_area_start: None,
             shell_fg_observed: None,
             pending_osc: Vec::new(),
-            remote_mode_2048: false,
-            remote_mode_1016: false,
+            remote_protocol: crate::terminal::escape_scan::CsiProtocolState::default(),
             local_mode_1016: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            local_mode_2031: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            local_modify_other_keys: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            is_dark_theme: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             display_scale: 1.0,
             terminal_bounds: default_bounds,
             selection_phase: SelectionPhase::Ended,
@@ -1297,9 +1288,11 @@ impl Terminal {
         let images = KittyImages::default();
         let kitty_replies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let kitty_images_dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // 模式 1016（SGR-Pixels 鼠标）的本地状态句柄：读线程里的扫描器写，
-        // 鼠标报文编码（UI 线程）读。
+        // 模式 1016 / 2031 / modifyOtherKeys / 暗色主题的跨线程状态句柄。
         let local_mode_1016 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_mode_2031 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_modify_other_keys = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let is_dark_theme = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
 
         // 本地终端字节管线：自建读线程（`LocalReader`），字节经应用层扫描后
         // 再喂 vte，这样 APC（Kitty 图形协议）才能被拦截。Windows 的 conpty
@@ -1308,8 +1301,7 @@ impl Terminal {
         // `conpty.dll`（见 `local_pty` 模块文档）。
         //
         // 初始几何由 `LocalReader::spawn` 统一注入（见其 `initial_geometry`
-        // 参数），这里只需构造扫描器并交出 1016 的共享状态句柄（鼠标报文在
-        // UI 线程按该状态编码）。
+        // 参数），这里只需构造扫描器并交出跨线程状态句柄。
         let scanner = crate::terminal::kitty::scanner::KittyGraphicsScanner::with_storage(
             images.storage(),
             KITTY_IMAGE_LIMIT > 0,
@@ -1318,7 +1310,10 @@ impl Terminal {
                 changed: kitty_images_dirty.clone(),
             }),
         )
-        .with_mode_1016_shared(local_mode_1016.clone());
+        .with_mode_1016_shared(local_mode_1016.clone())
+        .with_mode_2031_shared(local_mode_2031.clone())
+        .with_modify_other_keys_shared(local_modify_other_keys.clone())
+        .with_is_dark_theme_shared(is_dark_theme.clone());
         let terminal_listener = listener.clone();
         let (local_reader, local_notices) = match crate::terminal::local_pty::LocalReader::spawn(
             pty,
@@ -1421,11 +1416,12 @@ impl Terminal {
                 input_area_start: None,
                 shell_fg_observed: None,
                 pending_osc: Vec::new(),
-                remote_mode_2048: false,
-                remote_mode_1016: false,
-                // 复用上面交给扫描器的那一份：读线程写、UI 线程读，必须是同一个
-                // `Arc`，否则鼠标报文永远看不到 1016 被置位。
+                remote_protocol: crate::terminal::escape_scan::CsiProtocolState::default(),
+                // 复用上面交给扫描器的那几份 `Arc`：读线程写、UI 线程读。
                 local_mode_1016: local_mode_1016.clone(),
+                local_mode_2031: local_mode_2031.clone(),
+                local_modify_other_keys: local_modify_other_keys.clone(),
+                is_dark_theme: is_dark_theme.clone(),
                 display_scale: 1.0,
                 terminal_bounds: default_bounds,
                 selection_phase: SelectionPhase::Ended,
@@ -1607,9 +1603,11 @@ impl Terminal {
             input_area_start: None,
             shell_fg_observed: None,
             pending_osc: Vec::new(),
-            remote_mode_2048: false,
-            remote_mode_1016: false,
+            remote_protocol: crate::terminal::escape_scan::CsiProtocolState::default(),
             local_mode_1016: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            local_mode_2031: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            local_modify_other_keys: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            is_dark_theme: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             display_scale: 1.0,
             terminal_bounds: TerminalBounds::default(),
             selection_phase: SelectionPhase::Ended,
@@ -2089,9 +2087,11 @@ impl Terminal {
                 input_area_start: None,
                 shell_fg_observed: None,
                 pending_osc: Vec::new(),
-                remote_mode_2048: false,
-                remote_mode_1016: false,
+                remote_protocol: crate::terminal::escape_scan::CsiProtocolState::default(),
                 local_mode_1016: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                local_mode_2031: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                local_modify_other_keys: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                is_dark_theme: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 display_scale: 1.0,
                 terminal_bounds: default_bounds,
                 selection_phase: SelectionPhase::Ended,
@@ -2431,6 +2431,10 @@ impl Terminal {
     /// `set_color` 对非光标槽位自动标记全量 damage；光标色变化由末尾的
     /// 强制刷新兑付。
     pub fn apply_theme_colors(&mut self, theme: &crate::theme::TerminalTheme) {
+        let is_dark = theme.background.l < 0.5;
+        let was_dark = self
+            .is_dark_theme
+            .swap(is_dark, std::sync::atomic::Ordering::Relaxed);
         let overrides = crate::terminal::mappings::colors::theme_color_overrides(theme);
         {
             let mut term = self.term.lock();
@@ -2438,6 +2442,11 @@ impl Terminal {
                 // vte Handler trait：写入 Term.colors 并标记 damage。
                 term.set_color(index, rgb);
             }
+        }
+        // DECSET ?2031 启用时，暗/亮色切换主动向应用推送 `CSI ? 997 ; 1/2 n`。
+        if was_dark != is_dark && self.mode_2031_active() {
+            let report = crate::terminal::escape_scan::encode_color_scheme_report(is_dark);
+            self.write_raw(report);
         }
         // 光标槽位不自动 damage，这里强制刷新一次内容快照，
         // 保证 palette 立刻反映新主题。
@@ -3294,93 +3303,21 @@ impl Terminal {
         data: &[u8],
         _cx: &mut Context<Self>,
     ) -> Vec<(usize, usize)> {
-        use crate::terminal::escape_scan::{self, SizeReport};
-
-        let mut removals = Vec::new();
         // 上报必须用物理像素：`CSI 16 t` 的 cell 尺寸是终端应用推算宽高比的
         // 唯一依据，给逻辑点会让 Retina 上的应用把 surface 建小一半。
         let geometry = self.terminal_bounds.term_geometry(self.display_scale);
-
-        let mut search_from = 0;
-        while let Some((offset, len)) = escape_scan::find_csi_16_t(&data[search_from..]) {
-            let start = search_from + offset;
-            let report = escape_scan::encode_size_report(SizeReport::CellSize, geometry);
-            self.write_raw(report.as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
+        let is_dark = self
+            .is_dark_theme
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut replies = Vec::new();
+        let removals = self
+            .remote_protocol
+            .scan(data, Some(geometry), is_dark, &mut |bytes| {
+                replies.extend_from_slice(bytes);
+            });
+        if !replies.is_empty() {
+            self.write_raw(&replies);
         }
-
-        let mut search_from = 0;
-        while let Some(hit) = escape_scan::find_private_mode_2048(&data[search_from..]) {
-            self.remote_mode_2048 = hit.enabled;
-            // 对齐 ghostty：每次置位都重发；复位静默。
-            if hit.enabled {
-                let report = escape_scan::encode_size_report(SizeReport::Mode2048, geometry);
-                self.write_raw(report.as_bytes());
-            }
-            // 仅单参数序列可整条摘除；多参数时保留原文让 vte 处理其余模式
-            // （见 `find_private_mode` 文档）。
-            if let Some(r) = hit.removable {
-                removals.push(r);
-            }
-            search_from = search_from + hit.start + hit.len;
-        }
-
-        // `DECSET/DECRST ?1016`：SGR-Pixels 鼠标编码。不产生任何应答
-        // （ghostty 的鼠标模式同样是纯状态开关），只需摘除以免 vte 把它当
-        // 未知模式、进而让后续 `DECRQM` 答 0。
-        let mut search_from = 0;
-        while let Some(hit) = escape_scan::find_private_mode_1016(&data[search_from..]) {
-            // 只记状态。去重缓存（`last_reported_mouse_cell`）的失效由
-            // `mouse_move` 用 `last_sgr_pixels_seen` 统一处理——本地路径的
-            // 置位发生在读线程，UI 侧只有在移动事件里才能发现翻转。
-            self.remote_mode_1016 = hit.enabled;
-            if let Some(r) = hit.removable {
-                removals.push(r);
-            }
-            search_from = search_from + hit.start + hit.len;
-        }
-
-        // `DECRQM ?1016$p`：状态查询。vte/alacritty 对未知模式答
-        // `NotSupported = 0`（`term/mod.rs:2087`），而 ghostty 答
-        // 1（复位）/2（置位）。terminal-browser 正是靠这个探测像素级鼠标
-        // 是否可用，答 0 会让它回退到单元格命中测试——所以必须自己应答。
-        let mut search_from = 0;
-        while let Some((offset, len)) =
-            escape_scan::find_dec_rqm_private(&data[search_from..], b"1016")
-        {
-            let start = search_from + offset;
-            let state = if self.remote_mode_1016 { 2 } else { 1 };
-            self.write_raw(format!("\x1b[?1016;{state}$y").as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        // `CSI > {Ps} q`（XTVERSION）：终端自报名称/版本。
-        //
-        // 必须摘除：vte-0.15 只认 DECSCUSR（`('q', [b' '])`），这条会落进
-        // `unhandled!()` 且不产生任何应答，探测方只能等到超时。
-        let mut search_from = 0;
-        while let Some((offset, len)) = escape_scan::find_xtversion(&data[search_from..]) {
-            let start = search_from + offset;
-            self.write_raw(escape_scan::xtversion_reply().as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        // `CSI > {Ps} c`（DA2）：回 deepterm 自己的版本号。
-        //
-        // 必须摘除：不摘的话 alacritty 的 `identify_terminal` 会代答它自己的
-        // 库版本（`\x1b[>0;2600;1c`），在客户端把 deepterm 报成 alacritty。
-        let mut search_from = 0;
-        while let Some((offset, len)) = escape_scan::find_da2(&data[search_from..]) {
-            let start = search_from + offset;
-            self.write_raw(escape_scan::da2_reply().as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        removals.sort_unstable();
         removals
     }
 
@@ -5096,7 +5033,7 @@ impl Terminal {
         // `set_geometry` 重报不会发生——必须用本层自己的 `remote_mode_2048`
         // 补一次。ghostty `stream_terminal.zig` 的 `resize()` 同样是在模式
         // 启用期间每次尺寸变化都主动上报。
-        if self.remote_mode_2048 {
+        if self.remote_protocol.mode_2048 {
             let report = crate::terminal::escape_scan::encode_size_report(
                 crate::terminal::escape_scan::SizeReport::Mode2048,
                 self.terminal_bounds.term_geometry(self.display_scale),
@@ -5364,7 +5301,26 @@ impl Terminal {
     fn sgr_pixels_active(&self) -> bool {
         self.local_mode_1016
             .load(std::sync::atomic::Ordering::Relaxed)
-            || self.remote_mode_1016
+            || self.remote_protocol.mode_1016
+    }
+
+    /// 配色方案变化上报（DECSET ?2031）当前是否生效。
+    pub fn mode_2031_active(&self) -> bool {
+        self.local_mode_2031
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self.remote_protocol.mode_2031
+    }
+
+    /// 当前生效的 xterm `modifyOtherKeys` 级别（0 = 关闭，1 = level 1，2 = level 2）。
+    pub fn modify_other_keys(&self) -> u8 {
+        let local = self
+            .local_modify_other_keys
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if local != 0 {
+            local
+        } else {
+            self.remote_protocol.modify_other_keys
+        }
     }
 
     /// 清空旧选区并开始新选区（单次持锁，避免连续两次 term 锁）。
@@ -9159,7 +9115,7 @@ mod tests {
         );
 
         // 2048 本身也必须被识别（我们额外跟踪的那一份）。
-        let mode_2048 = terminal.read_with(cx, |t, _| t.remote_mode_2048);
+        let mode_2048 = terminal.read_with(cx, |t, _| t.remote_protocol.mode_2048);
         assert!(mode_2048, "同一序列里的 2048 也必须被识别并置位");
     }
 

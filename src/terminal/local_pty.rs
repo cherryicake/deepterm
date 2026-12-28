@@ -20,8 +20,9 @@
 //! 真正并行，任何一侧变慢都会把背压传回内核而不是无限堆内存。
 
 use std::{
+    collections::VecDeque,
     io::Read as _,
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -246,6 +247,8 @@ pub enum LocalMsg {
 pub struct LocalSender {
     tx: async_channel::Sender<LocalMsg>,
     poller: Arc<Poller>,
+    /// gather→parse 有界环：关停时通过条件变量立即唤醒两端，无需 sleep 轮询。
+    pipe: Arc<ParsePipe>,
     /// 关停请求。不能只依赖 `LocalMsg::Shutdown`：`try_send` 在通道满时
     /// 会丢弃消息，读线程就会永久阻塞在 poller 上，连带 PTY fd、shell 子进程
     /// 和 `Term` 一起泄漏。原子标志 + `notify()` 不占通道容量，保证关停
@@ -266,10 +269,11 @@ impl LocalSender {
 
     /// 请求读线程退出。
     ///
-    /// 先置原子标志再 `notify`：即使 `try_send` 因通道满失败，读线程也会
-    /// 在 poll 返回后看到标志并退出。
+    /// 先置原子标志并关闭环（唤醒条件变量），再 `notify` poller：即使通道满，
+    /// gather 与 parse 两端都能立刻解除阻塞并退出。
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.pipe.close();
         let _ = self.poller.notify();
         let _ = self.tx.try_send(LocalMsg::Shutdown);
     }
@@ -414,18 +418,14 @@ impl LocalReader {
         // gather：`Pty` + `Poller`，只做「读字节 / 写输入 / 尺寸 / 子进程事件」。
         // parse：`Term` + vte + 扫描器，只做「持锁解析」。
         //
-        // 两者之间是 4 块 × 64 KiB 的有界环：PTY 读与 vte 解析真正并行，
-        // 且任何一侧变慢都会通过有界通道把背压传回内核，不会无限堆内存。
-        let (msg_tx, msg_rx) = std::sync::mpsc::sync_channel::<ParseMsg>(PARSE_QUEUE_DEPTH);
-        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PARSE_QUEUE_DEPTH);
-        for _ in 0..PARSE_QUEUE_DEPTH {
-            // 预填满空闲环；parse 用完一块就还回来。
-            let _ = free_tx.send(vec![0u8; PARSE_BUFFER_SIZE]);
-        }
+        // 两者之间是 4 块 × 64 KiB 的有界环（条件变量驱动，零自旋轮询）：
+        // PTY 读与 vte 解析真正并行，任何一侧变慢都会把背压传回内核，
+        // 关停时立即广播唤醒，不等待固定 sleep/timeout。
+        let pipe = ParsePipe::new(PARSE_QUEUE_DEPTH, PARSE_BUFFER_SIZE);
         let (reply_tx, reply_rx) = async_channel::bounded::<Vec<u8>>(64);
-        let gather_free_tx = free_tx.clone();
         let gather_notice = notice_tx.clone();
 
+        let parse_pipe = pipe.clone();
         let parse_shutdown = shutdown.clone();
         let parse_poller = sender_poller.clone();
         let reader_listener = listener.clone();
@@ -437,8 +437,7 @@ impl LocalReader {
                     term,
                     listener,
                     notice: notice_tx,
-                    msg_rx,
-                    free_tx,
+                    pipe: parse_pipe,
                     reply_tx,
                     scanner,
                     poller: parse_poller,
@@ -446,6 +445,7 @@ impl LocalReader {
                 });
             })?;
 
+        let gather_pipe = pipe.clone();
         let gather_shutdown = shutdown.clone();
         let gather_thread = std::thread::Builder::new()
             .name("local-pty-gather".to_string())
@@ -454,9 +454,7 @@ impl LocalReader {
                     pty,
                     poller,
                     msg_rx: rx,
-                    data_tx: msg_tx,
-                    free_rx,
-                    free_tx: gather_free_tx,
+                    pipe: gather_pipe,
                     reply_rx,
                     notice: gather_notice,
                     shutdown: gather_shutdown,
@@ -468,6 +466,7 @@ impl LocalReader {
                 sender: LocalSender {
                     tx,
                     poller: sender_poller,
+                    pipe,
                     shutdown,
                 },
                 _listener: reader_listener,
@@ -500,21 +499,138 @@ enum ParseMsg {
     Error(String),
 }
 
-/// gather 线程的输入：PTY、轮询器，以及四条通道。
+/// gather→parse 有界环（条件变量驱动，零自旋轮询）。
 ///
-/// 通道成对出现（`msg_tx`/`free_rx`/… 各自连接 parse 线程），单独拆开传容易
-/// 把方向搞反；打包后新建一个线程只需构造一次。
+/// 相比 `mpsc::sync_channel` + `sleep(2ms)`/`recv_timeout(10ms)` 轮询：
+/// - 空/满时线程直接休眠在条件变量上，零 CPU 浪费且唤醒延迟为微秒级；
+/// - `close()` 广播唤醒所有等待者，关停与线程退出不再受轮询周期拖累。
+struct ParsePipeInner {
+    queue: VecDeque<ParseMsg>,
+    free: Vec<Vec<u8>>,
+    closed: bool,
+}
+
+struct ParsePipe {
+    inner: Mutex<ParsePipeInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    has_free: Condvar,
+    capacity: usize,
+}
+
+enum PopResult {
+    Msg(ParseMsg),
+    Timeout,
+    Closed,
+}
+
+impl ParsePipe {
+    fn new(capacity: usize, buf_size: usize) -> Arc<Self> {
+        let mut free = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            free.push(vec![0u8; buf_size]);
+        }
+        Arc::new(Self {
+            inner: Mutex::new(ParsePipeInner {
+                queue: VecDeque::with_capacity(capacity),
+                free,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            has_free: Condvar::new(),
+            capacity,
+        })
+    }
+
+    fn close(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+        self.has_free.notify_all();
+    }
+
+    /// 借出一块空闲缓冲；若环已关闭返回 `None`。
+    fn acquire_buf(&self) -> Option<Vec<u8>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.free.is_empty() && !guard.closed {
+            guard = self.has_free.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if guard.closed {
+            return None;
+        }
+        guard.free.pop()
+    }
+
+    /// 归还一块已用完的缓冲，恢复其长度以便复用同一块 64 KiB 堆内存。
+    fn release_buf(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        buf.resize(PARSE_BUFFER_SIZE, 0);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed && guard.free.len() < self.capacity {
+            guard.free.push(buf);
+            self.has_free.notify_one();
+        }
+    }
+
+    /// 阻塞写入一条消息；队列满时挂起在 `not_full`，环关闭时立即返回 `Err(())`。
+    fn push(&self, msg: ParseMsg) -> Result<(), ()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.queue.len() >= self.capacity && !guard.closed {
+            guard = self.not_full.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if guard.closed {
+            return Err(());
+        }
+        guard.queue.push_back(msg);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    /// 非阻塞写入（用于退出前尽力上报错误）。
+    fn try_push(&self, msg: ParseMsg) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed && guard.queue.len() < self.capacity {
+            guard.queue.push_back(msg);
+            self.not_empty.notify_one();
+        }
+    }
+
+    /// 取出一条消息，最多等待 `timeout`。
+    /// 优先排空队列里的残留消息，再在队列为空且已关闭时返回 `Closed`。
+    fn pop_timeout(&self, timeout: std::time::Duration) -> PopResult {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(msg) = guard.queue.pop_front() {
+            self.not_full.notify_one();
+            return PopResult::Msg(msg);
+        }
+        if guard.closed {
+            return PopResult::Closed;
+        }
+        let (mut guard, _) = self
+            .not_empty
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(msg) = guard.queue.pop_front() {
+            self.not_full.notify_one();
+            PopResult::Msg(msg)
+        } else if guard.closed {
+            PopResult::Closed
+        } else {
+            PopResult::Timeout
+        }
+    }
+}
+
+/// gather 线程的输入：PTY、轮询器与控制/应答通道。
 struct GatherIo {
     pty: Pty,
     poller: Arc<Poller>,
     /// 控制指令（输入/尺寸/退出）。
     msg_rx: async_channel::Receiver<LocalMsg>,
-    /// 数据块 → parse 线程。
-    data_tx: std::sync::mpsc::SyncSender<ParseMsg>,
-    /// parse 线程还回来的空缓冲。
-    free_rx: std::sync::mpsc::Receiver<Vec<u8>>,
-    /// 本线程归还空缓冲。
-    free_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// gather→parse 有界环（数据/控制消息与空闲缓冲池）。
+    pipe: Arc<ParsePipe>,
     /// parse 线程算好的应答（尺寸上报等），由本线程写回 PTY。
     reply_rx: async_channel::Receiver<Vec<u8>>,
     /// 应用层通知（OSC / 错误）。
@@ -523,15 +639,13 @@ struct GatherIo {
     shutdown: Arc<AtomicBool>,
 }
 
-/// parse 线程的输入：网格、扫描器，以及四条通道。
+/// parse 线程的输入：网格、扫描器与通道。
 struct ParseIo {
     term: Arc<FairMutex<Term<ZedListener>>>,
     listener: ZedListener,
     notice: async_channel::Sender<LocalNotice>,
-    /// 来自 gather 的解析任务。
-    msg_rx: std::sync::mpsc::Receiver<ParseMsg>,
-    /// 归还空缓冲给 gather。
-    free_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// gather→parse 有界环。
+    pipe: Arc<ParsePipe>,
     /// 需要写回 PTY 的应答。
     reply_tx: async_channel::Sender<Vec<u8>>,
     /// 应用层 OSC 扫描器。
@@ -551,9 +665,7 @@ fn gather_loop(io: GatherIo) {
         mut pty,
         poller,
         msg_rx: rx,
-        data_tx: msg_tx,
-        free_rx,
-        free_tx,
+        pipe,
         reply_rx,
         notice,
         shutdown,
@@ -571,7 +683,7 @@ fn gather_loop(io: GatherIo) {
         if let Err(err) = poller.wait(&mut events, Some(pending_write.wait_timeout())) {
             let message = format!("poll failed: {err}");
             let _ = notice.try_send(LocalNotice::Error(message.clone()));
-            let _ = msg_tx.try_send(ParseMsg::Error(message));
+            pipe.try_push(ParseMsg::Error(message));
             break;
         }
         if shutdown.load(Ordering::SeqCst) {
@@ -587,14 +699,12 @@ fn gather_loop(io: GatherIo) {
                 LocalMsg::Input(bytes) => {
                     // 先冲掉上一轮没写完的余量，保证输入字节的先后顺序。
                     if let Err(err) = pending_write.flush(pty.writer()) {
-                        let _ =
-                            msg_tx.try_send(ParseMsg::Error(format!("pty write failed: {err}")));
+                        pipe.try_push(ParseMsg::Error(format!("pty write failed: {err}")));
                         break 'event_loop;
                     }
                     pending_write.push(&bytes);
                     if let Err(err) = pending_write.flush(pty.writer()) {
-                        let _ =
-                            msg_tx.try_send(ParseMsg::Error(format!("pty write failed: {err}")));
+                        pipe.try_push(ParseMsg::Error(format!("pty write failed: {err}")));
                         break 'event_loop;
                     }
                 }
@@ -606,9 +716,9 @@ fn gather_loop(io: GatherIo) {
                         cell_width: size.cell_width,
                         cell_height: size.cell_height,
                     };
-                    // 几何必须送达扫描器；队列满时短暂等待，避免 resize
+                    // 几何必须送达扫描器；队列满时挂起等待，避免 resize
                     // 在高峰输出期间被静默丢掉。
-                    if send_parse_msg(&msg_tx, ParseMsg::Resize(geometry), &shutdown).is_err() {
+                    if pipe.push(ParseMsg::Resize(geometry)).is_err() {
                         let _ = notice.try_send(LocalNotice::Error(
                             "parse thread exited before resize".to_string(),
                         ));
@@ -625,19 +735,18 @@ fn gather_loop(io: GatherIo) {
                     if let Some(ChildEvent::Exited(status)) = pty.next_child_event() {
                         // 退出前读完残余输出，按顺序排在 ChildExit 之前。
                         for _ in 0..16 {
-                            match gather_read(&mut pty, &msg_tx, &free_rx, &free_tx, &shutdown) {
+                            match gather_read(&mut pty, &pipe, &shutdown) {
                                 Ok(0) => break,
                                 Ok(_) => continue,
                                 Err(err) => {
                                     let message = format!("pty drain failed: {err}");
                                     let _ = notice.try_send(LocalNotice::Error(message.clone()));
-                                    let _ = msg_tx.try_send(ParseMsg::Error(message));
+                                    pipe.try_push(ParseMsg::Error(message));
                                     break;
                                 }
                             }
                         }
-                        if send_parse_msg(&msg_tx, ParseMsg::ChildExit(status), &shutdown).is_err()
-                        {
+                        if pipe.push(ParseMsg::ChildExit(status)).is_err() {
                             let _ = notice.try_send(LocalNotice::Error(
                                 "parse thread exited before child exit".to_string(),
                             ));
@@ -650,11 +759,10 @@ fn gather_loop(io: GatherIo) {
                         continue;
                     }
                     if event.readable {
-                        match gather_read(&mut pty, &msg_tx, &free_rx, &free_tx, &shutdown) {
+                        match gather_read(&mut pty, &pipe, &shutdown) {
                             Ok(_) => {}
                             Err(err) => {
-                                let _ = msg_tx
-                                    .try_send(ParseMsg::Error(format!("pty read failed: {err}")));
+                                pipe.try_push(ParseMsg::Error(format!("pty read failed: {err}")));
                                 break 'event_loop;
                             }
                         }
@@ -667,51 +775,27 @@ fn gather_loop(io: GatherIo) {
         // 扫描器的应答（尺寸上报等）由 parse 线程算好，gather 负责写回。
         while let Ok(replies) = reply_rx.try_recv() {
             if let Err(err) = pending_write.flush(pty.writer()) {
-                let _ = msg_tx.try_send(ParseMsg::Error(format!("pty reply write failed: {err}")));
+                pipe.try_push(ParseMsg::Error(format!("pty reply write failed: {err}")));
                 break 'event_loop;
             }
             pending_write.push(&replies);
             if let Err(err) = pending_write.flush(pty.writer()) {
-                let _ = msg_tx.try_send(ParseMsg::Error(format!("pty reply write failed: {err}")));
+                pipe.try_push(ParseMsg::Error(format!("pty reply write failed: {err}")));
                 break 'event_loop;
             }
         }
 
         // 本轮末尾再试一次余量：上面的读事件可能刚好腾空了 piper 缓冲。
         if let Err(err) = pending_write.flush(pty.writer()) {
-            let _ = msg_tx.try_send(ParseMsg::Error(format!("pty write failed: {err}")));
+            pipe.try_push(ParseMsg::Error(format!("pty write failed: {err}")));
             break 'event_loop;
         }
     }
 
+    // 通知 parse 线程已无后续消息（parse 会先排空已入队的 Data/ChildExit 再退出）。
+    pipe.close();
     // 显式注销，避免 poller 持有已释放 fd；随后 drop(pty) 触发 SIGHUP。
     let _ = pty.deregister(&poller);
-}
-
-/// 把一条控制消息送进 parse 队列；队列满时阻塞等待并持续检查关停。
-///
-/// Resize/ChildExit 不能像数据那样丢弃：前者会让 shell 永远停在旧尺寸，
-/// 后者会让 UI 收不到退出通知。队列容量只有 4，但 parse 线程持续消费，
-/// 正常不会形成长等待。
-fn send_parse_msg(
-    tx: &std::sync::mpsc::SyncSender<ParseMsg>,
-    msg: ParseMsg,
-    shutdown: &AtomicBool,
-) -> Result<(), ()> {
-    let mut msg = Some(msg);
-    loop {
-        if shutdown.load(Ordering::SeqCst) {
-            return Err(());
-        }
-        match tx.try_send(msg.take().expect("消息只发送一次")) {
-            Ok(()) => return Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                msg = Some(returned);
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Err(()),
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
 }
 
 /// gather 侧读一块（最多 64 KiB）：读到 EAGAIN 就返回已读字节数。
@@ -720,22 +804,18 @@ fn send_parse_msg(
 /// 大输出则会把 64 KiB 缓冲填满再交给 parse，摊薄锁/扫描开销。
 fn gather_read(
     pty: &mut Pty,
-    msg_tx: &std::sync::mpsc::SyncSender<ParseMsg>,
-    free_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
-    free_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    pipe: &ParsePipe,
     shutdown: &AtomicBool,
 ) -> std::io::Result<usize> {
-    let mut buf = loop {
-        if shutdown.load(Ordering::SeqCst) {
-            return Ok(0);
-        }
-        match free_rx.recv_timeout(std::time::Duration::from_millis(10)) {
-            Ok(buf) => break buf,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(std::io::Error::other("parse thread exited"));
-            }
-        }
+    if shutdown.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
+    let Some(mut buf) = pipe.acquire_buf() else {
+        return if shutdown.load(Ordering::SeqCst) {
+            Ok(0)
+        } else {
+            Err(std::io::Error::other("parse thread exited"))
+        };
     };
 
     let mut filled = 0usize;
@@ -749,34 +829,28 @@ fn gather_read(
             Err(err) => match err.kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 std::io::ErrorKind::WouldBlock => break,
-                _ => return Err(err),
+                _ => {
+                    pipe.release_buf(buf);
+                    return Err(err);
+                }
             },
         }
     }
 
     if filled == 0 {
-        // 空读（EAGAIN/EOF）必须把缓冲还回环，否则 4 块很快被吃光，
-        // gather 会永久卡在 `free_rx` 上。
-        let _ = free_tx.try_send(buf);
+        // 空读（EAGAIN/EOF）必须把缓冲还回环，否则 4 块很快被吃光。
+        pipe.release_buf(buf);
         return Ok(0);
     }
     buf.truncate(filled);
-    let mut msg = Some(ParseMsg::Data(buf));
-    loop {
-        if shutdown.load(Ordering::SeqCst) {
-            return Ok(filled);
-        }
-        match msg_tx.try_send(msg.take().expect("数据只发送一次")) {
-            Ok(()) => return Ok(filled),
-            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                msg = Some(returned);
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                return Err(std::io::Error::other("parse thread exited"));
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    if pipe.push(ParseMsg::Data(buf)).is_err() {
+        return if shutdown.load(Ordering::SeqCst) {
+            Ok(filled)
+        } else {
+            Err(std::io::Error::other("parse thread exited"))
+        };
     }
+    Ok(filled)
 }
 
 /// parse 线程：持 lease + 网格锁，把 gather 送来的块交给 vte/扫描器。
@@ -785,8 +859,7 @@ fn parse_loop(io: ParseIo) {
         term,
         listener,
         notice,
-        msg_rx,
-        free_tx,
+        pipe,
         reply_tx,
         mut scanner,
         poller,
@@ -805,7 +878,7 @@ fn parse_loop(io: ParseIo) {
         }
         // 每轮（含 50ms 超时）检查一次是否卡在同步更新里。
         //
-        // 不需要单独计时器：`recv_timeout(50ms)` 本来就是心跳，而 50ms 的
+        // 不需要单独计时器：`pop_timeout(50ms)` 本来就是心跳，而 50ms 的
         // 检查粒度相对 `MAX_SYNC_HOLD`（1s）绰绰有余。
         if processor.sync_bytes_count() > 0 {
             let since = *sync_held_since.get_or_insert_with(std::time::Instant::now);
@@ -825,23 +898,21 @@ fn parse_loop(io: ParseIo) {
         } else {
             sync_held_since = None;
         }
-        match msg_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(ParseMsg::Data(mut buf)) => {
+        match pipe.pop_timeout(std::time::Duration::from_millis(50)) {
+            PopResult::Msg(ParseMsg::Data(buf)) => {
                 let parsed = parse_batch(&buf, &mut processor, &term, &mut pending, &mut *scanner);
                 if parsed && processor.sync_bytes_count() < buf.len() {
                     let _ = notice.try_send(LocalNotice::Wakeup);
                 }
                 flush_scanner_replies(&mut *scanner, &reply_tx, &poller);
                 // 归还环缓冲：下一块继续用同一块 64 KiB 堆内存。
-                buf.clear();
-                buf.resize(PARSE_BUFFER_SIZE, 0);
-                let _ = free_tx.try_send(buf);
+                pipe.release_buf(buf);
             }
-            Ok(ParseMsg::Resize(geometry)) => {
+            PopResult::Msg(ParseMsg::Resize(geometry)) => {
                 scanner.set_geometry(geometry);
                 flush_scanner_replies(&mut *scanner, &reply_tx, &poller);
             }
-            Ok(ParseMsg::ChildExit(status)) => {
+            PopResult::Msg(ParseMsg::ChildExit(status)) => {
                 if let Some(status) = status {
                     listener.send_event(AlacTermEvent::ChildExit(status));
                 }
@@ -850,14 +921,15 @@ fn parse_loop(io: ParseIo) {
                 let _ = notice.try_send(LocalNotice::ChildExit(status));
                 break;
             }
-            Ok(ParseMsg::Error(err)) => {
+            PopResult::Msg(ParseMsg::Error(err)) => {
                 let _ = notice.try_send(LocalNotice::Error(err));
                 break;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            PopResult::Timeout => continue,
+            PopResult::Closed => break,
         }
     }
+    pipe.close();
 }
 
 fn flush_scanner_replies(

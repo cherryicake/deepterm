@@ -939,16 +939,21 @@ impl TerminalElement {
         let mut decorations: Vec<DecorationSpan> = Vec::new();
 
         for cell in cells {
+            use alacritty_terminal::term::cell::Flags;
             let ch = cell.cell.c;
             let col = cell.point.column.0;
             let is_hovered_url = hovered_url_cols
                 .map(|(start, end)| col >= start && col < end)
                 .unwrap_or(false);
 
-            // 空格/制表/内置字形不进文字批次。Unicode 占位符
-            // （U+10EEEE）也走这一支：它本身不该被当作字画出来，图案由
-            // Kitty 图像在上面覆盖（见 prepaint 里的 `plan_placeholders`）。
-            if ch == '\0'
+            // 宽字符占位格、空格/制表/内置字形与 Kitty Unicode 占位符（U+10EEEE）
+            // 不进文字批次，但仍参与自绘下划线装饰（保证跨空格/宽字符下划线不断裂）。
+            let is_wide_spacer = cell
+                .cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            if is_wide_spacer
+                || ch == '\0'
                 || ch == ' '
                 || ch == crate::terminal::kitty::unicode::PLACEHOLDER
                 || is_builtin_glyph(ch)
@@ -961,7 +966,7 @@ impl TerminalElement {
                     cell_width,
                 );
                 current_key = None;
-                // 空格同样参与装饰（下划线拖尾跨越空格是 SGR 的正常语义）。
+                // 空格与宽字符占位格同样参与装饰（下划线拖尾跨越空格/宽字符是 SGR 的正常语义）。
                 Self::collect_decoration(
                     &mut decorations,
                     cell,
@@ -972,6 +977,11 @@ impl TerminalElement {
                 continue;
             }
 
+            let cell_span = if cell.cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
             let key = BatchStyleKey::for_cell(cell, is_hovered_url, palette, terminal_theme);
             // 关键防御：用 let 链替代 unwrap，逻辑错乱时降级为断开批次而非整帧 panic。
             let batch_extends = match (current_batch.as_ref(), current_key.as_ref()) {
@@ -986,8 +996,16 @@ impl TerminalElement {
                 // 仍用 if-let 防御，避免理论外的 panic 拖垮渲染。
                 if let Some((_, text, style, cell_count)) = current_batch.as_mut() {
                     text.push(ch);
-                    *cell_count += 1;
                     style.len += ch.len_utf8();
+                    if let Some(zw) = cell.zerowidth {
+                        for z in zw {
+                            if z != '\0' {
+                                text.push(z);
+                                style.len += z.len_utf8();
+                            }
+                        }
+                    }
+                    *cell_count += cell_span;
                 }
             } else {
                 Self::flush_text_batch(
@@ -1002,8 +1020,17 @@ impl TerminalElement {
                 let resolved_fg = palette.resolve(&key.rendered_fg, terminal_theme);
                 let mut cell_style =
                     Self::text_run_for_key(&key, resolved_fg, text_style, terminal_theme);
-                cell_style.len = ch.len_utf8();
-                current_batch = Some((cell.point.column.0, ch.to_string(), cell_style, 1));
+                let mut text = String::with_capacity(ch.len_utf8() + 4);
+                text.push(ch);
+                if let Some(zw) = cell.zerowidth {
+                    for z in zw {
+                        if z != '\0' {
+                            text.push(z);
+                        }
+                    }
+                }
+                cell_style.len = text.len();
+                current_batch = Some((cell.point.column.0, text, cell_style, cell_span));
             }
 
             Self::collect_decoration(
@@ -3586,6 +3613,80 @@ mod tests {
                 .iter()
                 .all(|(_, _, color)| *color == foreground),
             "分隔符颜色应取 cell 前景色"
+        );
+    }
+
+    #[gpui::test]
+    fn wide_char_and_combining_marks_layout_correctly(cx: &mut gpui::TestAppContext) {
+        use crate::terminal::terminal::Terminal;
+        use crate::terminal_view::TerminalView;
+        use gpui::AppContext as _;
+
+        struct Host {
+            view: gpui::Entity<TerminalView>,
+            terminal: gpui::Entity<Terminal>,
+        }
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::sidebar_view::font_settings::FontState::init(cx);
+        });
+
+        let (host, cx) = cx.add_window_view(|_window, cx| {
+            let terminal = Terminal::new_headless(cx, 1_000);
+            // CJK 宽字符 "中"（占 2 格）+ 组合变音符号 "e\u{0301}"（é，占 1 格）+ ASCII "x"
+            terminal.update(cx, |terminal, cx| {
+                terminal.handle_remote_data("中e\u{0301}x".as_bytes(), cx);
+            });
+            let view = cx.new(|cx| TerminalView::build_headless(cx, terminal.clone()));
+            Host { view, terminal }
+        });
+
+        let (view_handle, terminal) =
+            host.read_with(cx, |h, _| (h.view.clone(), h.terminal.clone()));
+        let focus_handle = view_handle.read_with(cx, |v, _| v.focus_handle_for_test());
+        let bounds = size(px(800.0), px(600.0));
+
+        cx.draw(point(px(0.0), px(0.0)), bounds, {
+            let terminal = terminal.clone();
+            let focus_handle = focus_handle.clone();
+            let view = view_handle.clone();
+            move |_, _| TerminalElement::new(terminal, focus_handle, true, 1.0, view)
+        });
+
+        let run_info: Vec<(usize, usize, String)> = view_handle.read_with(cx, |view, _| {
+            let row = view.row_render_cache.first().expect("首行缓存应存在");
+            row.layout
+                .as_ref()
+                .expect("首行应有文本布局")
+                .runs
+                .iter()
+                .map(|run| {
+                    (
+                        run.start_col,
+                        run.cell_count,
+                        run.shaped_line.text.to_string(),
+                    )
+                })
+                .collect()
+        });
+
+        assert_eq!(
+            run_info,
+            vec![
+                (0, 2, "中".to_string()),
+                (2, 2, "e\u{0301}x".to_string()),
+            ],
+            "宽字符应占 2 格且跳过 spacer，组合字符应与基字符合并在同一格"
         );
     }
 }

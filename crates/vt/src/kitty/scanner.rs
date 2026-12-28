@@ -116,23 +116,16 @@ pub struct KittyGraphicsScanner {
     /// 更糟糕（客户端会据此算出退化/非法的宽高比）。对齐 ghostty——几何缺失时
     /// `reportMode2048` 与 `resize` 都提前返回。
     geometry: Option<escape_scan::TermGeometry>,
-    /// ghostty `in_band_size_reports`（DECSET 2048）是否启用。
-    ///
-    /// alacritty 把 2048 视为未知模式直接丢弃（`Ignoring unknown mode 2048`），
-    /// 因此无法从 `Term` 读回，只能由本扫描器在字节层自己观察。
-    mode_2048: bool,
-    /// ghostty `mouse_format_sgr_pixels`（DECSET 1016）是否启用。
-    ///
-    /// 与 `mode_2048` 同理：1016 不在 vte/alacritty 的模式枚举里
-    /// （`PrivateMode::Unknown`），无法从 `Term` 读回。
-    ///
-    /// 与 2048 不同的是，这个状态**必须被 UI 线程读到**——鼠标报文是在
-    /// UI 线程按当前格式编码的。扫描器活在读线程里，因此用共享原子量把
-    /// 状态暴露出去（`Terminal::sgr_pixels_shared`），与
-    /// `kitty_images_dirty` 是同一套跨线程做法。
-    mode_1016: bool,
+    /// 统一 CSI 探测与私有模式协议状态（2048 / 1016 / 2031 / modifyOtherKeys / DECRQM / XTVERSION / DA2）。
+    protocol: escape_scan::CsiProtocolState,
     /// 对外可见的 1016 状态（读线程写、UI 线程读）。
     mode_1016_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 对外可见的 2031（配色方案变化上报）状态（读线程写、UI 线程读）。
+    mode_2031_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 对外可见的 xterm modifyOtherKeys 级别（0 / 1 / 2，读线程写、UI 线程读）。
+    modify_other_keys_shared: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// 当前主题是否为暗色（UI 线程写、读线程在响应 `CSI ? 996 n` 时读）。
+    is_dark_theme_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// OSC 序列的去处。默认全部透传（见 [`PassThroughOscSink`]）。
     osc_sink: Box<dyn OscSink>,
 }
@@ -207,9 +200,11 @@ impl KittyGraphicsScanner {
             sink,
             cursor: (0, 0),
             geometry,
-            mode_2048: false,
-            mode_1016: false,
+            protocol: escape_scan::CsiProtocolState::default(),
             mode_1016_shared,
+            mode_2031_shared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            modify_other_keys_shared: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            is_dark_theme_shared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             osc_sink: Box::new(PassThroughOscSink),
         }
     }
@@ -234,6 +229,33 @@ impl KittyGraphicsScanner {
         shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.mode_1016_shared = shared;
+        self
+    }
+
+    /// 接管外部的 2031 状态句柄，使 UI 线程在切换主题时知道是否需要上报配色方案。
+    pub fn with_mode_2031_shared(
+        mut self,
+        shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.mode_2031_shared = shared;
+        self
+    }
+
+    /// 接管外部的 xterm modifyOtherKeys 级别句柄（0 / 1 / 2），供键盘编码读取。
+    pub fn with_modify_other_keys_shared(
+        mut self,
+        shared: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> Self {
+        self.modify_other_keys_shared = shared;
+        self
+    }
+
+    /// 接管外部的暗色/亮色主题标记，供响应 `CSI ? 996 n` 时读取。
+    pub fn with_is_dark_theme_shared(
+        mut self,
+        shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.is_dark_theme_shared = shared;
         self
     }
 
@@ -280,7 +302,7 @@ impl KittyGraphicsScanner {
             },
             geometry.cols as u32,
         );
-        if self.mode_2048 {
+        if self.protocol.mode_2048 {
             let report =
                 escape_scan::encode_size_report(escape_scan::SizeReport::Mode2048, geometry);
             self.sink.reply(report.as_bytes());
@@ -305,100 +327,21 @@ impl KittyGraphicsScanner {
     /// 未知模式；DA2 更会被它答成自家库版本。ghostty 自己实现了这几条
     /// 分支，因此摘除正是对齐 ghostty 的行为。
     fn handle_probe_sequences(&mut self, data: &[u8]) -> Vec<(usize, usize)> {
-        let mut removals = Vec::new();
-
-        // `CSI 16 t`：可能有多条，逐条摘除并应答。
-        let mut search_from = 0;
-        while let Some((offset, len)) = escape_scan::find_csi_16_t(&data[search_from..]) {
-            let start = search_from + offset;
-            if let Some(geometry) = self.geometry {
-                let report =
-                    escape_scan::encode_size_report(escape_scan::SizeReport::CellSize, geometry);
-                self.sink.reply(report.as_bytes());
-            }
-            // 几何未知时静默（见 `geometry` 字段的注释）。
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        // `DECSET/DECRST ?2048`。
-        let mut search_from = 0;
-        while let Some(hit) = escape_scan::find_private_mode_2048(&data[search_from..]) {
-            self.mode_2048 = hit.enabled;
-            // 对齐 ghostty：每次置位都重发（即使已处于置位状态）——幂等，
-            // 且省掉「状态是否真变化」的分支。复位时静默。
-            if hit.enabled
-                && let Some(geometry) = self.geometry
-            {
-                let report =
-                    escape_scan::encode_size_report(escape_scan::SizeReport::Mode2048, geometry);
-                self.sink.reply(report.as_bytes());
-            }
-            // 仅单参数序列可整条摘除；多参数时保留原文，让 vte 处理同一
-            // 序列里其它必须生效的模式（如 bracketed paste `2004`）。
-            if let Some(r) = hit.removable {
-                removals.push(r);
-            }
-            search_from = search_from + hit.start + hit.len;
-        }
-
-        // `DECSET/DECRST ?1016`：SGR-Pixels 鼠标编码（ghostty
-        // `modes.zig:318` 的 `mouse_format_sgr_pixels`）。
-        //
-        // 必须摘除：1016 在 vte/alacritty 里是未知模式，不摘除则既不生效、
-        // 后续 `DECRQM ?1016$p` 也会被答成 0（不识别），客户端据此判定像素
-        // 级鼠标不可用而回退到单元格命中测试。模式本身不产生应答。
-        let mut search_from = 0;
-        while let Some(hit) = escape_scan::find_private_mode_1016(&data[search_from..]) {
-            self.mode_1016 = hit.enabled;
-            self.mode_1016_shared
-                .store(hit.enabled, std::sync::atomic::Ordering::Relaxed);
-            if let Some(r) = hit.removable {
-                removals.push(r);
-            }
-            search_from = search_from + hit.start + hit.len;
-        }
-
-        // `DECRQM ?1016$p`：按 ghostty 回 `1`（复位）/`2`（置位）。
-        let mut search_from = 0;
-        while let Some((offset, len)) =
-            escape_scan::find_dec_rqm_private(&data[search_from..], b"1016")
-        {
-            let start = search_from + offset;
-            let state = if self.mode_1016 { 2 } else { 1 };
-            self.sink.reply(format!("\x1b[?1016;{state}$y").as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        // `CSI > {Ps} q`（XTVERSION）：终端自报名称/版本。
-        //
-        // 必须摘除：vte-0.15 的 CSI `q` 分派只有 DECSCUSR（`('q', [b' '])`），
-        // 这条会落进 `unhandled!()` 且**不产生任何应答**，探测方只能等到超时、
-        // 从而把 deepterm 当成一个不认识的终端（grok 启动即发这条，见其
-        // `xtversion.rs:33`）。
-        let mut search_from = 0;
-        while let Some((offset, len)) = escape_scan::find_xtversion(&data[search_from..]) {
-            let start = search_from + offset;
-            self.sink.reply(escape_scan::xtversion_reply().as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        // `CSI > {Ps} c`（DA2）：回 deepterm 自己的版本号。
-        //
-        // 必须摘除：不摘的话序列进 vte，由 alacritty 的 `identify_terminal`
-        // 应答——回的是 `alacritty_terminal` 的库版本（`\x1b[>0;2600;1c`），
-        // 会在客户端的终端识别/遥测里把 deepterm 报成 alacritty。
-        let mut search_from = 0;
-        while let Some((offset, len)) = escape_scan::find_da2(&data[search_from..]) {
-            let start = search_from + offset;
-            self.sink.reply(escape_scan::da2_reply().as_bytes());
-            removals.push((start, len));
-            search_from = start + len;
-        }
-
-        removals.sort_unstable();
+        let is_dark = self
+            .is_dark_theme_shared
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let sink = &mut self.sink;
+        let removals = self
+            .protocol
+            .scan(data, self.geometry, is_dark, &mut |bytes| sink.reply(bytes));
+        self.mode_1016_shared
+            .store(self.protocol.mode_1016, std::sync::atomic::Ordering::Relaxed);
+        self.mode_2031_shared
+            .store(self.protocol.mode_2031, std::sync::atomic::Ordering::Relaxed);
+        self.modify_other_keys_shared.store(
+            self.protocol.modify_other_keys,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         removals
     }
 
@@ -1010,7 +953,7 @@ mod tests {
             emitted, b"\x1b[?2048;2004h",
             "多参数序列必须透传给 vte（否则 2004 等模式丢失）"
         );
-        assert!(scanner.mode_2048, "2048 本身仍须被识别并置位");
+        assert!(scanner.protocol.mode_2048, "2048 本身仍须被识别并置位");
     }
 
     /// 未启用 2048 时，resize 不应产生任何上报（与启用态形成对照）。

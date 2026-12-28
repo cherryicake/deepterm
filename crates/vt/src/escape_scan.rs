@@ -491,6 +491,88 @@ pub fn find_private_mode_1016(data: &[u8]) -> Option<PrivateModeHit> {
     find_private_mode(data, b"1016")
 }
 
+/// 颜色主题变化上报模式（DECSET/DECRST `?2031`）。
+///
+/// 对齐 ghostty `terminal/modes.zig`：
+/// `.{ .name = "report_color_scheme", .value = 2031 }`。
+pub fn find_private_mode_2031(data: &[u8]) -> Option<PrivateModeHit> {
+    find_private_mode(data, b"2031")
+}
+
+/// 编码私有模式 DECRPM 应答：`CSI ? {mode} ; {1|2} $ y`（1=复位/支持，2=置位）。
+pub fn encode_decrpm_private(mode: u16, enabled: bool) -> String {
+    let state = if enabled { 2 } else { 1 };
+    format!("\x1b[?{mode};{state}$y")
+}
+
+/// 编码颜色主题上报（Mode 2031 / `CSI ? 996 n`）：
+/// `\x1b[?997;1n`（深色）或 `\x1b[?997;2n`（浅色），对齐 Ghostty。
+pub fn encode_color_scheme_report(is_dark: bool) -> &'static [u8] {
+    if is_dark {
+        b"\x1b[?997;1n"
+    } else {
+        b"\x1b[?997;2n"
+    }
+}
+
+/// 查找颜色主题查询序列 `CSI ? 996 n`。
+pub fn find_color_scheme_query(data: &[u8]) -> Option<(usize, usize)> {
+    const NEEDLE: &[u8] = b"\x1b[?996n";
+    memchr::memmem::find(data, NEEDLE).map(|start| (start, NEEDLE.len()))
+}
+
+/// 查找 xterm `modifyOtherKeys` 设置/重置序列：
+/// - `CSI > 4 ; 0 m` / `CSI > 4 m` → level 0（关闭）
+/// - `CSI > 4 ; 1 m` → level 1
+/// - `CSI > 4 ; 2 m` → level 2
+pub fn find_modify_other_keys(data: &[u8]) -> Option<(usize, usize, u8)> {
+    let mut search_from = 0;
+    while let Some(offset) = CSI_FINDER.find(&data[search_from..]) {
+        let start = search_from + offset;
+        let body_start = start + CSI_START.len();
+        if data.get(body_start) != Some(&b'>') {
+            search_from = body_start;
+            continue;
+        }
+        let rest = &data[body_start + 1..];
+        if rest.starts_with(b"4m") {
+            return Some((start, CSI_START.len() + 3, 0));
+        }
+        if rest.starts_with(b"4;") {
+            let mut i = 2;
+            while i < rest.len() && rest[i].is_ascii_digit() {
+                i += 1;
+            }
+            if rest.get(i) == Some(&b'm') {
+                let level_bytes = &rest[2..i];
+                let level = match level_bytes {
+                    b"" | b"0" => 0,
+                    b"1" => 1,
+                    b"2" => 2,
+                    _ => {
+                        search_from = body_start + 1 + i;
+                        continue;
+                    }
+                };
+                return Some((start, CSI_START.len() + 1 + i + 1, level));
+            }
+        }
+        search_from = body_start;
+    }
+    None
+}
+
+/// 查找 xterm `modifyOtherKeys` 查询序列 `CSI ? 4 m`。
+pub fn find_modify_other_keys_query(data: &[u8]) -> Option<(usize, usize)> {
+    const NEEDLE: &[u8] = b"\x1b[?4m";
+    memchr::memmem::find(data, NEEDLE).map(|start| (start, NEEDLE.len()))
+}
+
+/// 编码 `modifyOtherKeys` 查询应答：`CSI > 4 ; {level} m`。
+pub fn encode_modify_other_keys_reply(level: u8) -> String {
+    format!("\x1b[>4;{level}m")
+}
+
 /// 在 `data` 中查找 DECRQM 形式的 `CSI ? {mode} $ p`（私有模式状态查询）。
 ///
 /// 返回 `(起始偏移, 总长度, mode)`。
@@ -535,6 +617,180 @@ pub fn find_dec_rqm_private(data: &[u8], mode: &[u8]) -> Option<(usize, usize)> 
     }
 
     None
+}
+
+/// 本地 PTY 扫描器与远程 SSH/daemon 终端共用的 CSI 旁路协议状态机。
+///
+/// 统一处理 `alacritty_terminal`/`vte` 未原生支持或需要 DeepTerm 身份应答的
+/// 现代终端协议序列，避免本地与远程两条路径各自维护一份扫描代码导致行为漂移：
+/// - `CSI 16 t`（单元格像素尺寸）
+/// - `DECSET/DECRST ?2048` + `DECRQM ?2048$p`（in-band size reports）
+/// - `DECSET/DECRST ?1016` + `DECRQM ?1016$p`（SGR-Pixels 鼠标）
+/// - `DECRQM ?2026$p`（同步更新支持声明）
+/// - `DECSET/DECRST ?2031` + `DECRQM ?2031$p` + `CSI ? 996 n`（颜色主题上报）
+/// - `CSI > 4 ; 0/1/2 m` / `CSI > 4 m` + `CSI ? 4 m`（xterm `modifyOtherKeys`）
+/// - `CSI > {Ps} q`（XTVERSION）与 `CSI > {Ps} c`（DA2）
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CsiProtocolState {
+    pub mode_2048: bool,
+    pub mode_1016: bool,
+    pub mode_2031: bool,
+    pub modify_other_keys: u8,
+}
+
+impl CsiProtocolState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 扫描 `data` 中全部需要旁路处理的 CSI 序列，通过 `reply` 回写应答，
+    /// 并返回应从喂给 vte 的字节流中摘除的 `(start, len)` 区间列表（已排序）。
+    pub fn scan(
+        &mut self,
+        data: &[u8],
+        geometry: Option<TermGeometry>,
+        is_dark: bool,
+        reply: &mut dyn FnMut(&[u8]),
+    ) -> Vec<(usize, usize)> {
+        let mut removals = Vec::new();
+
+        // 快速路径：不含 ESC [ 时不可能命中任何 CSI 旁路序列。
+        if CSI_FINDER.find(data).is_none() {
+            return removals;
+        }
+
+        // `CSI 16 t`：单元格像素尺寸查询。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_csi_16_t(&data[search_from..]) {
+            let start = search_from + offset;
+            if let Some(geometry) = geometry {
+                let report = encode_size_report(SizeReport::CellSize, geometry);
+                reply(report.as_bytes());
+            }
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `DECSET/DECRST ?2048`：in-band size reports。
+        let mut search_from = 0;
+        while let Some(hit) = find_private_mode_2048(&data[search_from..]) {
+            self.mode_2048 = hit.enabled;
+            if hit.enabled
+                && let Some(geometry) = geometry
+            {
+                let report = encode_size_report(SizeReport::Mode2048, geometry);
+                reply(report.as_bytes());
+            }
+            if let Some(r) = hit.removable {
+                removals.push((search_from + r.0, r.1));
+            }
+            search_from = search_from + hit.start + hit.len;
+        }
+
+        // `DECRQM ?2048$p`：告知探测方本终端支持 Mode 2048。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_dec_rqm_private(&data[search_from..], b"2048") {
+            let start = search_from + offset;
+            reply(encode_decrpm_private(2048, self.mode_2048).as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `DECSET/DECRST ?1016`：SGR-Pixels 鼠标编码。
+        let mut search_from = 0;
+        while let Some(hit) = find_private_mode_1016(&data[search_from..]) {
+            self.mode_1016 = hit.enabled;
+            if let Some(r) = hit.removable {
+                removals.push((search_from + r.0, r.1));
+            }
+            search_from = search_from + hit.start + hit.len;
+        }
+
+        // `DECRQM ?1016$p`。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_dec_rqm_private(&data[search_from..], b"1016") {
+            let start = search_from + offset;
+            reply(encode_decrpm_private(1016, self.mode_1016).as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `DECRQM ?2026$p`：同步更新（vte 支持 ?2026h/l，对外报 1=支持/当前复位）。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_dec_rqm_private(&data[search_from..], b"2026") {
+            let start = search_from + offset;
+            reply(encode_decrpm_private(2026, false).as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `DECSET/DECRST ?2031`：颜色主题变化上报。
+        let mut search_from = 0;
+        while let Some(hit) = find_private_mode_2031(&data[search_from..]) {
+            self.mode_2031 = hit.enabled;
+            if let Some(r) = hit.removable {
+                removals.push((search_from + r.0, r.1));
+            }
+            search_from = search_from + hit.start + hit.len;
+        }
+
+        // `DECRQM ?2031$p`。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_dec_rqm_private(&data[search_from..], b"2031") {
+            let start = search_from + offset;
+            reply(encode_decrpm_private(2031, self.mode_2031).as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `CSI ? 996 n`：颜色主题即时查询。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_color_scheme_query(&data[search_from..]) {
+            let start = search_from + offset;
+            reply(encode_color_scheme_report(is_dark));
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `CSI > 4 ; 0/1/2 m` / `CSI > 4 m`：xterm `modifyOtherKeys`。
+        let mut search_from = 0;
+        while let Some((offset, len, level)) = find_modify_other_keys(&data[search_from..]) {
+            let start = search_from + offset;
+            self.modify_other_keys = level;
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `CSI ? 4 m`：`modifyOtherKeys` 状态查询。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_modify_other_keys_query(&data[search_from..]) {
+            let start = search_from + offset;
+            reply(encode_modify_other_keys_reply(self.modify_other_keys).as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `CSI > {Ps} q`（XTVERSION）。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_xtversion(&data[search_from..]) {
+            let start = search_from + offset;
+            reply(xtversion_reply().as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        // `CSI > {Ps} c`（DA2）。
+        let mut search_from = 0;
+        while let Some((offset, len)) = find_da2(&data[search_from..]) {
+            let start = search_from + offset;
+            reply(da2_reply().as_bytes());
+            removals.push((start, len));
+            search_from = start + len;
+        }
+
+        removals.sort_unstable();
+        removals
+    }
 }
 
 #[cfg(test)]
@@ -918,5 +1174,36 @@ mod tests {
             find_dec_rqm_private(b"\x1b[?9999$p\x1b[?1016$p", b"1016"),
             Some((9, 9))
         );
+    }
+
+    #[test]
+    fn csi_protocol_state_handles_2048_2026_2031_and_modify_other_keys() {
+        let mut state = CsiProtocolState::default();
+        let mut replies = Vec::new();
+        let mut reply = |bytes: &[u8]| replies.extend_from_slice(bytes);
+        let geom = Some(geometry_fixture());
+
+        // Enable 2048 + query DECRQM 2048 / 2026 / 2031 + query color scheme + enable modifyOtherKeys=2 + query
+        let stream = b"\x1b[?2048h\x1b[?2048$p\x1b[?2026$p\x1b[?2031h\x1b[?2031$p\x1b[?996n\x1b[>4;2m\x1b[?4m";
+        let removals = state.scan(stream, geom, true, &mut reply);
+        assert!(state.mode_2048);
+        assert!(state.mode_2031);
+        assert_eq!(state.modify_other_keys, 2);
+        assert_eq!(removals.len(), 8);
+
+        let out = String::from_utf8(replies).unwrap();
+        assert!(out.contains("\x1b[48;24;80;432;720t"), "missing 2048 report: {out:?}");
+        assert!(out.contains("\x1b[?2048;2$y"), "missing 2048 DECRPM: {out:?}");
+        assert!(out.contains("\x1b[?2026;1$y"), "missing 2026 DECRPM: {out:?}");
+        assert!(out.contains("\x1b[?2031;2$y"), "missing 2031 DECRPM: {out:?}");
+        assert!(out.contains("\x1b[?997;1n"), "missing dark color scheme report: {out:?}");
+        assert!(out.contains("\x1b[>4;2m"), "missing modifyOtherKeys reply: {out:?}");
+
+        // Reset modifyOtherKeys via CSI > 4 m and query light color scheme
+        let mut replies2 = Vec::new();
+        let mut reply2 = |bytes: &[u8]| replies2.extend_from_slice(bytes);
+        state.scan(b"\x1b[>4m\x1b[?996n", geom, false, &mut reply2);
+        assert_eq!(state.modify_other_keys, 0);
+        assert_eq!(String::from_utf8(replies2).unwrap(), "\x1b[?997;2n");
     }
 }

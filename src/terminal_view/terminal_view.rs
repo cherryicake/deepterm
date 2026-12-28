@@ -101,7 +101,7 @@ use crate::ssh::SshConnectionConfig;
 use crate::ssh::config::SshGlobalConfig;
 use crate::ssh_view::SshConnectView;
 use crate::ssh_view::picker::ShowSshPicker;
-use crate::terminal::mappings::keys::to_esc_str;
+use crate::terminal::mappings::keys::to_esc_str_with_modify_other_keys;
 use crate::terminal::terminal::{Event as TerminalEvent, LinkHits, Terminal};
 use crate::terminal_view::blink_cursor::BlinkCursor;
 use crate::terminal_view::terminal_element::{
@@ -5859,8 +5859,10 @@ impl TerminalView {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mode = self.terminal.read(cx).last_content().mode;
-        to_esc_str(&event.keystroke, &mode).is_some()
+        let terminal = self.terminal.read(cx);
+        let mode = terminal.last_content().mode;
+        let modify_other_keys = terminal.modify_other_keys();
+        to_esc_str_with_modify_other_keys(&event.keystroke, &mode, modify_other_keys).is_some()
     }
 
     /// 处理内建命令模式下的按键。
@@ -6294,7 +6296,10 @@ impl TerminalView {
         let mut input_bytes: Option<Vec<u8>> = None;
         let handled = self.terminal.update(cx, |terminal, _cx| {
             let mode = terminal.last_content().mode;
-            if let Some(bytes) = to_esc_str(&event.keystroke, &mode) {
+            let modify_other_keys = terminal.modify_other_keys();
+            if let Some(bytes) =
+                to_esc_str_with_modify_other_keys(&event.keystroke, &mode, modify_other_keys)
+            {
                 // `write` 只需要切片；发送完把已拥有的 Vec 直接交给广播路径，
                 // 避免每个按键多一次 `to_vec()` 拷贝。
                 terminal.write(&bytes);
