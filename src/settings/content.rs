@@ -291,6 +291,23 @@ pub struct MarkdownContent {
     pub heading_numbers: bool,
     /// 图片落盘命名模板：支持 `${filename}` `${date}` `${time}`。
     pub image_name_template: String,
+    /// 自定义图片存储目录（留空则使用 Typora 默认 `<文件名>.assets`，支持相对路径与 `${filename}`）。
+    #[serde(default)]
+    pub image_assets_dir: String,
+    /// 正文阅读最大宽度（px，默认 780，范围 560–1400）。
+    #[serde(default = "default_markdown_reading_width")]
+    pub reading_width: f32,
+    /// 智能标点：输入 `--` 自动转 `—`（第三个 `-` 恢复 `---`），`...` 自动转 `…`。
+    #[serde(default = "default_smart_punctuation")]
+    pub smart_punctuation: bool,
+}
+
+pub fn default_markdown_reading_width() -> f32 {
+    780.0
+}
+
+fn default_smart_punctuation() -> bool {
+    true
 }
 
 impl Default for MarkdownContent {
@@ -304,6 +321,9 @@ impl Default for MarkdownContent {
             code_line_numbers: false,
             heading_numbers: false,
             image_name_template: "image".to_string(),
+            image_assets_dir: String::new(),
+            reading_width: default_markdown_reading_width(),
+            smart_punctuation: default_smart_punctuation(),
         }
     }
 }

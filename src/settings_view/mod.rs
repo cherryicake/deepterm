@@ -20,6 +20,7 @@ use crate::assets::Icon;
 use crate::components::input::{EditorInput, InputEvent, InputState};
 use crate::components::macos_select::MacosSelect;
 use crate::components::modal::ModalState;
+use crate::settings::{MarkdownContent, SettingsStore};
 use crate::sidebar_view::folder_dialog::FolderNameDialog;
 use crate::sidebar_view::font_settings::{
     FontState, clean_font_choice, format_font_choice, platform_default_font_family,
@@ -125,7 +126,7 @@ impl SettingsPage {
             Self::Themes => "主题 配色 外观 深色 浅色 theme appearance color scheme dark light",
             Self::Terminal => "终端 光标 回滚 字体 字号 行高 字重 terminal cursor scrollback shell font size line height weight",
             Self::Editor => "编辑器 缩进 换行 行号 折叠 vim 字体 字号 字重 editor tab wrap folding font size weight",
-            Self::Markdown => "markdown md 专注 打字机 代码块 标题编号 字体 字号 字重 focus typewriter font size weight",
+            Self::Markdown => "markdown md 专注 打字机 代码块 标题编号 字体 字号 行高 字重 阅读宽度 图片目录 智能标点 focus typewriter font size line height weight width assets punctuation",
             Self::Shortcuts => "快捷键 键位 shortcuts keymap keybinding cmd ctrl",
             Self::Developer => "开发者 诊断 调试 developer debug diagnostics",
         };
@@ -232,11 +233,14 @@ pub struct SettingsWindow {
     pub(super) editor_size_input: Entity<InputState>,
     pub(super) markdown_size_input: Entity<InputState>,
     pub(super) markdown_line_height_input: Entity<InputState>,
+    pub(super) markdown_reading_width_input: Entity<InputState>,
+    pub(super) markdown_assets_dir_input: Entity<InputState>,
     pub(super) line_height_input: Entity<InputState>,
     pub(super) font_size_valid: bool,
     pub(super) editor_size_valid: bool,
     pub(super) markdown_size_valid: bool,
     pub(super) markdown_line_height_valid: bool,
+    pub(super) markdown_reading_width_valid: bool,
     pub(super) line_height_valid: bool,
     sidebar_scroll: ScrollHandle,
     content_scroll: ScrollHandle,
@@ -451,6 +455,34 @@ impl SettingsWindow {
             input.set_text(format!("{:.2}", font_settings.markdown_line_height), cx);
         });
 
+        let md_settings = cx
+            .try_global::<SettingsStore>()
+            .and_then(|s| s.get::<MarkdownContent>())
+            .cloned()
+            .unwrap_or_default();
+
+        let markdown_reading_width_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("780")
+                .placeholder_font_size(px(12.5))
+                .font_size(px(12.5))
+        });
+        markdown_reading_width_input.update(cx, |input, cx| {
+            input.set_text(format!("{:.0}", md_settings.reading_width), cx);
+        });
+
+        let markdown_assets_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("<文件名>.assets")
+                .placeholder_font_size(px(12.5))
+                .font_size(px(12.5))
+        });
+        if !md_settings.image_assets_dir.is_empty() {
+            markdown_assets_dir_input.update(cx, |input, cx| {
+                input.set_text(md_settings.image_assets_dir.clone(), cx);
+            });
+        }
+
         let line_height_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("1.3")
@@ -489,11 +521,14 @@ impl SettingsWindow {
             editor_size_input,
             markdown_size_input,
             markdown_line_height_input,
+            markdown_reading_width_input,
+            markdown_assets_dir_input,
             line_height_input,
             font_size_valid: true,
             editor_size_valid: true,
             markdown_size_valid: true,
             markdown_line_height_valid: true,
+            markdown_reading_width_valid: true,
             line_height_valid: true,
             sidebar_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
@@ -554,6 +589,21 @@ impl SettingsWindow {
             input.set_text(format!("{rounded:.2}"), cx);
         });
         FontState::update(cx, |s| s.markdown_line_height = rounded);
+        cx.notify();
+    }
+
+    pub(super) fn nudge_markdown_reading_width(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let current = cx
+            .try_global::<SettingsStore>()
+            .and_then(|s| s.get::<MarkdownContent>())
+            .map(|m| m.reading_width)
+            .unwrap_or_else(crate::settings::default_markdown_reading_width);
+        let rounded = (current + delta).clamp(560.0, 1400.0).round();
+        self.markdown_reading_width_valid = true;
+        self.markdown_reading_width_input.update(cx, |input, cx| {
+            input.set_text(format!("{rounded:.0}"), cx);
+        });
+        SettingsStore::update_user(cx, |c| c.markdown.reading_width = rounded);
         cx.notify();
     }
 
@@ -772,6 +822,51 @@ impl SettingsWindow {
             },
         );
         self._subscriptions.push(md_lh_sub);
+
+        let md_width_sub = cx.subscribe(
+            &self.markdown_reading_width_input.clone(),
+            |this, _, event: &InputEvent, cx| {
+                let text = this.markdown_reading_width_input.read(cx).value().to_string();
+                let (valid, width) = match text.trim().parse::<f32>() {
+                    Ok(w) if (560.0..=1400.0).contains(&w) => (true, Some(w.round())),
+                    _ => (false, None),
+                };
+                match event {
+                    InputEvent::Change => {
+                        if valid != this.markdown_reading_width_valid {
+                            this.markdown_reading_width_valid = valid;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.markdown_reading_width_valid = valid;
+                        if let Some(w) = width {
+                            SettingsStore::update_user(cx, |c| c.markdown.reading_width = w);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        );
+        self._subscriptions.push(md_width_sub);
+
+        let md_assets_sub = cx.subscribe(
+            &self.markdown_assets_dir_input.clone(),
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let val = this
+                        .markdown_assets_dir_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_string();
+                    SettingsStore::update_user(cx, |c| c.markdown.image_assets_dir = val);
+                    cx.notify();
+                }
+            },
+        );
+        self._subscriptions.push(md_assets_sub);
 
         let lh_sub = cx.subscribe(
             &self.line_height_input.clone(),

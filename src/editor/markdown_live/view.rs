@@ -41,12 +41,15 @@ use crate::editor::markdown_live::element::{
     LiveColors, LiveLine, apply_find_marks, apply_selection, apply_task_done, row_base_style,
     runs_for_row, visual_caret_metrics,
 };
-use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
 use crate::editor::markdown_live::emoji;
+use crate::editor::markdown_live::export;
+use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
 use crate::editor::markdown_live::highlight::HighlightCache;
 use crate::editor::markdown_live::html::{self, Align, HBlock, HImage, HInline, HLength};
 use crate::editor::markdown_live::image_resize::{self, Width as ImageWidth};
-use crate::editor::markdown_live::images::{assets_dir, format_extension, unique_file_name};
+use crate::editor::markdown_live::images::{
+    assets_dir_with_setting, format_extension, unique_file_name,
+};
 use crate::editor::markdown_live::inline;
 #[cfg(test)]
 use crate::editor::markdown_live::interactions::cell_content_cols;
@@ -294,6 +297,13 @@ pub struct LiveMarkdownView {
     heading_numbers: bool,
     selection_toolbar_enabled: bool,
     image_name_template: String,
+    image_assets_dir: String,
+    reading_width: f32,
+    smart_punctuation: bool,
+    /// 状态栏字数统计浮层开关（点击「共 N 字 · M 行」切换）。
+    stats_popover_open: bool,
+    /// 双击图片打开的大图预览 Lightbox：`(url, alt)`。
+    lightbox_image: Option<(SharedString, SharedString)>,
     /// 代码块语言徽章下拉菜单（PopupMenu）。
     code_lang_menu: Option<Entity<PopupMenu>>,
     code_lang_menu_position: Option<gpui::Point<Pixels>>,
@@ -412,7 +422,46 @@ impl LiveMarkdownView {
         let focus = cx.focus_handle();
         register_live_for_intercept(focus.clone(), cx.entity().downgrade());
         let vim_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
-            if this.sync_vim_state(cx) {
+            let mut changed = this.sync_vim_state(cx);
+            if let Some(md) = cx
+                .try_global::<SettingsStore>()
+                .and_then(|s| s.get::<MarkdownContent>().cloned())
+            {
+                let next_width = md.reading_width.clamp(560.0, 1400.0);
+                if (this.reading_width - next_width).abs() > 0.5 {
+                    this.reading_width = next_width;
+                    changed = true;
+                }
+                if this.smart_punctuation != md.smart_punctuation {
+                    this.smart_punctuation = md.smart_punctuation;
+                    changed = true;
+                }
+                if this.image_assets_dir != md.image_assets_dir {
+                    this.image_assets_dir = md.image_assets_dir;
+                    changed = true;
+                }
+                if this.image_name_template != md.image_name_template {
+                    this.image_name_template = md.image_name_template;
+                    changed = true;
+                }
+                if this.focus_mode != md.focus_mode {
+                    this.focus_mode = md.focus_mode;
+                    changed = true;
+                }
+                if this.typewriter_mode != md.typewriter_mode {
+                    this.typewriter_mode = md.typewriter_mode;
+                    changed = true;
+                }
+                if this.heading_numbers != md.heading_numbers {
+                    this.heading_numbers = md.heading_numbers;
+                    changed = true;
+                }
+                if this.selection_toolbar_enabled != md.selection_toolbar {
+                    this.selection_toolbar_enabled = md.selection_toolbar;
+                    changed = true;
+                }
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -496,6 +545,11 @@ impl LiveMarkdownView {
             heading_numbers: md_settings.heading_numbers,
             selection_toolbar_enabled: md_settings.selection_toolbar,
             image_name_template: md_settings.image_name_template,
+            image_assets_dir: md_settings.image_assets_dir,
+            reading_width: md_settings.reading_width.clamp(560.0, 1400.0),
+            smart_punctuation: md_settings.smart_punctuation,
+            stats_popover_open: false,
+            lightbox_image: None,
             code_lang_menu: None,
             code_lang_menu_position: None,
             code_lang_menu_subscription: None,
@@ -864,9 +918,12 @@ impl LiveMarkdownView {
         if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
             return None;
         }
-        let (dir, relative) = match self.doc_path.as_deref() {
-            Some(doc) => (assets_dir(doc), true),
-            None => (std::env::temp_dir().join("deepterm-md-images"), false),
+        let (dir, doc_dir) = match self.doc_path.as_deref() {
+            Some(doc) => (
+                assets_dir_with_setting(doc, &self.image_assets_dir),
+                doc.parent().map(Path::to_path_buf),
+            ),
+            None => (std::env::temp_dir().join("deepterm-md-images"), None),
         };
         std::fs::create_dir_all(&dir).ok()?;
         let now = chrono::Local::now();
@@ -877,11 +934,14 @@ impl LiveMarkdownView {
             &now.format("%H%M%S").to_string(),
         );
         let name = unique_file_name(&dir, &prefix, ext);
-        std::fs::write(dir.join(&name), bytes).ok()?;
-        if relative {
-            Some(format!("{}/{name}", dir.file_name()?.to_str()?))
+        let full = dir.join(&name);
+        std::fs::write(&full, bytes).ok()?;
+        if let Some(base) = doc_dir
+            && let Ok(rel) = full.strip_prefix(&base)
+        {
+            Some(rel.to_string_lossy().replace('\\', "/"))
         } else {
-            Some(dir.join(name).to_string_lossy().to_string())
+            Some(full.to_string_lossy().to_string())
         }
     }
 
@@ -1645,17 +1705,73 @@ impl LiveMarkdownView {
         }
         if autopair {
             let mut cs = text.chars();
-            if let (Some(ch), None) = (cs.next(), cs.next())
-                && self.try_autopair(ch, cx)
-            {
-                self.after_edit(cx);
-                return;
+            if let (Some(ch), None) = (cs.next(), cs.next()) {
+                if self.try_smart_punctuation(ch, cx) {
+                    self.after_edit(cx);
+                    return;
+                }
+                if self.try_autopair(ch, cx) {
+                    self.after_edit(cx);
+                    return;
+                }
             }
         }
         self.edit(cx, |m| {
             m.insert(text);
         });
         self.after_edit(cx);
+    }
+
+    /// Typora 风格智能标点（单步可撤销，代码块/数学/源码块内禁用）：
+    /// - `--` → `—`（继续输入第三个 `-` 自动还原为 `---`，保留分割线/frontmatter 输入）
+    /// - `...` → `…`
+    fn try_smart_punctuation(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+        if !self.smart_punctuation
+            || self.buffer.selection().is_some()
+            || self.cursor_is_source_only()
+        {
+            return false;
+        }
+        if !matches!(ch, '-' | '.') {
+            return false;
+        }
+        let cur = self.buffer.cursor();
+        let Some(line) = self.buffer.line(cur.line) else {
+            return false;
+        };
+        let byte_idx = byte_for_col(line, cur.col);
+        let prefix = &line[..byte_idx];
+        match ch {
+            '-' => {
+                if prefix.ends_with('—') {
+                    self.edit(cx, |m| {
+                        m.backspace();
+                        m.insert("---");
+                    });
+                    return true;
+                }
+                if prefix.ends_with('-') && !prefix.ends_with("--") {
+                    self.edit(cx, |m| {
+                        m.backspace();
+                        m.insert("—");
+                    });
+                    return true;
+                }
+                false
+            }
+            '.' => {
+                if prefix.ends_with("..") && !prefix.ends_with("...") {
+                    self.edit(cx, |m| {
+                        m.backspace();
+                        m.backspace();
+                        m.insert("…");
+                    });
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// 状态条三元组：`(非空白字符数, 行数, 选区非空白字符数)`。
@@ -3129,6 +3245,265 @@ impl LiveMarkdownView {
         self.after_edit(cx);
     }
 
+    /// 右键菜单「插入」：在当前位置插入常用 Markdown 块级模板。
+    fn insert_block_snippet(&mut self, snippet: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let cur = self.buffer.cursor();
+        let needs_leading_nl = self
+            .buffer
+            .line(cur.line)
+            .is_some_and(|l| !l.trim().is_empty());
+        let text = if needs_leading_nl {
+            format!("\n{snippet}")
+        } else {
+            snippet.to_string()
+        };
+        self.edit(cx, |m| m.insert(&text));
+        self.after_edit(cx);
+    }
+
+    /// 剪切当前选区到剪贴板（Cmd+X 与正文右键菜单共用）。
+    fn cut_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        use crate::editor::markdown_live::table_ops as t;
+        if self.read_only {
+            if let Some(text) = self.selected_source_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return false;
+        }
+        let cut = self.edit(cx, |m| {
+            let taken = m.selected_text();
+            if t::merge_cross_cell_selection(m, "") {
+                taken
+            } else {
+                m.cut()
+            }
+        });
+        if let Some(text) = cut {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.after_edit(cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 从剪贴板粘贴（支持图片、表格分发、富文本 HTML→Markdown 与智能纯文本粘贴）。
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        use crate::editor::markdown_live::table_ops as t;
+        if self.read_only {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // 图片优先：截图/图片字节或 Finder 拷贝的图片文件落盘插入。
+        if self.paste_images(&item, cx) {
+            self.after_edit(cx);
+            return;
+        }
+        if let Some(text) = item.text() {
+            let text = text.replace('\r', "");
+            if !text.is_empty() {
+                // spec #6：跨格选区的粘贴 = 合并删除后从首格分发；
+                // 含表格语法的粘贴先清掉跨格选区再分发，普通文本
+                // 直接并入合并点。
+                let handled = self.run_table_op(cx, |m| {
+                    if text.contains('|') && m.selection().is_some() {
+                        t::merge_cross_cell_selection(m, "");
+                        t::paste_into_table(m, &text)
+                    } else if t::merge_cross_cell_selection(m, &text) {
+                        true
+                    } else {
+                        t::paste_into_table(m, &text)
+                    }
+                });
+                if handled {
+                    self.after_edit(cx);
+                    return;
+                }
+                let selected = if self.buffer.selection().is_some() {
+                    self.selected_source_text()
+                } else {
+                    None
+                };
+                let cur = self.buffer.cursor();
+                let line = self.buffer.line(cur.line).unwrap_or("");
+                #[allow(unused_mut)]
+                let mut transformed = paste::transform(&text, selected.as_deref(), line);
+                // 富文本粘贴（Typora 风格）：非代码/源码块且未触发 URL 包裹选区时，
+                // 尝试读取系统剪贴板的 HTML 片段转为 Markdown。
+                #[cfg(not(test))]
+                if !self.cursor_is_source_only() && transformed == text {
+                    if let Some(md) = paste::read_clipboard_html()
+                        .and_then(|html| paste::html_to_markdown(&html))
+                    {
+                        transformed = md;
+                    }
+                }
+                self.edit(cx, |m| m.insert(&transformed));
+                self.after_edit(cx);
+            }
+        }
+    }
+
+    /// 复制选区（无选区时复制整篇文档）为纯文本，去除 Markdown 标记。
+    fn copy_as_plain_text(&mut self, cx: &mut Context<Self>) {
+        let src = self
+            .selected_source_text()
+            .unwrap_or_else(|| self.buffer.text());
+        let plain = export::markdown_to_plain_text(&src);
+        cx.write_to_clipboard(ClipboardItem::new_string(plain));
+    }
+
+    /// 复制选区（无选区时复制整篇文档）为 HTML 片段。
+    fn copy_as_html(&mut self, cx: &mut Context<Self>) {
+        let src = self
+            .selected_source_text()
+            .unwrap_or_else(|| self.buffer.text());
+        let html = export::markdown_to_html_fragment(&src);
+        cx.write_to_clipboard(ClipboardItem::new_string(html));
+    }
+
+    fn default_export_dir_and_stem(&self) -> (PathBuf, String) {
+        if let Some(doc) = self.doc_path.as_deref() {
+            let dir = doc
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stem = doc
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("document")
+                .to_string();
+            (dir, stem)
+        } else {
+            let dir = dirs::desktop_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (dir, "document".to_string())
+        }
+    }
+
+    /// 导出当前文档为独立样式 HTML 文件。
+    fn export_html(&mut self, cx: &mut Context<Self>) {
+        let (dir, stem) = self.default_export_dir_and_stem();
+        let suggested = format!("{stem}.html");
+        let markdown = self.buffer.text();
+        let dark = cx.theme().appearance.is_dark();
+        let width = self.reading_width;
+        let html = export::markdown_to_standalone_html(&markdown, &stem, dark, width);
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |_this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path, html) })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// 导出当前文档为 PDF（优先无头浏览器 / wkhtmltopdf，否则回退打印就绪 HTML）。
+    fn export_pdf(&mut self, cx: &mut Context<Self>) {
+        let (dir, stem) = self.default_export_dir_and_stem();
+        let suggested = format!("{stem}.pdf");
+        let markdown = self.buffer.text();
+        let width = self.reading_width;
+        let html = export::markdown_to_standalone_html(&markdown, &stem, false, width);
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |_this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { export::export_pdf_from_html(&html, &path) })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// 图片 Lightbox 大图预览覆盖层（双击图片打开，Esc 或点击遮罩关闭）。
+    fn render_lightbox_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (url, alt) = self.lightbox_image.clone()?;
+        let ui = cx.theme().ui;
+        let cache = self.image_cache.clone();
+        let doc_dir = self
+            .doc_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let mut ctx = crate::editor::md_image::ImageContext::from_doc_dir(doc_dir);
+        ctx.roots = self.image_roots.clone();
+        let state = cache.update(cx, |cache, cx| cache.slot(url.as_ref(), &ctx, cx));
+        let caption = if alt.is_empty() { url.clone() } else { alt };
+        let body = match state {
+            crate::editor::md_image::SlotState::Ready(image, (w, h)) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    gpui::img(image)
+                        .max_w(px(1100.))
+                        .max_h(px(760.))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .rounded(px(6.)),
+                )
+                .child(
+                    div()
+                        .px(px(12.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(gpui::black().opacity(0.65))
+                        .text_size(px(12.))
+                        .text_color(gpui::white().opacity(0.92))
+                        .child(format!("{caption}  ({w} × {h})")),
+                )
+                .into_any_element(),
+            _ => div()
+                .px(px(16.))
+                .py(px(12.))
+                .rounded(px(8.))
+                .bg(ui.panel_background)
+                .text_size(px(13.))
+                .text_color(ui.text)
+                .child(format!("图片加载中或无法读取：{caption}"))
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .id("live-image-lightbox")
+                .debug_selector(|| "live-image-lightbox".into())
+                .absolute()
+                .inset_0()
+                .bg(gpui::black().opacity(0.78))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(32.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, _window, cx| {
+                        this.lightbox_image = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 打开语言徽章下拉菜单。
     fn open_code_lang_menu(
         &mut self,
@@ -4540,6 +4915,18 @@ impl LiveMarkdownView {
                 }
             }
             "escape" => {
+                if self.lightbox_image.is_some() {
+                    self.lightbox_image = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.stats_popover_open {
+                    self.stats_popover_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(panel) = self.search_panel.clone()
                     && panel.read(cx).is_open()
                 {
@@ -4697,78 +5084,12 @@ impl LiveMarkdownView {
                 }
             }
             "x" if platform => {
-                if self.read_only {
-                    if let Some(t) = self.selected_source_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(t));
-                    }
+                if !self.cut_selection_to_clipboard(cx) {
                     cx.stop_propagation();
-                    return;
-                }
-                let cut = self.edit(cx, |m| {
-                    // spec #6：跨格剪切 = 先取选区文本，再结构化合并删除
-                    // （m.cut 的 remove_selection 会按行拼接、毁掉表格）。
-                    let taken = m.selected_text();
-                    if t::merge_cross_cell_selection(m, "") {
-                        taken
-                    } else {
-                        m.cut()
-                    }
-                });
-                match cut {
-                    Some(t) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(t));
-                        self.after_edit(cx);
-                    }
-                    None => cx.stop_propagation(),
                 }
             }
             "v" if platform => {
-                if self.read_only {
-                    cx.stop_propagation();
-                    return;
-                }
-                if let Some(item) = cx.read_from_clipboard() {
-                    // 图片优先：截图/图片字节或 Finder 拷贝的图片文件落盘插入。
-                    if self.paste_images(&item, cx) {
-                        self.after_edit(cx);
-                        return;
-                    }
-                    if let Some(text) = item.text() {
-                        let text = text.replace('\r', "");
-                        if !text.is_empty() {
-                            // spec #6：跨格选区的粘贴 = 合并删除后从首格分发；
-                            // 含表格语法的粘贴先清掉跨格选区再分发，普通文本
-                            // 直接并入合并点。
-                            let handled = self.run_table_op(cx, |m| {
-                                if text.contains('|') && m.selection().is_some() {
-                                    t::merge_cross_cell_selection(m, "");
-                                    t::paste_into_table(m, &text)
-                                } else if t::merge_cross_cell_selection(m, &text) {
-                                    true
-                                } else {
-                                    t::paste_into_table(m, &text)
-                                }
-                            });
-                            if handled {
-                                self.after_edit(cx);
-                                return;
-                            }
-                            let transformed = {
-                                let selected = if self.buffer.selection().is_some() {
-                                    self.selected_source_text()
-                                } else {
-                                    None
-                                };
-                                let cur = self.buffer.cursor();
-                                let line = self.buffer.line(cur.line).unwrap_or("");
-                                paste::transform(&text, selected.as_deref(), line)
-                            };
-                            self.edit(cx, |m| m.insert(&transformed));
-                            self.after_edit(cx);
-                            return;
-                        }
-                    }
-                }
+                self.paste_from_clipboard(cx);
                 cx.stop_propagation();
             }
             "z" if platform => {
@@ -4907,13 +5228,14 @@ impl LiveMarkdownView {
         }
     }
 
-    /// 当前正文栏可用宽度（与窄栏 780px − px_8 内边距大致一致）。
+    /// 当前正文栏可用宽度（跟随自定义阅读宽度）。
     fn image_resize_max_width(&self) -> f32 {
+        let max_col = self.reading_width.clamp(560.0, 1400.0);
         let w = f32::from(self.scroll.bounds().size.width);
         if w > 100.0 {
-            (w - 64.0).clamp(200.0, 780.0)
+            (w - 64.0).clamp(200.0, max_col)
         } else {
-            716.0
+            (max_col - 64.0).max(200.0)
         }
     }
 
@@ -5120,10 +5442,22 @@ impl LiveMarkdownView {
             .gap_2();
         for (idx, (alt, url)) in images.iter().enumerate() {
             let card = self.image_card_cached(url, alt, cx);
+            let lb_url = SharedString::from(url.clone());
+            let lb_alt = SharedString::from(alt.clone());
             let wrap = gpui::div()
                 .flex_shrink_0()
                 .relative()
                 .group("live-md-image")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _window, cx| {
+                        if e.click_count >= 2 {
+                            this.lightbox_image = Some((lb_url.clone(), lb_alt.clone()));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .child(card);
             if pure
                 && !self.read_only
@@ -6632,6 +6966,164 @@ fn image_resize_menu(
         }));
     }
     menu
+}
+
+/// 正文区域右键菜单（Typora 风格：剪贴板 / 复制为纯文本或 HTML / 格式 / 插入块 / 导出）。
+fn body_context_menu(
+    menu: PopupMenu,
+    ent: Entity<LiveMarkdownView>,
+    read_only: bool,
+    has_selection: bool,
+) -> PopupMenu {
+    let mod_sym = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+    let ent_cut = ent.clone();
+    let ent_copy = ent.clone();
+    let ent_paste = ent.clone();
+    let ent_plain = ent.clone();
+    let ent_html = ent.clone();
+    let ent_bold = ent.clone();
+    let ent_italic = ent.clone();
+    let ent_strike = ent.clone();
+    let ent_code = ent.clone();
+    let ent_hl = ent.clone();
+    let ent_link = ent.clone();
+    let ent_table = ent.clone();
+    let ent_fence = ent.clone();
+    let ent_math = ent.clone();
+    let ent_callout = ent.clone();
+    let ent_hr = ent.clone();
+    let ent_exp_html = ent.clone();
+    let ent_exp_pdf = ent;
+
+    menu.item(
+        PopupMenuItem::new("剪切")
+            .shortcut(format!("{mod_sym}X"))
+            .disabled(read_only || !has_selection)
+            .on_click(move |_, _, cx| {
+                ent_cut.update(cx, |v, cx| {
+                    v.cut_selection_to_clipboard(cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("复制")
+            .shortcut(format!("{mod_sym}C"))
+            .on_click(move |_, _, cx| {
+                ent_copy.update(cx, |v, cx| v.copy_selection_or_table_row(cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("粘贴")
+            .shortcut(format!("{mod_sym}V"))
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_paste.update(cx, |v, cx| v.paste_from_clipboard(cx));
+            }),
+    )
+    .separator()
+    .item(PopupMenuItem::new("复制为纯文本").on_click(move |_, _, cx| {
+        ent_plain.update(cx, |v, cx| v.copy_as_plain_text(cx));
+    }))
+    .item(PopupMenuItem::new("复制为 HTML").on_click(move |_, _, cx| {
+        ent_html.update(cx, |v, cx| v.copy_as_html(cx));
+    }))
+    .separator()
+    .label("格式")
+    .item(
+        PopupMenuItem::new("加粗")
+            .shortcut(format!("{mod_sym}B"))
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_bold.update(cx, |v, cx| v.apply_format_mark("**", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("斜体")
+            .shortcut(format!("{mod_sym}I"))
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_italic.update(cx, |v, cx| v.apply_format_mark("*", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("删除线")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_strike.update(cx, |v, cx| v.apply_format_mark("~~", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("行内代码")
+            .shortcut(format!("{mod_sym}E"))
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_code.update(cx, |v, cx| v.apply_format_mark("`", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("高亮")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_hl.update(cx, |v, cx| v.apply_format_mark("==", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("插入链接")
+            .shortcut(format!("{mod_sym}K"))
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_link.update(cx, |v, cx| v.apply_format_link(cx));
+            }),
+    )
+    .separator()
+    .label("插入")
+    .item(
+        PopupMenuItem::new("表格")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_table.update(cx, |v, cx| {
+                    v.insert_block_snippet("| 列 1 | 列 2 |\n| --- | --- |\n|  |  |\n", cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("代码块")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_fence.update(cx, |v, cx| v.insert_block_snippet("```\n\n```\n", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("数学公式块")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_math.update(cx, |v, cx| v.insert_block_snippet("$$\n\n$$\n", cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("提示块 (Callout)")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_callout.update(cx, |v, cx| {
+                    v.insert_block_snippet("> [!NOTE]\n> ", cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("分割线")
+            .disabled(read_only)
+            .on_click(move |_, _, cx| {
+                ent_hr.update(cx, |v, cx| v.insert_block_snippet("---\n", cx));
+            }),
+    )
+    .separator()
+    .label("导出")
+    .item(PopupMenuItem::new("导出为 HTML...").on_click(move |_, _, cx| {
+        ent_exp_html.update(cx, |v, cx| v.export_html(cx));
+    }))
+    .item(PopupMenuItem::new("导出为 PDF...").on_click(move |_, _, cx| {
+        ent_exp_pdf.update(cx, |v, cx| v.export_pdf(cx));
+    }))
 }
 
 /// Winc table context-menu entries, using the same operation names as the
@@ -12261,7 +12753,29 @@ impl Render for LiveMarkdownView {
                             .child(vim_label),
                     )
                     .child(format!("行 {}, 列 {}", cursor.line + 1, cursor.col + 1))
-                    .child(format!("共 {stat_chars} 字 · {stat_lines} 行"))
+                    .child(
+                        div()
+                            .id("live-stats-chip")
+                            .debug_selector(|| "live-stats-chip".into())
+                            .cursor_pointer()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .when(self.stats_popover_open, |this| {
+                                this.bg(ui.accent.opacity(0.15)).text_color(ui.accent)
+                            })
+                            .hover(|this| this.bg(editor_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, window, cx| {
+                                    window.focus(&this.focus, cx);
+                                    this.stats_popover_open = !this.stats_popover_open;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!("共 {stat_chars} 字 · {stat_lines} 行")),
+                    )
                     .when_some(sel_chars, |this, n| {
                         this.child(
                             div()
@@ -13076,6 +13590,7 @@ impl Render for LiveMarkdownView {
                     .overflow_hidden()
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_col()
                             .w_full()
@@ -13083,17 +13598,22 @@ impl Render for LiveMarkdownView {
                             .pb_2()
                             .h_full()
                             .overflow_hidden()
-                            // 查找面板 / slash 菜单 / 状态条跟随阅读窄栏
-                            //（780px 居中）；正文行各自决定宽度，见下面的
+                            // 查找面板 / slash 菜单 / 状态条跟随自定义阅读窄栏
+                            //（默认 780px 居中）；正文行各自决定宽度，见下面的
                             // 「全宽」包装。文档级全宽时三者同样铺满。
                             .when_some(self.search_panel.clone(), |this, panel| {
+                                let rw = self.reading_width;
                                 this.child(if wide_doc {
-                                    wide_row(center_narrow(panel.into_any_element()))
+                                    wide_row(center_narrow(panel.into_any_element(), rw))
                                 } else {
-                                    center_narrow(panel.into_any_element())
+                                    center_narrow(panel.into_any_element(), rw)
                                 })
                             })
-                            .child(
+                            .child({
+                                let rw = self.reading_width;
+                                let menu_ent = cx.entity();
+                                let menu_ro = self.read_only;
+                                let menu_has_sel = self.buffer.selection().is_some();
                                 div()
                                     .relative()
                                     .w_full()
@@ -13124,13 +13644,11 @@ impl Render for LiveMarkdownView {
                                             // 手势按起始主导轴锁定，横滑不再纵向滚动。
                                             .restrict_scroll_to_axis()
                                             .track_scroll(&self.scroll)
-                                            // 每行一个包装：默认居中在 780px
-                                            // 阅读窄栏里，「全宽」块（`wide_rows`）
-                                            // 占满编辑器宽度。逐行包装而不是整列定宽，
-                                            // 是为了让宽表/大图真正撑开而不拉伸正文。
+                                            // 每行一个包装：默认居中在自定义阅读窄栏里，
+                                            // 「全宽」块（`wide_rows`）占满编辑器宽度。
                                             // 文档级全宽时**所有行**都走全宽包装。
                                             .children(row_els.into_iter().enumerate().map(
-                                                |(ix, el)| {
+                                                move |(ix, el)| {
                                                     let el = if let Some(active) =
                                                         focus_active_el_ix
                                                         && active != ix
@@ -13156,7 +13674,7 @@ impl Render for LiveMarkdownView {
                                                     } else if wide_doc || wide_rows.contains(&ix) {
                                                         wide_row(el)
                                                     } else {
-                                                        center_narrow(el)
+                                                        center_narrow(el, rw)
                                                     }
                                                 },
                                             )),
@@ -13183,12 +13701,147 @@ impl Render for LiveMarkdownView {
                                                 // 轨道点击会把「点行尾」吃掉。
                                                 false,
                                             )),
-                                    ),
-                            )
+                                    )
+                                    .context_menu("live-body-menu", move |menu, _window, _cx| {
+                                        body_context_menu(menu, menu_ent.clone(), menu_ro, menu_has_sel)
+                                    })
+                            })
+                            .when(self.stats_popover_open, |this| {
+                                let stats = export::compute_stats(&self.buffer.text());
+                                let pop = div()
+                                    .id("live-stats-popover")
+                                    .debug_selector(|| "live-stats-popover".into())
+                                    .absolute()
+                                    .bottom(px(36.))
+                                    .left(px(32.))
+                                    .w(px(268.))
+                                    .p(px(12.))
+                                    .rounded(px(10.))
+                                    .bg(ui.panel_background)
+                                    .border_1()
+                                    .border_color(ui.border_strong)
+                                    .shadow_md()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(ui.text)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .pb(px(4.))
+                                            .border_b_1()
+                                            .border_color(ui.border.opacity(0.5))
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child("文档统计"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(ui.text_muted)
+                                                    .child(format!("约 {} 分钟阅读", stats.reading_minutes)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .child(div().text_color(ui.text_muted).child("词数"))
+                                            .child(format!("{}", stats.words)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .child(div().text_color(ui.text_muted).child("字符（不含空白）"))
+                                            .child(format!("{}", stats.chars_without_spaces)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .child(div().text_color(ui.text_muted).child("字符（含空白）"))
+                                            .child(format!("{}", stats.chars_with_spaces)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .child(div().text_color(ui.text_muted).child("段落 / 行数"))
+                                            .child(format!("{} 段 · {} 行", stats.paragraphs, stats.lines)),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(6.))
+                                            .mt(px(2.))
+                                            .border_t_1()
+                                            .border_color(ui.border.opacity(0.5))
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("live-stats-export-html")
+                                                    .flex_1()
+                                                    .py(px(4.))
+                                                    .rounded(px(6.))
+                                                    .bg(editor_surface)
+                                                    .hover(|s| s.bg(editor_hover))
+                                                    .cursor_pointer()
+                                                    .text_center()
+                                                    .text_size(px(11.))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.stats_popover_open = false;
+                                                            this.export_html(cx);
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("导出 HTML"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("live-stats-export-pdf")
+                                                    .flex_1()
+                                                    .py(px(4.))
+                                                    .rounded(px(6.))
+                                                    .bg(editor_surface)
+                                                    .hover(|s| s.bg(editor_hover))
+                                                    .cursor_pointer()
+                                                    .text_center()
+                                                    .text_size(px(11.))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.stats_popover_open = false;
+                                                            this.export_pdf(cx);
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("导出 PDF"),
+                                            ),
+                                    );
+                                this.child(pop)
+                            })
                             .child(if wide_doc {
                                 wide_row(status.into_any_element())
                             } else {
-                                center_narrow(status.into_any_element())
+                                center_narrow(status.into_any_element(), self.reading_width)
                             }),
                     ),
             )
@@ -13198,20 +13851,24 @@ impl Render for LiveMarkdownView {
             .when_some(suggest_overlay, |this, bar| this.child(bar))
             .when_some(selection_toolbar, |this, bar| this.child(bar))
             .when_some(image_resize_preview, |this, el| this.child(el))
+            .when_some(self.render_lightbox_overlay(cx), |this, el| this.child(el))
     }
 }
 
-/// 把一行元素居中放进 780px 阅读窄栏（正文的默认版式）。
-///
-/// 与只读预览（`Markdown` 的 `max_w(px(780.))`）保持同一套宽度，两处渲染
-/// 切换时正文不会跳版。
-fn center_narrow(el: gpui::AnyElement) -> gpui::AnyElement {
+/// 把一行元素居中放进自定义阅读窄栏（默认 780px，可在设置中调整 560–1400px）。
+fn center_narrow(el: gpui::AnyElement, reading_width: f32) -> gpui::AnyElement {
     div()
         .w_full()
         .flex_shrink_0()
         .flex()
         .justify_center()
-        .child(div().w_full().max_w(px(780.)).px_8().child(el))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(reading_width.clamp(560.0, 1400.0)))
+                .px_8()
+                .child(el),
+        )
         .into_any_element()
 }
 

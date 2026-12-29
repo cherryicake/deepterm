@@ -994,6 +994,48 @@ impl SettingsWindow {
                 )
             });
 
+        let md_width_control = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(stepper_button(
+                        "md-reading-width-dec",
+                        "−",
+                        theme,
+                        is_dark,
+                        cx.listener(|this, _, _, cx| this.nudge_markdown_reading_width(-20.0, cx)),
+                    ))
+                    .child(div().w(px(68.0)).child(macos_input(
+                        &self.markdown_reading_width_input,
+                        window,
+                        cx,
+                        theme,
+                        is_dark,
+                    )))
+                    .child(stepper_button(
+                        "md-reading-width-inc",
+                        "+",
+                        theme,
+                        is_dark,
+                        cx.listener(|this, _, _, cx| this.nudge_markdown_reading_width(20.0, cx)),
+                    )),
+            )
+            .when(!self.markdown_reading_width_valid, |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(error_color)
+                        .child("范围须在 560 – 1400 之间"),
+                )
+            });
+
         let md_preview = div()
             .w_full()
             .px(px(14.0))
@@ -1039,6 +1081,12 @@ impl SettingsWindow {
                         "行高倍率",
                         Some("调节 Markdown 正文行间距（默认 1.55）"),
                         md_line_height_control,
+                        theme,
+                    ),
+                    settings_row(
+                        "阅读最大宽度 (px)",
+                        Some("窄栏居中阅读时的最大正文宽度（默认 780）"),
+                        md_width_control,
                         theme,
                     ),
                     md_preview,
@@ -1125,6 +1173,34 @@ impl SettingsWindow {
                                 });
                             },
                         ),
+                        theme,
+                    ),
+                    settings_row(
+                        "智能标点",
+                        Some("输入 -- 自动转为 —，输入 ... 自动转为 …（可撤销）"),
+                        macos_toggle(
+                            "md-smart-punct",
+                            md.smart_punctuation,
+                            theme,
+                            is_dark,
+                            |_, cx| {
+                                SettingsStore::update_user(cx, |c| {
+                                    c.markdown.smart_punctuation = !c.markdown.smart_punctuation;
+                                });
+                            },
+                        ),
+                        theme,
+                    ),
+                    settings_row(
+                        "图片保存目录",
+                        Some("留空为 <文件名>.assets，支持相对/绝对路径及 ${filename}"),
+                        div().w(px(210.0)).child(macos_input(
+                            &self.markdown_assets_dir_input,
+                            window,
+                            cx,
+                            theme,
+                            is_dark,
+                        )),
                         theme,
                     ),
                 ],

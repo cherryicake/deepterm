@@ -24,13 +24,29 @@ pub fn format_extension(format: gpui::ImageFormat) -> &'static str {
 
 /// Typora-style assets dir for a document: `<doc_dir>/<stem>.assets`.
 pub fn assets_dir(doc: &Path) -> PathBuf {
+    assets_dir_with_setting(doc, "")
+}
+
+/// Resolve the target image assets directory for `doc` using an optional custom
+/// directory setting (empty → `<stem>.assets`; supports `${filename}` expansion
+/// and relative or absolute paths).
+pub fn assets_dir_with_setting(doc: &Path, custom_dir: &str) -> PathBuf {
     let stem = doc
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("untitled");
-    doc.parent()
-        .unwrap_or(Path::new("."))
-        .join(format!("{stem}.assets"))
+    let parent = doc.parent().unwrap_or(Path::new("."));
+    let trimmed = custom_dir.trim();
+    if trimmed.is_empty() {
+        return parent.join(format!("{stem}.assets"));
+    }
+    let expanded = trimmed.replace("${filename}", stem);
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        parent.join(path)
+    }
 }
 
 /// Non-colliding file name inside `dir`: `prefix.ext`, `prefix-1.ext`, …

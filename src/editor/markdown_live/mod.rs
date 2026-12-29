@@ -14,6 +14,7 @@ pub mod block;
 pub mod buffer;
 pub mod element;
 pub mod emoji;
+pub mod export;
 pub mod format;
 pub mod highlight;
 pub mod html;
