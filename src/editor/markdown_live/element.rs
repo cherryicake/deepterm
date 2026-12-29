@@ -408,6 +408,39 @@ pub fn apply_selection(
 
 // ---- interactive line element ---------------------------------------------
 
+/// Markdown 视觉光标高度与行内纵向偏移（无字形度量时的回退）。
+///
+/// 阅读排版行高较松（如正文 1.75×），光标若直接铺满整行高会明显高出字形上下缘；
+/// 取 `1.20 × font_size`（不超过实际行高）并在行盒内垂直居中。
+pub(crate) fn visual_caret_metrics(font_size: Pixels, row_line_height: Pixels) -> (Pixels, Pixels) {
+    let caret_h = (font_size * 1.20).min(row_line_height);
+    let y_offset = ((row_line_height - caret_h) * 0.5).max(gpui::px(0.));
+    (caret_h, y_offset)
+}
+
+/// 基于 GPUI 实际排版基线计算视觉光标高度与行内 Y 偏移。
+///
+/// GPUI 绘制文字时把 `ascent + descent` 居中在 `line_height` 内：
+/// `baseline = (line_height - ascent - descent) / 2 + ascent`。
+/// 若光标仅按行盒几何居中，由于中文、大写字母与无下延小写的主体均位于基线之上，
+/// 视觉上会显得上短下长、整体下移。改按真实基线锚定（基线上 `1.00 × font_size`、
+/// 基线下 `0.20 × font_size`，总高 `1.20 × font_size` 并夹紧在行盒内），
+/// 使中英文上下留白视觉对称。
+pub(crate) fn baseline_caret_metrics(
+    font_size: Pixels,
+    row_line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+) -> (Pixels, Pixels) {
+    let caret_h = (font_size * 1.20).min(row_line_height);
+    let padding_top = (row_line_height - ascent - descent) * 0.5;
+    let baseline = padding_top + ascent;
+    let above = caret_h * (1.0 / 1.2);
+    let max_offset = (row_line_height - caret_h).max(gpui::px(0.));
+    let y_offset = (baseline - above).clamp(gpui::px(0.), max_offset);
+    (caret_h, y_offset)
+}
+
 /// One rendered source line: `StyledText` + hitbox + caret + mouse gestures.
 ///
 /// Created fresh every frame by [`LiveMarkdownView`](super::view::LiveMarkdownView);
@@ -431,6 +464,8 @@ pub struct LiveLine {
     pub caret_block_width: Pixels,
     pub caret_block_text: Option<ShapedLine>,
     pub line_height: Pixels,
+    /// 光标相对行盒顶部的垂直居中偏移（行高高于视觉光标高度时生效）。
+    pub caret_y_offset: Pixels,
     /// 闪烁不透明度（相位末尾淡出 / 淡入；1.0 = 实心）。
     pub caret_opacity: f32,
     /// 光标动画名义行高（**固定**，与行类型无关）。
@@ -471,6 +506,7 @@ impl LiveLine {
             caret_shape: CursorShape::Bar,
             caret_block_width: caret_width,
             caret_block_text: None,
+            caret_y_offset: gpui::px(0.),
             caret_opacity: 1.0,
             caret_metric_height: line_height,
             id: id.into(),
@@ -529,6 +565,12 @@ impl LiveLine {
     /// 动画名义行高（固定，与行类型无关；见字段说明）。
     pub fn with_caret_metric_height(mut self, height: Pixels) -> Self {
         self.caret_metric_height = height;
+        self
+    }
+
+    /// 光标在行盒内的垂直居中偏移（见 [`visual_caret_metrics`]）。
+    pub fn with_caret_y_offset(mut self, offset: Pixels) -> Self {
+        self.caret_y_offset = offset;
         self
     }
 }
@@ -667,6 +709,34 @@ impl Element for LiveLine {
                 // Empty text has no glyphs to resolve: caret sits at origin.
                 .or_else(|| (text_len == 0).then_some(bounds.origin));
             if let Some(pos) = pos {
+                let actual_line_h = layout.line_height();
+                let (caret_h, caret_y_offset, block_text_y_offset) = if let Some(line_layout) =
+                    layout.line_layout_for_index(vis.min(text_len))
+                {
+                    let u = &line_layout.unwrapped_layout;
+                    if u.ascent > gpui::px(0.)
+                        && u.font_size > gpui::px(0.)
+                        && actual_line_h > gpui::px(0.)
+                    {
+                        let (raw_h, raw_y) = baseline_caret_metrics(
+                            u.font_size,
+                            actual_line_h,
+                            u.ascent,
+                            u.descent,
+                        );
+                        let h = window.pixel_snap(raw_h);
+                        let y = window.pixel_snap(raw_y);
+                        // 块状光标反白字按行盒几何居中绘制，补回与视觉偏移的差值使基线与正文完全重合。
+                        let geom_y =
+                            window.pixel_snap(((actual_line_h - h) * 0.5).max(gpui::px(0.)));
+                        (h, y, geom_y - y)
+                    } else {
+                        (self.line_height, self.caret_y_offset, gpui::px(0.))
+                    }
+                } else {
+                    (self.line_height, self.caret_y_offset, gpui::px(0.))
+                };
+                let caret_pos = gpui::point(pos.x, pos.y + caret_y_offset);
                 let block_width = if matches!(self.caret_shape, CursorShape::Bar) {
                     self.caret_width
                 } else {
@@ -674,8 +744,8 @@ impl Element for LiveLine {
                 };
 
                 // ── 光标弹簧动画 ────────────────────────────────────────────
-                // 目标用屏幕坐标（`pos` 已折入 `bounds.origin`），滚动偏移
-                // 单独经 `scroll_offset` 交给动画器：它按变化量平移四角，
+                // 目标用屏幕坐标（`caret_pos` 已折入 `bounds.origin` 与行内基线偏移），
+                // 滚动偏移单独经 `scroll_offset` 交给动画器：它按变化量平移四角，
                 // 而 `destination` 同时也在变，两者相抵 → 滚动不算移动、
                 // 不产生动画，光标钉在内容上（与终端 / 代码编辑器同一模型）。
                 let scroll = prepaint.element_offset;
@@ -692,21 +762,27 @@ impl Element for LiveLine {
                     CursorShape::Underline => (2.0 / span_h.max(1.0)).clamp(0.0, 1.0),
                     _ => 1.0,
                 };
+                let viewport_origin = self.view.read(cx).content_viewport_bounds().origin;
                 let target = crate::components::cursor_animation::CursorTarget {
-                    destination: gpui::point(pos.x.as_f32(), pos.y.as_f32()),
-                    cell: (span_w, self.line_height.as_f32()),
-                    shape_span: (span_w, span_h),
+                    destination: gpui::point(caret_pos.x.as_f32(), caret_pos.y.as_f32()),
+                    cell: (span_w, caret_h.as_f32()),
+                    // Bar 形状同样跟随当前行视觉光标高（如标题更高、正文更紧凑），
+                    // 跨块移动时由弹簧平滑过渡高度，不触发瞬移（`metrics` 保持固定名义值）。
+                    shape_span: (span_w, caret_h.as_f32()),
                     scroll_offset: gpui::point(scroll.x.as_f32(), scroll.y.as_f32()),
                     shape,
                     cell_percentage,
-                    // 度量用固定名义值：真实行高随块类型变化，作为度量会
-                    // 让跨块移动被误判成布局变化而瞬移。
-                    metrics: (block_width, self.caret_metric_height),
-                    // 布局判据：markdown 每行是**独立元素**，`bounds` 随光标
-                    // 所在行移动——用它做判据会每帧判定「布局变化」而永远瞬移。
-                    // 这里只保留横向位置（窄栏居中时同一列内稳定），纵向交给
-                    // `metrics`（字号 / 主题变化会改它）。
-                    layout_origin: gpui::point(bounds.left(), gpui::px(0.0)),
+                    // 度量用固定名义值（光标线宽 + 名义光标高）：
+                    // 1) 真实行高随块类型变化；
+                    // 2) 非等宽字体下块状光标宽 `block_width` 随每个字符变化
+                    //    （如 `i` vs `W` vs 中文）。
+                    // 两者都不能放入 `metrics`，否则每次移到不同字符或跨块都会
+                    // 被动画器误判为「布局变化」而瞬移。
+                    metrics: (self.caret_width, self.caret_metric_height),
+                    // 布局判据用编辑区滚动视口原点（而非单行 `bounds.left()`）：
+                    // 列表、引用、代码块、表格列的左边界各不相同，用行左缘会导致
+                    // 跨块/跨列移动全部退化成瞬移。
+                    layout_origin: viewport_origin,
                 };
                 let now = cx.background_executor().now();
                 let reduce_motion = cx.reduce_motion();
@@ -721,13 +797,14 @@ impl Element for LiveLine {
                 }
 
                 let mut caret = CursorLayout::new(
-                    pos,
+                    caret_pos,
                     block_width,
-                    self.line_height,
+                    caret_h,
                     self.caret_color,
                     self.caret_shape,
                     self.caret_block_text.clone(),
-                );
+                )
+                .with_block_text_y_offset(block_text_y_offset);
                 if let Some(quad) = quad {
                     caret = caret.with_quad(quad);
                 }
@@ -842,6 +919,36 @@ mod tests {
         // Empty range → untouched.
         let runs = vec![mk(4)];
         assert_eq!(apply_selection(runs, 4, Some((2, 2)), sel).len(), 1);
+    }
+
+    #[test]
+    fn visual_caret_metrics_centers_within_loose_line_height() {
+        // 15px 正文配 1.75× 行高（26.25px）：视觉光标高 18.0px，几何回退居中偏移 4.125px。
+        let (h, geom_y_off) = visual_caret_metrics(gpui::px(15.0), gpui::px(26.25));
+        assert!((f32::from(h) - 18.0).abs() < 0.01, "caret_h={h:?}");
+        assert!(
+            (f32::from(geom_y_off) - 4.125).abs() < 0.01,
+            "geom_y_off={geom_y_off:?}"
+        );
+
+        // 紧凑行高低于 1.20× 字号时夹紧到行高，偏移为 0。
+        let (h, tight_y_off) = visual_caret_metrics(gpui::px(16.0), gpui::px(18.0));
+        assert!((f32::from(h) - 18.0).abs() < 0.01, "caret_h={h:?}");
+        assert!(
+            (f32::from(tight_y_off) - 0.0).abs() < 0.01,
+            "tight_y_off={tight_y_off:?}"
+        );
+
+        // 基线锚定（PingFang SC 15px：ascent=15.9, descent=5.1, line_h=26.25）：
+        // baseline = 2.625 + 15.9 = 18.525，光标 [3.525, 21.525]，比几何居中更高、上下更平衡。
+        let (bh, by) =
+            baseline_caret_metrics(gpui::px(15.0), gpui::px(26.25), gpui::px(15.9), gpui::px(5.1));
+        assert!((f32::from(bh) - 18.0).abs() < 0.01, "baseline caret_h={bh:?}");
+        assert!((f32::from(by) - 3.525).abs() < 0.01, "baseline y_off={by:?}");
+        assert!(
+            by < geom_y_off,
+            "baseline-anchored caret should sit higher than geometric center"
+        );
     }
 
     /// 单元格可见文本（走 live 的 `plan_cell`，与非活动格渲染同源）。

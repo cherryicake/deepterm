@@ -952,6 +952,48 @@ impl SettingsWindow {
                 )
             });
 
+        let md_line_height_control = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(stepper_button(
+                        "md-line-height-dec",
+                        "−",
+                        theme,
+                        is_dark,
+                        cx.listener(|this, _, _, cx| this.nudge_markdown_line_height(-0.05, cx)),
+                    ))
+                    .child(div().w(px(62.0)).child(macos_input(
+                        &self.markdown_line_height_input,
+                        window,
+                        cx,
+                        theme,
+                        is_dark,
+                    )))
+                    .child(stepper_button(
+                        "md-line-height-inc",
+                        "+",
+                        theme,
+                        is_dark,
+                        cx.listener(|this, _, _, cx| this.nudge_markdown_line_height(0.05, cx)),
+                    )),
+            )
+            .when(!self.markdown_line_height_valid, |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(error_color)
+                        .child("范围须在 1.0 – 3.0 之间"),
+                )
+            });
+
         let md_preview = div()
             .w_full()
             .px(px(14.0))
@@ -968,8 +1010,11 @@ impl SettingsWindow {
                     })
                     .font_weight(gpui::FontWeight(font.markdown_font_weight))
                     .text_size(px(font.markdown_font_size.clamp(10.0, 28.0)))
+                    .line_height(gpui::relative(font.markdown_line_height.clamp(1.0, 3.0)))
                     .text_color(theme.text)
-                    .child("DeepTerm Markdown 实时排版预览 · The quick brown fox jumps over 0123456789"),
+                    .child(
+                        "DeepTerm Markdown 实时排版预览 · The quick brown fox jumps over 0123456789\n第二行用于直观预览行高倍率与段落呼吸感。",
+                    ),
             )
             .into_any_element();
 
@@ -990,6 +1035,12 @@ impl SettingsWindow {
                         theme,
                     ),
                     settings_row("字体大小 (px)", None, md_size_control, theme),
+                    settings_row(
+                        "行高倍率",
+                        Some("调节 Markdown 正文行间距（默认 1.55）"),
+                        md_line_height_control,
+                        theme,
+                    ),
                     md_preview,
                 ],
                 theme,
@@ -1210,13 +1261,14 @@ impl SettingsWindow {
                         .child(settings_row(
                             "Markdown",
                             Some(&format!(
-                                "{} · {}px · 字重 {}",
+                                "{} · {}px · 行高 {:.2} · 字重 {}",
                                 if font.markdown_font_family.is_empty() {
                                     "系统默认"
                                 } else {
                                     font.markdown_font_family.as_str()
                                 },
                                 font.markdown_font_size,
+                                font.markdown_line_height,
                                 font.markdown_font_weight as u32
                             )),
                             gpui::svg()

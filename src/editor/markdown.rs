@@ -89,17 +89,25 @@ impl MarkdownStyle {
         let is_dark = theme.appearance.is_dark();
 
         // Typora / Notion 阅读体验：正文默认使用系统无衬线栈（非等宽）、
-        // 15px / 400 字重 / 1.75 行高，并支持通过 FontState 自定义字体族、字号与字重。
-        let (md_family, md_size, md_weight) = cx
+        // 15px / 400 字重 / 1.55 行高，并支持通过 FontState 自定义字体族、字号、行高与字重。
+        let (md_family, md_size, md_line_height, md_weight) = cx
             .try_global::<crate::settings::FontState>()
             .map(|font_state| {
                 (
                     font_state.settings.markdown_font_family.clone(),
                     font_state.settings.markdown_font_size,
+                    font_state.settings.markdown_line_height.clamp(1.0, 3.0),
                     font_state.settings.markdown_font_weight,
                 )
             })
-            .unwrap_or_else(|| (String::new(), 15.0, 400.0));
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    crate::settings::default_markdown_font_size(),
+                    crate::settings::default_markdown_line_height(),
+                    crate::settings::default_markdown_font_weight(),
+                )
+            });
 
         let mut base_text_style = window.text_style();
         base_text_style.refine(&TextStyleRefinement {
@@ -107,7 +115,7 @@ impl MarkdownStyle {
             font_family: (!md_family.is_empty()).then(|| SharedString::from(md_family)),
             font_size: Some(px(md_size).into()),
             font_weight: Some(gpui::FontWeight(md_weight)),
-            line_height: Some(rems(1.75).into()),
+            line_height: Some(gpui::DefiniteLength::Fraction(md_line_height)),
             white_space: Some(WhiteSpace::Normal),
             ..Default::default()
         });
@@ -175,10 +183,12 @@ impl MarkdownStyle {
         };
 
         // 标题层级：逐级缩小，H1-H4 加粗，H5-H6 600，H1/H2 带分割线（行高 > 字号，避免重叠）
+        // 按正文字号等比缩放（默认 15px 时与原 rems 值像素等价）。
+        let heading_scale = md_size / 15.0;
         let heading = |size: f32, weight: gpui::FontWeight, height: f32| TextStyleRefinement {
-            font_size: Some(rems(size).into()),
+            font_size: Some(px(size * 16.0 * heading_scale).into()),
             font_weight: Some(weight),
-            line_height: Some(rems(height).into()),
+            line_height: Some(px(height * 16.0 * heading_scale).into()),
             ..Default::default()
         };
         let mut h6 = heading(0.85, gpui::FontWeight(600.), 1.55);
@@ -194,9 +204,8 @@ impl MarkdownStyle {
 
         // 引用边框：左重边框
         let block_quote_border_color = ui.border.opacity(if is_dark { 0.9 } else { 0.65 });
-        // 阅读版式：宽松。与原先硬编码的 `my_3()`（12px）一致；
-        // 行高用 `Fraction(1.75)` = 1.75 倍字号（不是固定 28px）。
-        let paragraph_line_height = gpui::DefiniteLength::Fraction(1.75);
+        // 阅读版式行高：跟随 `FontState.markdown_line_height`（默认 1.55×）。
+        let paragraph_line_height = gpui::DefiniteLength::Fraction(md_line_height);
         let paragraph_line_height_px =
             paragraph_line_height.to_pixels(base_font_size_px.into(), window.rem_size());
         Self {
@@ -934,8 +943,8 @@ mod list_marker_tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
 
-        // 阅读版式：15px 字号 × 1.75 行高。
-        let expected_line = px(26.25);
+        // 阅读版式：15px 字号 × 默认行高（1.55）。
+        let expected_line = px(15. * crate::settings::default_markdown_line_height());
 
         let bullet = cx
             .debug_bounds("md-list-bullet")
@@ -991,5 +1000,54 @@ mod rule_metrics_tests {
         assert_eq!(MarkdownStyle::rule_spacing(15.0), 22.5);
         // 极小学号也至少 1px，不会消失。
         assert_eq!(MarkdownStyle::rule_thickness(1.0), 1.0);
+    }
+
+    #[gpui::test]
+    fn themed_style_scales_with_markdown_font_settings(cx: &mut gpui::TestAppContext) {
+        struct Probe(Option<MarkdownStyle>);
+        impl gpui::Render for Probe {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                self.0 = Some(MarkdownStyle::themed(window, cx));
+                gpui::div()
+            }
+        }
+
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+            let font_state = cx.global_mut::<crate::settings::FontState>();
+            font_state.settings.markdown_font_family = "Georgia".to_string();
+            font_state.settings.markdown_font_size = 20.0;
+            font_state.settings.markdown_line_height = 1.4;
+            font_state.settings.markdown_font_weight = 500.0;
+        });
+
+        let (probe, vc) = cx.add_window_view(|_, _| Probe(None));
+        vc.refresh().unwrap();
+        vc.run_until_parked();
+
+        let style = probe
+            .read_with(vc, |p, _| p.0.clone())
+            .expect("应已渲染并采集样式");
+        assert_eq!(style.base_text_style.font_family.as_ref(), "Georgia");
+        assert_eq!(style.base_text_style.font_weight, gpui::FontWeight(500.0));
+        assert!((f32::from(style.base_font_size_px) - 20.0).abs() < 0.01);
+        assert!(
+            (f32::from(style.paragraph_line_height_px) - 28.0).abs() < 0.01,
+            "20px × 1.4 应为 28px，实际 {:?}",
+            style.paragraph_line_height_px
+        );
+        let h1 = style.heading_level_styles[0]
+            .as_ref()
+            .expect("H1 样式应存在");
+        let h1_size = h1.font_size.expect("H1 字号应存在").to_pixels(gpui::px(16.0));
+        assert!(
+            (f32::from(h1_size) - 40.0).abs() < 0.1,
+            "20px 正文下 H1 应按 20/15 等比缩放到 40px，实际 {h1_size:?}"
+        );
     }
 }

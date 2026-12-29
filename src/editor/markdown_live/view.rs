@@ -39,7 +39,7 @@ use crate::editor::markdown_live::block::{
 use crate::editor::markdown_live::buffer::LiveBuffer;
 use crate::editor::markdown_live::element::{
     LiveColors, LiveLine, apply_find_marks, apply_selection, apply_task_done, row_base_style,
-    runs_for_row,
+    runs_for_row, visual_caret_metrics,
 };
 use crate::editor::markdown_live::format::{insert_link, toggle_wrap};
 use crate::editor::markdown_live::emoji;
@@ -307,10 +307,16 @@ pub struct LiveMarkdownView {
     slash_suppress: Option<String>,
     /// Slash 最近使用（最多 3 项，内存会话内有效；空查询时排在最前）。
     slash_recent: Vec<usize>,
+    /// Slash 浮层上次渲染的签名 `(text_version, cursor_line)`：变化时补一帧，
+    /// 让弹窗坐标基于最新一帧的 `row_layouts` 计算。
+    slash_menu_seen: Option<(u64, usize)>,
+    slash_scroll: ScrollHandle,
     /// 链接/图片/锚点路径补全：选中项、Esc 抑制键与查询依据（变化才重置选中）。
     suggest_index: usize,
     suggest_suppress: Option<String>,
     suggest_basis: Option<(usize, usize, String, suggest::SuggestMode)>,
+    suggest_menu_seen: Option<(u64, usize)>,
+    suggest_scroll: ScrollHandle,
     /// 代码编辑器同款 `SearchPanel`（`Cmd+F` 懒建）：匹配引擎、面板 UI、
     /// 跳转与替换逻辑全部复用，不再自实现（`SearchTarget` 桥接行列缓冲）。
     search_panel: Option<Entity<SearchPanel<LiveMarkdownView>>>,
@@ -498,9 +504,13 @@ impl LiveMarkdownView {
             slash_index: 0,
             slash_suppress: None,
             slash_recent: Vec::new(),
+            slash_menu_seen: None,
+            slash_scroll: ScrollHandle::new(),
             suggest_index: 0,
             suggest_suppress: None,
             suggest_basis: None,
+            suggest_menu_seen: None,
+            suggest_scroll: ScrollHandle::new(),
             search_panel: None,
             search_sync_version: None,
             _subscriptions,
@@ -615,9 +625,11 @@ impl LiveMarkdownView {
         self.code_lang_menu_position = None;
         self.code_lang_menu_subscription = None;
         self.selection_toolbar_seen = None;
+        self.slash_menu_seen = None;
         self.suggest_index = 0;
         self.suggest_suppress = None;
         self.suggest_basis = None;
+        self.suggest_menu_seen = None;
         self.image_resize = None;
         // 按块首行记账的 UI 状态只对**上一份文档**有意义：新文本在同一个行号
         // 上可能是另一个块，留着旧状态会把它错误地撑成全宽/缩放。收帧裁剪挡不住
@@ -3196,11 +3208,29 @@ impl LiveMarkdownView {
     /// operation name shared by both surfaces).
     fn run_table_tool(&mut self, op: &str, cx: &mut Context<Self>) {
         use crate::editor::markdown_live::table_ops as t;
-        if op == "delete" {
-            self.run_table_op(cx, t::delete_table);
-            return;
+        match op {
+            "delete" => {
+                self.run_table_op(cx, t::delete_table);
+            }
+            "move-row-up" => {
+                self.run_table_op(cx, |m| t::move_row(m, true));
+            }
+            "move-row-down" => {
+                self.run_table_op(cx, |m| t::move_row(m, false));
+            }
+            "move-col-left" => {
+                self.run_table_op(cx, |m| t::move_column(m, true));
+            }
+            "move-col-right" => {
+                self.run_table_op(cx, |m| t::move_column(m, false));
+            }
+            "prettify" => {
+                self.run_table_op(cx, t::prettify_table);
+            }
+            _ => {
+                self.run_table_op(cx, |m| t::apply_table_tool(m, op));
+            }
         }
-        self.run_table_op(cx, |m| t::apply_table_tool(m, op));
     }
 
     /// 跑一个表格结构操作（纯函数）+ 事务收尾。返回是否真的改了东西。
@@ -4074,11 +4104,13 @@ impl LiveMarkdownView {
             match key {
                 "up" => {
                     self.slash_index = (self.slash_index + items.len() - 1) % items.len();
+                    self.slash_scroll.scroll_to_item(self.slash_index);
                     self.after_move(cx);
                     return;
                 }
                 "down" => {
                     self.slash_index = (self.slash_index + 1) % items.len();
+                    self.slash_scroll.scroll_to_item(self.slash_index);
                     self.after_move(cx);
                     return;
                 }
@@ -4109,11 +4141,13 @@ impl LiveMarkdownView {
             match key {
                 "up" => {
                     self.suggest_index = (self.suggest_index + items.len() - 1) % items.len();
+                    self.suggest_scroll.scroll_to_item(self.suggest_index);
                     self.after_move(cx);
                     return;
                 }
                 "down" => {
                     self.suggest_index = (self.suggest_index + 1) % items.len();
+                    self.suggest_scroll.scroll_to_item(self.suggest_index);
                     self.after_move(cx);
                     return;
                 }
@@ -6386,6 +6420,9 @@ fn style_fingerprint(style: &MarkdownStyle, is_dark: bool) -> u64 {
     f32::from(b.font_size.to_pixels(px(16.)))
         .to_bits()
         .hash(&mut h);
+    f32::from(style.paragraph_line_height_px)
+        .to_bits()
+        .hash(&mut h);
     // The code-block mono style feeds `row_base_style` for code runs.
     style.inline_code.font_family.hash(&mut h);
     if let Some(fs) = &style.inline_code.font_size {
@@ -6611,9 +6648,15 @@ fn table_menu_body(menu: PopupMenu, ent: Entity<LiveMarkdownView>) -> PopupMenu 
         .item(mk("在左侧插入列", "column-left"))
         .item(mk("在右侧插入列", "column"))
         .separator()
+        .item(mk("上移行", "move-row-up"))
+        .item(mk("下移行", "move-row-down"))
+        .item(mk("左移列", "move-col-left"))
+        .item(mk("右移列", "move-col-right"))
+        .separator()
         .item(mk("左对齐", "left"))
         .item(mk("居中", "center"))
         .item(mk("右对齐", "right"))
+        .item(mk("格式化表格", "prettify"))
         .separator()
         .item(mk("删除行", "delete-row"))
         .item(mk("删除列", "delete-column"))
@@ -7817,9 +7860,9 @@ impl EntityInputHandler for LiveMarkdownView {
 struct RowPaint {
     runs: Vec<TextRun>,
     caret_vis: Option<usize>,
-    /// Caret height matching this row's real line height (C4: was
-    /// hardcoded per kind and drifted from the rendered metrics).
+    /// Visual caret height for this row (tight to glyphs, centered in line box).
     caret_h: Pixels,
+    caret_y_offset: Pixels,
     caret_block_width: Pixels,
     caret_block_text: Option<ShapedLine>,
 }
@@ -9089,6 +9132,116 @@ impl Render for LiveMarkdownView {
             }
         });
 
+        // Slash `/` 语法块补全浮层位置：锚定在 `/` 所在行的字符起点下方
+        // （接近视口底部时自动翻转到上方），使用上一帧 `row_layouts` 的窗口坐标；
+        // 首次输入 `/`（如空行变非空行）时补一帧，确保坐标基于最新排版。
+        let active_slash = if focused && !self.read_only {
+            self.slash_menu()
+        } else {
+            None
+        };
+        let slash_key = active_slash
+            .as_ref()
+            .map(|_| (self.buffer.text_version(), cursor.line));
+        if self.slash_menu_seen != slash_key {
+            self.slash_menu_seen = slash_key;
+            if slash_key.is_some() {
+                let view_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(view_id));
+            }
+        }
+        let slash_menu_pos = active_slash.as_ref().and_then(|(_, items)| {
+            let info = self.row_layouts.get(&cursor.line)?;
+            let text = self.buffer.line(cursor.line)?;
+            let slash_byte = text.find('/').unwrap_or(0);
+            let vis = if self.planned_version == self.buffer.text_version() {
+                self.planned
+                    .iter()
+                    .find(|r| r.line == cursor.line)
+                    .map(|row| vis_for_src(&row.plan.segs, slash_byte))
+                    .unwrap_or(slash_byte)
+                    .min(info.text_len)
+            } else {
+                slash_byte.min(info.text_len)
+            };
+            let p = info
+                .layout
+                .position_for_index(vis)
+                .or_else(|| info.layout.position_for_index(0))?;
+            let line_h = f32::from(info.layout.line_height()).max(1.0);
+            let vp = self.scroll.bounds();
+            if f32::from(p.y) + line_h < f32::from(vp.top())
+                || f32::from(p.y) > f32::from(vp.bottom())
+            {
+                return None;
+            }
+            let below_y = f32::from(p.y) + line_h + 4.0;
+            let above_y = f32::from(p.y) - 4.0;
+            let est_h = (items.len() as f32 * 28.0 + 10.0).min(300.0);
+            let space_below = f32::from(vp.bottom()) - below_y;
+            let space_above = above_y - f32::from(vp.top());
+            if space_below >= est_h || space_below >= space_above {
+                Some((gpui::point(p.x, px(below_y)), gpui::Anchor::TopLeft))
+            } else {
+                Some((gpui::point(p.x, px(above_y)), gpui::Anchor::BottomLeft))
+            }
+        });
+
+        // 链接/图片/锚点路径补全浮层位置：与 Slash 浮层一致，锚定在触发区间起点
+        // （`(` 或 `#` 后）下方 4px，贴近视口底部时自动翻转到上方。
+        let active_suggest = if focused && !self.read_only {
+            self.suggest_menu()
+        } else {
+            None
+        };
+        let suggest_key = active_suggest
+            .as_ref()
+            .map(|_| (self.buffer.text_version(), cursor.line));
+        if self.suggest_menu_seen != suggest_key {
+            self.suggest_menu_seen = suggest_key;
+            if suggest_key.is_some() {
+                let view_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(view_id));
+            }
+        }
+        let suggest_menu_pos = active_suggest.as_ref().and_then(|(ctx, items)| {
+            let info = self.row_layouts.get(&cursor.line)?;
+            let text = self.buffer.line(cursor.line)?;
+            let chars = text.chars().count();
+            let anchor_byte = byte_for_col(text, ctx.start.min(chars));
+            let vis = if self.planned_version == self.buffer.text_version() {
+                self.planned
+                    .iter()
+                    .find(|r| r.line == cursor.line)
+                    .map(|row| vis_for_src(&row.plan.segs, anchor_byte))
+                    .unwrap_or(anchor_byte)
+                    .min(info.text_len)
+            } else {
+                anchor_byte.min(info.text_len)
+            };
+            let p = info
+                .layout
+                .position_for_index(vis)
+                .or_else(|| info.layout.position_for_index(0))?;
+            let line_h = f32::from(info.layout.line_height()).max(1.0);
+            let vp = self.scroll.bounds();
+            if f32::from(p.y) + line_h < f32::from(vp.top())
+                || f32::from(p.y) > f32::from(vp.bottom())
+            {
+                return None;
+            }
+            let below_y = f32::from(p.y) + line_h + 4.0;
+            let above_y = f32::from(p.y) - 4.0;
+            let est_h = (items.len() as f32 * 28.0 + 10.0).min(280.0);
+            let space_below = f32::from(vp.bottom()) - below_y;
+            let space_above = above_y - f32::from(vp.top());
+            if space_below >= est_h || space_below >= space_above {
+                Some((gpui::point(p.x, px(below_y)), gpui::Anchor::TopLeft))
+            } else {
+                Some((gpui::point(p.x, px(above_y)), gpui::Anchor::BottomLeft))
+            }
+        });
+
         // 光标所在表格是否离内容视口顶部太近：工具栏浮在表格上方（top:-30）
         // 会被滚动视口裁剪/点不到，此时改为叠在表格上沿内侧（top:2），
         // 两种位置都不改变表格的文档流布局（Winc 同样的「上方放不下就贴边
@@ -9120,6 +9273,9 @@ impl Render for LiveMarkdownView {
         if self.hl_style_key != hl_key {
             self.hl_style_key = hl_key;
             self.hl.clear();
+            self.group_heights.clear();
+            self.prefix_dirty = true;
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
 
         // Blink management (Zed BlinkManager parity): enable on focus+active,
@@ -9144,18 +9300,15 @@ impl Render for LiveMarkdownView {
             let view_id = cx.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(view_id));
         }
-        // 光标动画的**名义**度量：一律用基础正文行高，与行类型无关。
+        // 光标动画的**名义**度量：一律用基础正文视觉光标高，与行类型无关。
         // 标题/代码/表格行的真实行高各不相同，若把本行实际行高当动画度量，
         // 跨块移动会被误判成「布局变化」而瞬移（动画退化成跳变）。
         let base_font_size = style.base_text_style.font_size.to_pixels(window.rem_size());
-        let caret_metric_height = {
-            window.pixel_snap(
-                style
-                    .base_text_style
-                    .line_height
-                    .to_pixels(base_font_size.into(), window.rem_size()),
-            )
-        };
+        let body_line_height = window.pixel_snap(style.paragraph_line_height_px);
+        let (base_caret_h, base_caret_y_offset) =
+            visual_caret_metrics(base_font_size, body_line_height);
+        let caret_metric_height = window.pixel_snap(base_caret_h);
+        let base_caret_y_offset = window.pixel_snap(base_caret_y_offset);
         // 文档级宽度：本帧全宽（所有行脱离 780px 窄栏）。逐块「全宽」按钮在
         // 此状态下隐藏（见 mermaid 卡片 / 表格工具栏）。
         let wide_doc = self.wide_doc;
@@ -9372,14 +9525,17 @@ impl Render for LiveMarkdownView {
             } else {
                 None
             };
-            // Caret height = this row's real rendered line height (base
-            // style × line-height multiplier), not a hardcoded per-kind
-            // value (C4).
+            // Visual caret height = tight to this row's glyphs (1.25× font
+            // size, clamped to line height) and vertically centered in the
+            // row's rendered line box.
             let font_size = base.font_size.to_pixels(window.rem_size());
-            let caret_h = window.pixel_snap(
+            let row_line_h = window.pixel_snap(
                 base.line_height
                     .to_pixels(font_size.into(), window.rem_size()),
             );
+            let (raw_caret_h, raw_caret_y_offset) = visual_caret_metrics(font_size, row_line_h);
+            let caret_h = window.pixel_snap(raw_caret_h);
+            let caret_y_offset = window.pixel_snap(raw_caret_y_offset);
             let (caret_block_width, caret_block_text) = if caret_vis.is_some() {
                 let src_line = self.buffer.line(row.line).unwrap_or("");
                 let ch = src_line.chars().nth(cursor.col);
@@ -9394,6 +9550,7 @@ impl Render for LiveMarkdownView {
                     runs,
                     caret_vis,
                     caret_h,
+                    caret_y_offset,
                     caret_block_width,
                     caret_block_text,
                 },
@@ -9451,6 +9608,7 @@ impl Render for LiveMarkdownView {
             .with_caret_block(paint.caret_block_width, paint.caret_block_text.take())
             .with_caret_opacity(caret_opacity)
             .with_caret_metric_height(caret_metric_height)
+            .with_caret_y_offset(paint.caret_y_offset)
         };
 
         if virtualized && v_top_px > 0.0 {
@@ -9533,11 +9691,15 @@ impl Render for LiveMarkdownView {
                             // the cursor here. The cursor line also paints the
                             // caret inside an (empty) LiveLine.
                             let line = row.line;
+                            // 空行收紧到约 0.65× 正文行高（不小于视觉光标高），配合段落
+                            // `my_1` 使标准 `\n\n` 分段总间距落在 ~24px 左右而非 50px。
+                            let blank_h = window
+                                .pixel_snap((body_line_height * 0.65).max(caret_metric_height));
                             let blank = div()
                                 .id(("live-blank", line))
                                 .debug_selector(|| "live-blank-row".into())
                                 .w_full()
-                                .h(px(26.))
+                                .h(blank_h)
                                 // The scroll column is a fixed-height flex
                                 // container: without shrink-0 a blank row's
                                 // fixed 26px collapses to 0 on any doc taller
@@ -9618,11 +9780,11 @@ impl Render for LiveMarkdownView {
                         RowKind::Heading(level) => {
                             let level = *level;
                             let mut head = match level {
-                                1 => div().mt_8().mb_4().pb_2(),
-                                2 => div().mt_7().mb_3().pb_2(),
-                                3 => div().mt_6().mb_3(),
-                                4 => div().mt_6().mb_2(),
-                                _ => div().mt_4().mb_2(),
+                                1 => div().mt_7().mb_2().pb_2(),
+                                2 => div().mt_6().mb_2().pb_2(),
+                                3 => div().mt_5().mb_1(),
+                                4 => div().mt_4().mb_1(),
+                                _ => div().mt_3().mb_1(),
                             };
                             if is_first {
                                 head = head.mt_0();
@@ -9817,7 +9979,7 @@ impl Render for LiveMarkdownView {
                                     div()
                                         .id(("live-task", line))
                                         .w(px(22.))
-                                        .h(caret_metric_height)
+                                        .h(body_line_height)
                                         .flex()
                                         .items_center()
                                         .flex_shrink_0()
@@ -9837,14 +9999,16 @@ impl Render for LiveMarkdownView {
                                         .flex()
                                         .justify_end()
                                         .flex_shrink_0()
-                                        .text_size(px(14.))
+                                        .text_size(px(
+                                            (f32::from(base_font_size) * (14.0 / 15.0)).max(10.0),
+                                        ))
                                         .font_weight(gpui::FontWeight(500.))
                                         .pr(px(4.))
                                         .child(format!("{n}."))
                                         .text_color(ui.text_muted)
                                         .into_any_element()
                                 }
-                                _ => list_bullet(caret_metric_height, base_font_size, ui.accent)
+                                _ => list_bullet(body_line_height, base_font_size, ui.accent)
                                     .into_any_element(),
                             };
                             let mut item = div()
@@ -9854,8 +10018,8 @@ impl Render for LiveMarkdownView {
                                 .items_start()
                                 .gap_1()
                                 .w_full()
-                                .mb_2()
-                                .line_height(rems(1.75))
+                                .mb_1()
+                                .line_height(style.paragraph_line_height_value())
                                 .pl(indent);
                             if is_first {
                                 item = item.mt_2();
@@ -9942,7 +10106,7 @@ impl Render for LiveMarkdownView {
                                     .flex()
                                     .justify_center()
                                     .my_2()
-                                    .line_height(rems(1.75))
+                                    .line_height(style.paragraph_line_height_value())
                                     .child(live_line(pi, &mut paints, &entity, &colors))
                                     .into_any_element()
                             } else {
@@ -10894,7 +11058,7 @@ impl Render for LiveMarkdownView {
                                 .flex()
                                 .flex_col()
                                 .mt_2()
-                                .text_size(px(15.))
+                                .text_size(style.base_font_size_px)
                                 .line_height(style.paragraph_line_height_value())
                                 .text_color(colors.text)
                                 .child(content)
@@ -10942,7 +11106,7 @@ impl Render for LiveMarkdownView {
                             .flex()
                             .flex_col()
                             .my_3()
-                            .text_size(px(15.))
+                            .text_size(style.base_font_size_px)
                             .line_height(style.paragraph_line_height_value())
                             .text_color(colors.text)
                             .on_mouse_down(
@@ -11290,8 +11454,8 @@ impl Render for LiveMarkdownView {
                     let mut d = div()
                         .w_full()
                         .flex_shrink_0()
-                        .my_3()
-                        .line_height(rems(1.75))
+                        .my_1()
+                        .line_height(style.paragraph_line_height_value())
                         .debug_selector(|| "live-para".into());
                     if is_first {
                         d = d.mt_0();
@@ -11535,6 +11699,10 @@ impl Render for LiveMarkdownView {
                     let metrics = TableMetrics::from_base(base_font);
                     let table_font_px = px(metrics.font);
                     let table_line_h = window.pixel_snap(px(metrics.line_h));
+                    let (raw_table_caret_h, raw_table_caret_y) =
+                        visual_caret_metrics(table_font_px, table_line_h);
+                    let table_caret_h = window.pixel_snap(raw_table_caret_h);
+                    let table_caret_y_offset = window.pixel_snap(raw_table_caret_y);
                     let table_refs = self.planned_refs.clone();
                     let mut min_widths = vec![metrics.padding_x(); col_count];
                     let mut max_widths = vec![metrics.padding_x(); col_count];
@@ -11619,7 +11787,7 @@ impl Render for LiveMarkdownView {
                                     ch,
                                     &base,
                                     table_font_px,
-                                    table_line_h,
+                                    table_caret_h,
                                     window,
                                     cx,
                                 )
@@ -11748,7 +11916,12 @@ impl Render for LiveMarkdownView {
                                 cell_div = cell_div
                                     .debug_selector(move || format!("live-table-cell-{di}-{col}"));
                             }
-                            let cell_line_h = if cell.active { table_line_h } else { px(0.0) };
+                            let cell_caret_h = if cell.active { table_caret_h } else { px(0.0) };
+                            let cell_caret_y = if cell.active {
+                                table_caret_y_offset
+                            } else {
+                                px(0.0)
+                            };
                             let live = LiveLine::new(
                                 SharedString::from(format!("live-table-cell-{row_line}-{col}")),
                                 cell.plan.visible.clone(),
@@ -11759,12 +11932,13 @@ impl Render for LiveMarkdownView {
                                 cell.caret_vis,
                                 colors.caret,
                                 CURSOR_WIDTH,
-                                cell_line_h,
+                                cell_caret_h,
                             )
                             .with_cell_segs(cell.plan.segs.clone(), cell.content.clone())
                             .with_caret_shape(cursor_shape)
                             .with_caret_opacity(caret_opacity)
                             .with_caret_metric_height(caret_metric_height)
+                            .with_caret_y_offset(cell_caret_y)
                             .with_cell_key(row_line, col);
                             let live = if cell.active {
                                 live.with_caret_block(cell.caret_block_width, cell.caret_block_text)
@@ -11968,6 +12142,7 @@ impl Render for LiveMarkdownView {
                             .with_caret_shape(cursor_shape)
                             .with_caret_opacity(caret_opacity)
                             .with_caret_metric_height(caret_metric_height)
+                            .with_caret_y_offset(base_caret_y_offset)
                             .with_caret_block(empty_block_width, empty_block_text),
                         )
                         .into_any_element(),
@@ -12317,38 +12492,41 @@ impl Render for LiveMarkdownView {
 
         // Find bar (Typora Cmd+F parity): query + count + prev/next/close,
         // option chips, collapsible replace row. Fixed above the content.
-        // Slash `/` menu (Typora/Notion parity): an in-flow bar above the
-        // status strip listing the filtered block commands. It derives from
-        // the buffer every frame, so no open/close state is stored.
-        let slash_bar: Option<gpui::AnyElement> =
-            self.slash_menu().filter(|_| focused).map(|(query, items)| {
+        // Slash `/` 语法块补全浮层（Notion/Typora 风格）：跟随光标所在行的 `/` 坐标
+        // 悬浮在下方（贴近底部时自动翻转到上方），可上下键滚动切换，不挤占文档流。
+        let slash_overlay: Option<gpui::AnyElement> = active_slash.zip(slash_menu_pos).map(
+            |((_query, items), (position, anchor))| {
                 let sel = self.slash_index.min(items.len() - 1);
-                let grid = query.is_empty();
                 let mut bar = div()
                     .id("live-slash-bar")
                     .debug_selector(|| "live-slash-bar".into())
-                    .flex_shrink_0()
-                    .w_full()
-                    .mt(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w(px(260.))
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.slash_scroll)
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .p(px(4.))
                     .rounded(px(8.))
-                    .bg(editor_surface)
+                    .bg(editor_float)
                     .border_1()
-                    .border_color(ui.border.opacity(0.5));
-                if grid {
-                    bar = bar.flex().flex_row().flex_wrap().gap(px(3.));
-                }
+                    .border_color(ui.border.opacity(0.65))
+                    .shadow_md();
                 for (i, cmd_ix) in items.iter().copied().enumerate() {
                     let cmd = &SLASH_COMMANDS[cmd_ix];
                     let (title, hint) = (cmd.title, cmd.hint);
                     let active = i == sel;
-                    let mut item = div()
+                    let item = div()
                         .id(("live-slash", cmd_ix))
                         .debug_selector(|| "live-slash-item".into())
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .flex_shrink_0()
+                        .w_full()
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(6.))
@@ -12376,31 +12554,41 @@ impl Render for LiveMarkdownView {
                                 cx.stop_propagation();
                             }),
                         );
-                    if grid {
-                        item = item.w(px(248.0));
-                    } else {
-                        item = item.w_full();
-                    }
                     bar = bar.child(item);
                 }
-                bar.into_any_element()
-            });
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(position)
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(bar),
+                )
+                .with_priority(100)
+                .into_any_element()
+            },
+        );
 
-        // 链接/图片/锚点路径补全条（与 Slash 菜单同款底部栏）。
-        let suggest_bar: Option<gpui::AnyElement> = if focused && !self.read_only {
-            self.suggest_menu().map(|(ctx, items)| {
+        // 链接/图片/锚点路径补全浮层：与 Slash 菜单同款跟随光标定位浮层。
+        let suggest_overlay: Option<gpui::AnyElement> = active_suggest.zip(suggest_menu_pos).map(
+            |((ctx, items), (position, anchor))| {
                 let sel = self.suggest_index.min(items.len() - 1);
                 let mut bar = div()
                     .id("live-suggest-bar")
                     .debug_selector(|| "live-suggest-bar".into())
-                    .flex_shrink_0()
-                    .w_full()
-                    .mt(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w(px(300.))
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.suggest_scroll)
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .p(px(4.))
                     .rounded(px(8.))
-                    .bg(editor_surface)
+                    .bg(editor_float)
                     .border_1()
-                    .border_color(ui.border.opacity(0.5));
+                    .border_color(ui.border.opacity(0.65))
+                    .shadow_md();
                 for (i, item) in items.iter().cloned().enumerate() {
                     let active = i == sel;
                     let ctx_for_click = ctx.clone();
@@ -12412,6 +12600,7 @@ impl Render for LiveMarkdownView {
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .flex_shrink_0()
                             .w_full()
                             .px(px(8.))
                             .py(px(4.))
@@ -12442,11 +12631,17 @@ impl Render for LiveMarkdownView {
                             ),
                     );
                 }
-                bar.into_any_element()
-            })
-        } else {
-            None
-        };
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(position)
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(bar),
+                )
+                .with_priority(100)
+                .into_any_element()
+            },
+        );
 
         // 选区格式工具栏浮层（Bold/Italic/Strike/Code/Highlight/Link），
         // 只在视图聚焦且有**单行选区**时出现；按钮不抢焦点、不打开新撤销步。
@@ -12596,7 +12791,7 @@ impl Render for LiveMarkdownView {
         // 文末脚注汇总卡片（MVP：定义行仍保留原位置，额外在底部汇总一份可
         // 点击回跳的清单；show_source 源码模式不显示）。
         if !self.show_source && !rows.is_empty() {
-            let mut defs: Vec<(usize, usize, String)> = Vec::new();
+            let mut defs: Vec<(usize, usize, String, Option<usize>)> = Vec::new();
             for row in rows.iter() {
                 let Block::FootnoteDef {
                     label_start,
@@ -12610,12 +12805,21 @@ impl Render for LiveMarkdownView {
                     continue;
                 };
                 let label = src.get(*label_start..*label_end).unwrap_or("");
+                let norm = inline::norm_label(label);
                 let number = footnote_numbers
-                    .get(&inline::norm_label(label))
+                    .get(&norm)
                     .copied()
                     .unwrap_or(defs.len() + 1);
+                let needle = format!("[^{label}]");
+                let ref_line = rows.iter().find_map(|r| {
+                    if matches!(r.block, Block::FootnoteDef { .. }) {
+                        return None;
+                    }
+                    let line_str = self.buffer.line(r.line)?;
+                    line_str.contains(&needle).then_some(r.line)
+                });
                 let text = src.get(*content..).unwrap_or("").trim().to_string();
-                defs.push((row.line, number, text));
+                defs.push((row.line, number, text, ref_line));
             }
             if !defs.is_empty() {
                 let mut card = div()
@@ -12644,7 +12848,7 @@ impl Render for LiveMarkdownView {
                             .text_color(ui.text_muted)
                             .child("脚注"),
                     );
-                for (def_line, num, text) in defs {
+                for (def_line, num, text, ref_line) in defs {
                     card = card.child(
                         div()
                             .id(("live-footnote-summary-item", def_line))
@@ -12684,7 +12888,33 @@ impl Render for LiveMarkdownView {
                                     .min_w_0()
                                     .text_color(ui.text.opacity(0.9))
                                     .child(text),
-                            ),
+                            )
+                            .when_some(ref_line, |this, target_line| {
+                                this.child(
+                                    div()
+                                        .id(("live-footnote-backref", def_line))
+                                        .debug_selector(|| "live-footnote-backref".into())
+                                        .flex_shrink_0()
+                                        .px(px(4.))
+                                        .rounded(px(4.))
+                                        .text_size(px(12.))
+                                        .text_color(ui.text_muted)
+                                        .hover(|s| {
+                                            s.bg(colors.accent.opacity(0.14))
+                                                .text_color(colors.accent)
+                                        })
+                                        .child("↩")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _e, window, cx| {
+                                                window.focus(&this.focus, cx);
+                                                this.jump_to_line(target_line, cx);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                )
+                            }),
                     );
                 }
                 row_els.push(card.into_any_element());
@@ -12875,6 +13105,10 @@ impl Render for LiveMarkdownView {
                                         div()
                                             .id("live-markdown-content")
                                             .debug_selector(|| "live-markdown-content".into())
+                                            .text_size(style.base_text_style.font_size)
+                                            .font_family(style.base_text_style.font_family.clone())
+                                            .font_weight(style.base_text_style.font_weight)
+                                            .line_height(style.paragraph_line_height_value())
                                             .flex()
                                             .flex_col()
                                             .w_full()
@@ -12951,20 +13185,6 @@ impl Render for LiveMarkdownView {
                                             )),
                                     ),
                             )
-                            .when_some(slash_bar, |this, bar| {
-                                this.child(if wide_doc {
-                                    wide_row(bar.into_any_element())
-                                } else {
-                                    center_narrow(bar.into_any_element())
-                                })
-                            })
-                            .when_some(suggest_bar, |this, bar| {
-                                this.child(if wide_doc {
-                                    wide_row(bar.into_any_element())
-                                } else {
-                                    center_narrow(bar.into_any_element())
-                                })
-                            })
                             .child(if wide_doc {
                                 wide_row(status.into_any_element())
                             } else {
@@ -12974,6 +13194,8 @@ impl Render for LiveMarkdownView {
             )
             .when_some(outline_panel, |this, panel| this.child(panel))
             .when_some(code_lang_overlay, |this, menu| this.child(menu))
+            .when_some(slash_overlay, |this, bar| this.child(bar))
+            .when_some(suggest_overlay, |this, bar| this.child(bar))
             .when_some(selection_toolbar, |this, bar| this.child(bar))
             .when_some(image_resize_preview, |this, el| this.child(el))
     }
@@ -15033,6 +15255,57 @@ mod live_caret_animation_tests {
         );
     }
 
+    /// 跨不同左缩进块（段落 → 列表项）及 Block 模式下跨不等宽字符移动时，
+    /// 光标动画仍应触发，不得因 `bounds.left()` 或 `block_width` 变化退化为瞬移。
+    #[gpui::test]
+    fn caret_move_across_blocks_and_block_mode_animates(cx: &mut gpui::TestAppContext) {
+        let doc = "iWiW paragraph\n\n- list item\n";
+        let (view, mut vc) = setup_with(cx, doc);
+        vc.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_cursor_shape(CursorShape::Block, cx);
+            });
+        });
+        for _ in 0..30 {
+            tick(&mut vc);
+            if !view.read_with(&vc, |v, _| v.cursor_animator.is_animating()) {
+                break;
+            }
+        }
+
+        // 1) Block 模式下从窄字符 `i` 移到宽字符 `W`：必须触发动画而非瞬移。
+        vc.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.edit(cx, |m| m.move_to(0, 1, false));
+            });
+        });
+        tick(&mut vc);
+        assert!(
+            view.read_with(&vc, |v, _| v.cursor_animator.is_animating()),
+            "Block 模式下跨不等宽字符移动应触发光标动画"
+        );
+
+        // 收敛后再测试跨块移动。
+        for _ in 0..300 {
+            if !view.read_with(&vc, |v, _| v.cursor_animator.is_animating()) {
+                break;
+            }
+            tick(&mut vc);
+        }
+
+        // 2) 从普通段落移到带左侧缩进/圆点的列表项：必须触发动画而非瞬移。
+        vc.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.edit(cx, |m| m.move_to(2, 2, false));
+            });
+        });
+        tick(&mut vc);
+        assert!(
+            view.read_with(&vc, |v, _| v.cursor_animator.is_animating()),
+            "从段落移到列表项（不同左边界）应触发光标动画"
+        );
+    }
+
     /// 滚动不应产生光标动画（光标应钉在内容上）。
     #[gpui::test]
     fn caret_scroll_does_not_animate(cx: &mut gpui::TestAppContext) {
@@ -16724,7 +16997,7 @@ mod interaction_fallback_tests {
         let blank = vc.debug_bounds("live-blank-row").expect("blank row");
         // Press on paragraph A, drag into the blank band, then into B.
         vc.simulate_mouse_down(
-            point(blank.left() + px(10.), blank.top() - px(40.)),
+            point(blank.left() + px(10.), blank.top() - px(16.)),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
@@ -20021,6 +20294,50 @@ mod code_card_tools_tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("live-selection-toolbar").is_none());
     }
+
+    #[gpui::test]
+    fn slash_menu_anchors_near_cursor_line(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "first line\n/\n");
+        cx.update(|window, cx| {
+            window.focus(&view.read(cx).focus_handle(), cx);
+        });
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| m.move_to(1, 1, false));
+            v.after_move(cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let slash_bounds = cx
+            .debug_bounds("live-slash-bar")
+            .expect("slash command popup should render");
+        let slash_line_pos = view
+            .read_with(&*cx, |v, _| {
+                v.row_layouts.get(&1).and_then(|info| {
+                    info.layout
+                        .position_for_index(0)
+                        .map(|p| (p, info.layout.line_height()))
+                })
+            })
+            .expect("slash line should have recorded layout");
+
+        let (p, line_h) = slash_line_pos;
+        // 浮层应紧贴 `/` 所在行下方（约 4px 间距），而不是沉在窗口底部状态栏上方。
+        let dy = f32::from(slash_bounds.top()) - (f32::from(p.y) + f32::from(line_h));
+        assert!(
+            (-2.0..=16.0).contains(&dy),
+            "slash popup top should sit right below the `/` line: popup={slash_bounds:?}, line_y={:?}, line_h={line_h:?}, dy={dy}",
+            p.y
+        );
+        let dx = (f32::from(slash_bounds.left()) - f32::from(p.x)).abs();
+        assert!(
+            dx <= 16.0,
+            "slash popup left should align with `/` column: popup={slash_bounds:?}, line_x={:?}, dx={dx}",
+            p.x
+        );
+    }
 }
 
 #[cfg(test)]
@@ -20071,9 +20388,25 @@ mod suggest_view_tests {
         });
         cx.refresh().unwrap();
         cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let bar = cx
+            .debug_bounds("live-suggest-bar")
+            .expect("typing in link destination shows file suggestions");
+        let (p, line_h) = view
+            .read_with(&*cx, |v, _| {
+                v.row_layouts.get(&0).and_then(|info| {
+                    info.layout
+                        .position_for_index(0)
+                        .map(|p| (p, info.layout.line_height()))
+                })
+            })
+            .expect("link line should have recorded layout");
+        let dy = f32::from(bar.top()) - (f32::from(p.y) + f32::from(line_h));
         assert!(
-            cx.debug_bounds("live-suggest-bar").is_some(),
-            "typing in link destination shows file suggestions"
+            (-2.0..=16.0).contains(&dy),
+            "suggest popup should sit right below the link line: bar={bar:?}, line_y={:?}, line_h={line_h:?}, dy={dy}",
+            p.y
         );
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -20103,12 +20436,42 @@ mod suggest_view_tests {
         });
         cx.refresh().unwrap();
         cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
         assert!(cx.debug_bounds("live-suggest-bar").is_some());
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(
             view.read_with(&*cx, |v, _| v.buffer.line(4).unwrap().to_string()),
             "[x](#second)"
+        );
+    }
+
+    #[gpui::test]
+    fn table_tools_move_row_col_and_prettify(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n");
+        // 光标在数据行 1（| 1 | 2 |）第一列，下移行应与 | 3 | 4 | 交换。
+        view.update(&mut *cx, |v, cx| {
+            v.edit(cx, |m| m.move_to(2, 2, false));
+            v.run_table_tool("move-row-down", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.line(2).unwrap().to_string()),
+            "| 3 | 4 |"
+        );
+        assert_eq!(
+            view.read_with(&*cx, |v, _| v.buffer.line(3).unwrap().to_string()),
+            "| 1 | 2 |"
+        );
+        // 右移第一列，A/B 列应互换。
+        view.update(&mut *cx, |v, cx| {
+            v.run_table_tool("move-col-right", cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(&*cx, |v, _| v.buffer.line(0).unwrap().to_string())
+                .starts_with("| B | A")
         );
     }
 }

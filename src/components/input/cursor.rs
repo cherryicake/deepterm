@@ -36,6 +36,9 @@ pub struct CursorLayout {
     color: Hsla,
     shape: CursorShape,
     block_text: Option<ShapedLine>,
+    /// 块状光标反白字相对光标顶部的额外纵向补偿（当光标按基线视觉上移时，
+    /// 保持反白字与周围正文严格共用同一基线）。
+    block_text_y_offset: Pixels,
     /// 本帧的动画四边形（四角弹簧输出）。
     ///
     /// `None` = 尚未推进（静态回退：按形状直接算轴对齐矩形），
@@ -59,8 +62,14 @@ impl CursorLayout {
             color,
             shape,
             block_text,
+            block_text_y_offset: px(0.),
             quad: None,
         }
+    }
+
+    pub fn with_block_text_y_offset(mut self, offset: Pixels) -> Self {
+        self.block_text_y_offset = offset;
+        self
     }
 
     /// 带上动画四边形（由 `CursorAnimator` 算出，**屏幕坐标**）。
@@ -157,7 +166,10 @@ impl CursorLayout {
     /// 是折入滚动后的静止目标；反白字必须跟后者走，否则纵向滚动后字形会
     /// 相对光标块向下/向上错位。
     fn block_text_origin(&self, quad: &CursorQuad) -> Point<Pixels> {
-        point(px(quad.destination.x), px(quad.destination.y))
+        point(
+            px(quad.destination.x),
+            px(quad.destination.y) + self.block_text_y_offset,
+        )
     }
 
     pub fn paint(&mut self, window: &mut Window, cx: &mut App) {

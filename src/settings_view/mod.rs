@@ -231,10 +231,12 @@ pub struct SettingsWindow {
     pub(super) font_size_input: Entity<InputState>,
     pub(super) editor_size_input: Entity<InputState>,
     pub(super) markdown_size_input: Entity<InputState>,
+    pub(super) markdown_line_height_input: Entity<InputState>,
     pub(super) line_height_input: Entity<InputState>,
     pub(super) font_size_valid: bool,
     pub(super) editor_size_valid: bool,
     pub(super) markdown_size_valid: bool,
+    pub(super) markdown_line_height_valid: bool,
     pub(super) line_height_valid: bool,
     sidebar_scroll: ScrollHandle,
     content_scroll: ScrollHandle,
@@ -439,6 +441,16 @@ impl SettingsWindow {
             input.set_text(format!("{}", font_settings.markdown_font_size), cx);
         });
 
+        let markdown_line_height_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1.55")
+                .placeholder_font_size(px(12.5))
+                .font_size(px(12.5))
+        });
+        markdown_line_height_input.update(cx, |input, cx| {
+            input.set_text(format!("{:.2}", font_settings.markdown_line_height), cx);
+        });
+
         let line_height_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("1.3")
@@ -476,10 +488,12 @@ impl SettingsWindow {
             font_size_input,
             editor_size_input,
             markdown_size_input,
+            markdown_line_height_input,
             line_height_input,
             font_size_valid: true,
             editor_size_valid: true,
             markdown_size_valid: true,
+            markdown_line_height_valid: true,
             line_height_valid: true,
             sidebar_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
@@ -529,6 +543,17 @@ impl SettingsWindow {
             input.set_text(format!("{rounded}"), cx);
         });
         FontState::update(cx, |s| s.markdown_font_size = rounded);
+        cx.notify();
+    }
+
+    pub(super) fn nudge_markdown_line_height(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (FontState::global(cx).settings.markdown_line_height + delta).clamp(1.0, 3.0);
+        let rounded = (next * 100.0).round() / 100.0;
+        self.markdown_line_height_valid = true;
+        self.markdown_line_height_input.update(cx, |input, cx| {
+            input.set_text(format!("{rounded:.2}"), cx);
+        });
+        FontState::update(cx, |s| s.markdown_line_height = rounded);
         cx.notify();
     }
 
@@ -719,6 +744,34 @@ impl SettingsWindow {
             },
         );
         self._subscriptions.push(md_size_sub);
+
+        let md_lh_sub = cx.subscribe(
+            &self.markdown_line_height_input.clone(),
+            |this, _, event: &InputEvent, cx| {
+                let text = this.markdown_line_height_input.read(cx).value().to_string();
+                let (valid, lh) = match text.trim().parse::<f32>() {
+                    Ok(lh) if (1.0..=3.0).contains(&lh) => (true, Some(lh)),
+                    _ => (false, None),
+                };
+                match event {
+                    InputEvent::Change => {
+                        if valid != this.markdown_line_height_valid {
+                            this.markdown_line_height_valid = valid;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.markdown_line_height_valid = valid;
+                        if let Some(lh) = lh {
+                            FontState::update(cx, |s| s.markdown_line_height = lh);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        );
+        self._subscriptions.push(md_lh_sub);
 
         let lh_sub = cx.subscribe(
             &self.line_height_input.clone(),

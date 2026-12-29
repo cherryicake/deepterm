@@ -90,6 +90,9 @@ pub struct FontContent {
     /// Markdown 正文的字号（默认 15.0px）。
     #[serde(default = "default_markdown_font_size")]
     pub markdown_font_size: f32,
+    /// Markdown 正文的行高倍率（默认 1.55）。
+    #[serde(default = "default_markdown_line_height")]
+    pub markdown_line_height: f32,
     /// Markdown 正文的字重（CSS 数值，默认 400.0 = Normal）。
     #[serde(default = "default_markdown_font_weight")]
     pub markdown_font_weight: f32,
@@ -107,6 +110,7 @@ impl Default for FontContent {
             editor_font_weight: default_editor_font_weight(),
             markdown_font_family: default_markdown_font_family(),
             markdown_font_size: default_markdown_font_size(),
+            markdown_line_height: default_markdown_line_height(),
             markdown_font_weight: default_markdown_font_weight(),
         }
     }
@@ -159,6 +163,10 @@ pub fn default_markdown_font_family() -> String {
 
 pub fn default_markdown_font_size() -> f32 {
     15.0
+}
+
+pub fn default_markdown_line_height() -> f32 {
+    1.55
 }
 
 pub fn default_markdown_font_weight() -> f32 {
