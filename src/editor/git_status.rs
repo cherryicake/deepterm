@@ -187,16 +187,35 @@ impl FileStatus {
 
     /// 右侧单字母徽标（VSCode 风格）：M 修改 / A 新增 / D 删除 / U 冲突 / R 改名 / T 类型变更。
     pub fn badge_letter(&self) -> char {
+        self.badge_letter_for_section(Section::Changes)
+    }
+
+    /// 按所在分组返回单字母徽标：
+    /// - `Section::Staged` 优先展示暂存区状态（`index_status`）；
+    /// - `Section::Changes` 优先展示工作区状态（`worktree_status`）；
+    /// - `Section::Conflict` 展示 `'C'`。
+    pub fn badge_letter_for_section(&self, section: Section) -> char {
         match self {
             FileStatus::Untracked => 'U',
             FileStatus::Ignored => 'I',
             FileStatus::Unmerged { .. } => 'C',
             FileStatus::Tracked(t) => {
-                // 优先展示工作区状态（未暂存的更需要引起注意），全已暂存时展示暂存区状态。
-                let code = if t.worktree_status != StatusCode::Unmodified {
-                    t.worktree_status
-                } else {
-                    t.index_status
+                let code = match section {
+                    Section::Staged => {
+                        if t.index_status != StatusCode::Unmodified {
+                            t.index_status
+                        } else {
+                            t.worktree_status
+                        }
+                    }
+                    Section::Changes => {
+                        if t.worktree_status != StatusCode::Unmodified {
+                            t.worktree_status
+                        } else {
+                            t.index_status
+                        }
+                    }
+                    Section::Conflict => return 'C',
                 };
                 match code {
                     StatusCode::Modified => 'M',

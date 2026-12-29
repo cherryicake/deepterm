@@ -1685,13 +1685,13 @@ impl DiffView {
                     .hover(|s| s.bg(theme.tab_hover_background))
                     .child(
                         gpui::svg()
-                            .size(px(14.0))
-                            .path(if collapsed {
-                                crate::assets::Icon::ChevronRight.path()
-                            } else {
-                                crate::assets::Icon::ChevronDown.path()
-                            })
-                            .text_color(theme.text_muted),
+                            .size(px(10.0))
+                            .flex_none()
+                            .path(crate::assets::Icon::ChevronRightThin.path())
+                            .text_color(theme.text_subtle.opacity(0.85))
+                            .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                                if collapsed { 0.0 } else { 0.25 },
+                            ))),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         let collapsed = this.diff.collapsed(0);
@@ -1789,13 +1789,13 @@ impl DiffView {
                     .hover(|s| s.bg(theme.tab_hover_background))
                     .child(
                         gpui::svg()
-                            .size(px(14.0))
-                            .path(if collapsed {
-                                crate::assets::Icon::ChevronRight.path()
-                            } else {
-                                crate::assets::Icon::ChevronDown.path()
-                            })
-                            .text_color(theme.text_muted),
+                            .size(px(10.0))
+                            .flex_none()
+                            .path(crate::assets::Icon::ChevronRightThin.path())
+                            .text_color(theme.text_subtle.opacity(0.85))
+                            .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                                if collapsed { 0.0 } else { 0.25 },
+                            ))),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let collapsed = this.diff.collapsed(file);

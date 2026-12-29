@@ -69,6 +69,7 @@ pub enum Icon {
     // elsewhere and keep their original look).
     ChevronDownThick,
     ChevronRightThick,
+    ChevronRightThin,
     ChevronUpThick,     // Diff collapse band (expand up)
     ChevronUpDownThick, // Diff collapse band (expand both ways)
     Eye,
@@ -200,6 +201,7 @@ impl Icon {
             Icon::GoToFile => SharedString::new_static("icons/go.to.file.svg"),
             Icon::ChevronDownThick => SharedString::new_static("icons/chevron.down.thick.svg"),
             Icon::ChevronRightThick => SharedString::new_static("icons/chevron.right.thick.svg"),
+            Icon::ChevronRightThin => SharedString::new_static("icons/chevron.right.thin.svg"),
             Icon::ChevronUpThick => SharedString::new_static("icons/chevron.up.thick.svg"),
             Icon::ChevronUpDownThick => SharedString::new_static("icons/chevron.updown.thick.svg"),
             Icon::DiscardThick => SharedString::new_static("icons/discard.thick.svg"),

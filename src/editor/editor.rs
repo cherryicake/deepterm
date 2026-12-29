@@ -2940,6 +2940,92 @@ impl Editor {
     /// Opens the diff tab instantly; content loads in the background.
     /// 同一文件只有一个 diff tab（VSCode 行为）：已存在则切换并按需切换
     /// 工作区/已暂存内容；`staged` 为 true 打开已暂存 diff（HEAD↔暂存区）。
+    /// 打开历史提交中单个文件的只读 Diff 预览（对比 `<hash>^:<path>` 与 `<hash>:<path>`）。
+    pub fn open_commit_file_diff(
+        &mut self,
+        hash: String,
+        short_hash: String,
+        path: String,
+        repo: GitRepository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = match repo.ssh_config() {
+            Some(config) => format!(
+                "commit-diff-{}@{}:{}-{}-{}",
+                config.username, config.host, config.port, hash, path
+            ),
+            None => format!("commit-diff-{}-{}-{}", repo.root(), hash, path),
+        };
+        if let Some(file) = self.open_files.iter().find(|file| file.id == tab_id) {
+            let id = file.id.clone();
+            self.switch_to_file(&id, cx);
+            return;
+        }
+
+        let repo_for_fetch = repo.clone();
+        let hash_for_fetch = hash.clone();
+        let path_for_fetch = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    repo_for_fetch.commit_file_contents(&hash_for_fetch, &path_for_fetch)
+                })
+                .await;
+            this.update_in(cx, |editor, window, cx| match result {
+                Ok((left_text, right_text)) => {
+                    if editor.open_files.iter().any(|file| file.id == tab_id) {
+                        editor.switch_to_file(&tab_id, cx);
+                        return;
+                    }
+                    let file_name = path
+                        .rsplit('/')
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(&path);
+                    let label = format!("{file_name} ({short_hash})");
+                    let editor_state = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx).multi_line(true);
+                        state.disabled = true;
+                        state
+                    });
+                    let editor_weak = cx.entity().downgrade();
+                    let diff_view = cx.new(|cx| {
+                        crate::editor::diff::DiffView::new_comparison(
+                            crate::editor::diff::FileComparison {
+                                left_path: format!("{short_hash}^:{path}"),
+                                right_path: format!("{short_hash}:{path}"),
+                                left_text,
+                                right_text,
+                            },
+                            repo.clone(),
+                            editor_weak,
+                            window,
+                            cx,
+                        )
+                    });
+                    editor.push_diff_tab(
+                        tab_id,
+                        path,
+                        label,
+                        editor_state,
+                        diff_view,
+                        repo,
+                        cx,
+                    );
+                }
+                Err(error) => editor.show_notification(
+                    format!("无法加载提交差异：{error}"),
+                    NotificationKind::Error,
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 打开（或切到）「全部未提交更改」的合并审阅标签。
     pub fn open_all_changes_diff(
         &mut self,

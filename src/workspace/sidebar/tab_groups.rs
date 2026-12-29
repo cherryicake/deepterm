@@ -378,17 +378,14 @@ impl MacosSidebar {
         cx: &mut Context<Self>,
         theme: crate::theme::UiTheme,
     ) -> gpui::Div {
-        let chevron_icon = if self.tab_groups_collapsed {
-            gpui::svg()
-                .size(px(CHEVRON_RIGHT_SIZE))
-                .path(Icon::ChevronRight.path())
-                .text_color(theme.text_subtle)
-        } else {
-            gpui::svg()
-                .size(px(CHEVRON_DOWN_SIZE))
-                .path(Icon::ChevronDown.path())
-                .text_color(theme.text_subtle)
-        };
+        let chevron_icon = gpui::svg()
+            .size(px(9.0))
+            .flex_none()
+            .path(Icon::ChevronRightThin.path())
+            .text_color(theme.text_subtle.opacity(0.85))
+            .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                if self.tab_groups_collapsed { 0.0 } else { 0.25 },
+            )));
         let sidebar = cx.entity().downgrade();
         let on_hover = move |hovered: &bool, _: &mut Window, cx: &mut App| {
             if let Some(sidebar) = sidebar.upgrade() {
@@ -643,17 +640,13 @@ impl MacosSidebar {
                     .when(is_row_hovered, |this| {
                         this.child(
                             gpui::svg()
-                                .size(if collapsed {
-                                    px(CHEVRON_RIGHT_SIZE)
-                                } else {
-                                    px(CHEVRON_DOWN_SIZE)
-                                })
-                                .path(if collapsed {
-                                    Icon::ChevronRight.path()
-                                } else {
-                                    Icon::ChevronDown.path()
-                                })
-                                .text_color(theme.text_subtle),
+                                .size(px(9.0))
+                                .flex_none()
+                                .path(Icon::ChevronRightThin.path())
+                                .text_color(theme.text_subtle.opacity(0.85))
+                                .with_transformation(gpui::Transformation::rotate(
+                                    gpui::percentage(if collapsed { 0.0 } else { 0.25 }),
+                                )),
                         )
                     })
                     .on_mouse_down(

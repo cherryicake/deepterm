@@ -67,8 +67,6 @@ const SIDEBAR_ROW_GAP: f32 = 2.0;
 const SIDEBAR_ROW_ICON_BOX: f32 = 16.0;
 const SIDEBAR_ROW_ICON: f32 = 16.0;
 const SIDEBAR_ACTION_BOX: f32 = 20.0;
-const CHEVRON_RIGHT_SIZE: f32 = 8.0;
-const CHEVRON_DOWN_SIZE: f32 = 12.0;
 const MENU_COLLAPSE_ANIMATION_MS: u64 = 200;
 pub const DEFAULT_TAB_GROUP_ID: &str = "default-tab-group";
 
@@ -204,6 +202,13 @@ pub enum SidebarEvent {
     OpenAllChanges {
         repo: crate::editor::git_repository::GitRepository,
     },
+    /// 打开历史提交中单个文件的只读 Diff 预览。
+    OpenCommitDiff {
+        hash: String,
+        short_hash: String,
+        path: String,
+        repo: crate::editor::git_repository::GitRepository,
+    },
     /// A file's staging state changed (staged or unstaged by the Git panel).
     /// The HEAD → worktree diff for that path must be recomputed.
     GitIndexChanged {
@@ -256,6 +261,9 @@ impl std::fmt::Debug for SidebarEvent {
                 .field("staged", staged)
                 .finish(),
             Self::OpenAllChanges { .. } => write!(f, "OpenAllChanges"),
+            Self::OpenCommitDiff { short_hash, path, .. } => {
+                write!(f, "OpenCommitDiff({short_hash}:{path})")
+            }
             Self::GitIndexChanged { path } => f
                 .debug_struct("GitIndexChanged")
                 .field("path", path)

@@ -272,6 +272,19 @@ impl MacosSidebar {
                 crate::sidebar_view::git_panel::GitPanelEvent::OpenAllChanges { repo } => {
                     cx.emit(SidebarEvent::OpenAllChanges { repo: repo.clone() });
                 }
+                crate::sidebar_view::git_panel::GitPanelEvent::OpenCommitDiff {
+                    hash,
+                    short_hash,
+                    path,
+                    repo,
+                } => {
+                    cx.emit(SidebarEvent::OpenCommitDiff {
+                        hash: hash.clone(),
+                        short_hash: short_hash.clone(),
+                        path: path.clone(),
+                        repo: repo.clone(),
+                    });
+                }
                 crate::sidebar_view::git_panel::GitPanelEvent::OpenDiffLoading {
                     path,
                     repo,
@@ -540,6 +553,41 @@ impl MacosSidebar {
             }
         };
 
+        let panel_order = |panel: &FileTreePanel| -> i32 {
+            match panel {
+                FileTreePanel::Files => 0,
+                FileTreePanel::Search => 1,
+                FileTreePanel::Git => 2,
+            }
+        };
+        let anim_epoch = self.file_tree_panel_tabs.anim_epoch;
+        let slide_dir: f32 = if panel_order(&self.file_tree_panel_tabs.current)
+            >= panel_order(&self.file_tree_panel_tabs.prev)
+        {
+            1.0
+        } else {
+            -1.0
+        };
+
+        let animated_content: gpui::AnyElement = if anim_epoch > 0 {
+            div()
+                .id(("sidebar-panel-content", anim_epoch))
+                .w_full()
+                .h_full()
+                .child(content_element)
+                .with_animation(
+                    ("sidebar-panel-content-anim", anim_epoch),
+                    Animation::new(Duration::from_millis(170)).with_easing(ease_in_out),
+                    move |this, delta| {
+                        this.opacity(0.25 + 0.75 * delta)
+                            .ml(px(slide_dir * 10.0 * (1.0 - delta)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            content_element
+        };
+
         // 侧栏留白保持原样（内容不能贴到圆角边框上）。滚动条的贴边由
         // `SidebarFileTree` 自己在最外层处理。
         div()
@@ -554,7 +602,7 @@ impl MacosSidebar {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(content_element),
+                    .child(animated_content),
             )
     }
 

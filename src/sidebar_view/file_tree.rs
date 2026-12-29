@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Context, FocusHandle, GlobalElementId,
+    AnimationExt, AnyElement, App, AvailableSpace, Bounds, Context, FocusHandle, GlobalElementId,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, ParentElement,
     Pixels, Point, Render, Styled, Subscription, Task, UniformListDecoration,
     UniformListScrollHandle, Window, div, point, px, size, svg, uniform_list,
@@ -29,6 +29,74 @@ use crate::theme::UiTheme;
 use super::file_tree_context_menu::{DraggedTreeEntry, TreeEditMode, TreeEditing};
 
 impl gpui::EventEmitter<crate::file_manager::file_tree_event::FileTreeEvent> for SidebarFileTree {}
+
+/// 参照 Winc 的目录展开/收起动画时长（160ms ease-out）。
+const TREE_ANIMATION: Duration = Duration::from_millis(160);
+
+/// 参照 Winc `TreeMotion`：目录展开/收起手风琴动画。
+#[derive(Clone)]
+struct TreeMotion {
+    parent: usize,
+    count: usize,
+    expanding: bool,
+    removed: Vec<FlatRow>,
+    started_at: std::time::Instant,
+}
+
+impl TreeMotion {
+    fn done(&self) -> bool {
+        self.started_at.elapsed() >= TREE_ANIMATION
+    }
+
+    fn reveal(&self) -> f32 {
+        let t = (self.started_at.elapsed().as_secs_f32() / TREE_ANIMATION.as_secs_f32())
+            .clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        if self.expanding { eased } else { 1.0 - eased }
+    }
+
+    fn block(&self) -> (usize, usize) {
+        (self.parent + 1, self.parent + 1 + self.count)
+    }
+
+    fn hidden(&self) -> f32 {
+        (1.0 - self.reveal()) * self.count as f32 * LIST_ROW_HEIGHT
+    }
+}
+
+/// 原生 macOS 风格的平滑旋转折叠箭头（用于根目录/额外根）。
+fn animated_tree_chevron(
+    id: impl Into<gpui::ElementId>,
+    size: Pixels,
+    color: gpui::Hsla,
+    expanded: bool,
+    epoch: u32,
+) -> AnyElement {
+    let icon = svg()
+        .size(size)
+        .flex_none()
+        .text_color(color)
+        .path(Icon::ChevronRightThin.path());
+    if epoch > 0 {
+        icon.with_animation(
+            id,
+            gpui::Animation::new(TREE_ANIMATION).with_easing(gpui::ease_out_quint()),
+            move |this, delta| {
+                let angle = if expanded {
+                    0.25 * delta
+                } else {
+                    0.25 * (1.0 - delta)
+                };
+                this.with_transformation(gpui::Transformation::rotate(gpui::percentage(angle)))
+            },
+        )
+        .into_any_element()
+    } else {
+        let angle = if expanded { 0.25 } else { 0.0 };
+        icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(angle)))
+            .into_any_element()
+    }
+}
 
 fn entry_icon(entry: &FileEntry) -> Icon {
     if entry.is_dir() {
@@ -264,6 +332,14 @@ pub struct SidebarFileTree {
     visible_range: Range<usize>,
     drag_hover: Option<(PathBuf, std::time::Instant)>,
     drag_expand_task: Option<Task<()>>,
+    /// 额外根折叠箭头旋转动画纪元。
+    folder_anim_epochs: HashMap<PathBuf, u32>,
+    /// 主根目录折叠箭头旋转动画纪元。
+    root_anim_epoch: u32,
+    /// 参照 Winc 的目录展开/收起手风琴动画状态。
+    tree_motion: Option<TreeMotion>,
+    /// 首次展开尚未缓存的目录时记录目标路径，待异步加载完成后立即触发手风琴展开动画。
+    pending_expand_motion: Option<(PathBuf, std::time::Instant)>,
 }
 
 impl SidebarFileTree {
@@ -358,6 +434,10 @@ impl SidebarFileTree {
             visible_range: 0..0,
             drag_hover: None,
             drag_expand_task: None,
+            folder_anim_epochs: HashMap::new(),
+            root_anim_epoch: 0,
+            tree_motion: None,
+            pending_expand_motion: None,
             v_scrollbar: cx
                 .new(|_| crate::editor::markdown_live::scrollbar::ScrollBarState::default()),
             h_scrollbar: cx
@@ -1486,17 +1566,44 @@ impl SidebarFileTree {
         }
     }
 
+    /// 在当前 `flat_cache` 中找到 `path` 所在行号及其展开的子孙范围 `(parent, start, end)`。
+    fn find_descendant_span(&self, path: &Path) -> Option<(usize, usize, usize)> {
+        let flat = self.flat_cache.as_ref()?;
+        let parent = flat.iter().position(|r| r.entry.path == path)?;
+        let parent_depth = flat[parent].depth;
+        let start = parent + 1;
+        let mut end = start;
+        while end < flat.len() && flat[end].depth > parent_depth {
+            end += 1;
+        }
+        Some((parent, start, end))
+    }
+
     pub(crate) fn toggle_folder_expanded(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.flat_cache.is_none() {
+            self.rebuild_flat_cache();
+        }
+        self.tree_motion = None;
+        self.pending_expand_motion = None;
+
         if self.expanded_folders.contains(&path) {
+            let collapse_snapshot = if !cfg!(test) {
+                self.find_descendant_span(&path).and_then(|(parent, start, end)| {
+                    let flat = self.flat_cache.as_ref()?;
+                    let removed = flat[start..end].to_vec();
+                    (!removed.is_empty()).then_some((parent, removed))
+                })
+            } else {
+                None
+            };
+
             self.collapse_selection_into(&path);
             self.expanded_folders.remove(&path);
-            // 清除 pending refresh、防抖任务与失败重试
             self.loader.clear_pending_refresh_for(&path);
             self.refresh_debounce.retain(|p, _| !p.starts_with(&path));
             self.load_retry_tasks.retain(|p, _| !p.starts_with(&path));
             self.load_failures.retain(|p, _| !p.starts_with(&path));
             if !self.loader.is_local() {
-                // Unwatch this folder and any nested folders that are still being watched.
                 let to_unwatch: Vec<PathBuf> = self
                     .watched_paths
                     .iter()
@@ -1508,6 +1615,18 @@ impl SidebarFileTree {
                     cx.unwatch_remote_path(&p, backend);
                     self.watched_paths.remove(&p);
                 }
+            }
+            self.invalidate_flat_cache();
+            self.rebuild_flat_cache();
+            if let Some((parent, removed)) = collapse_snapshot {
+                let count = removed.len();
+                self.tree_motion = Some(TreeMotion {
+                    parent,
+                    count,
+                    expanding: false,
+                    removed,
+                    started_at: std::time::Instant::now(),
+                });
             }
         } else {
             self.expanded_folders.insert(path.clone());
@@ -1524,8 +1643,25 @@ impl SidebarFileTree {
                 cx.watch_remote_path(&path, self.loader.backend().clone());
             }
             self.prefetch_dir_first_files(&path, cx);
+            self.invalidate_flat_cache();
+            self.rebuild_flat_cache();
+            if !cfg!(test) {
+                if let Some((parent, start, end)) = self.find_descendant_span(&path) {
+                    let count = end.saturating_sub(start);
+                    if count > 0 {
+                        self.tree_motion = Some(TreeMotion {
+                            parent,
+                            count,
+                            expanding: true,
+                            removed: Vec::new(),
+                            started_at: std::time::Instant::now(),
+                        });
+                    } else if !self.loader.has_cached(&path) {
+                        self.pending_expand_motion = Some((path, std::time::Instant::now()));
+                    }
+                }
+            }
         }
-        self.invalidate_flat_cache();
         cx.notify();
     }
 
@@ -2294,6 +2430,11 @@ impl SidebarFileTree {
                     .cursor_pointer()
                     .tooltip(Tooltip::text(root.to_string_lossy().into_owned()))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.folder_anim_epochs
+                            .entry(click_root.clone())
+                            .and_modify(|e| *e = e.wrapping_add(1))
+                            .or_insert(1);
+                        this.tree_motion = None;
                         if !this.collapsed_extra_roots.remove(&click_root) {
                             this.collapsed_extra_roots.insert(click_root.clone());
                         } else if !this.loader.has_cached(&click_root) {
@@ -2325,7 +2466,25 @@ impl SidebarFileTree {
                             this.drop_tree_entry(dragged, &move_root, copy, cx);
                         }),
                     )
-                    .child(div().w(px(12.0)).child(if is_expanded { "▾" } else { "▸" }))
+                    .child({
+                        let epoch = self.folder_anim_epochs.get(&root).copied().unwrap_or(0);
+                        div()
+                            .w(px(12.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(animated_tree_chevron(
+                                gpui::SharedString::from(format!(
+                                    "file-tree-extra-chevron-{}-{epoch}",
+                                    root.display()
+                                )),
+                                px(9.0),
+                                theme.text_subtle.opacity(0.85),
+                                is_expanded,
+                                epoch,
+                            ))
+                    })
                     .child(
                         svg()
                             .size(px(14.0))
@@ -2442,6 +2601,7 @@ impl SidebarFileTree {
                             MouseButton::Left,
                             cx.listener(move |this, _, _window, cx| {
                                 this.root_expanded = !this.root_expanded;
+                                this.root_anim_epoch = this.root_anim_epoch.wrapping_add(1);
                                 this.invalidate_flat_cache();
                                 cx.notify();
                             }),
@@ -2455,11 +2615,16 @@ impl SidebarFileTree {
                                     div()
                                         .w(px(12.0))
                                         .flex_none()
-                                        .text_color(theme.text_subtle)
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(if is_expanded { "▾" } else { "▸" }),
+                                        .child(animated_tree_chevron(
+                                            ("file-tree-root-chevron", self.root_anim_epoch),
+                                            px(9.0),
+                                            theme.text_subtle.opacity(0.85),
+                                            is_expanded,
+                                            self.root_anim_epoch,
+                                        )),
                                 )
                                 .child(
                                     svg()
@@ -2587,11 +2752,19 @@ impl SidebarFileTree {
                         div()
                             .w(px(12.0))
                             .flex_none()
-                            .text_color(theme.text_subtle)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child("▾"),
+                            .child(
+                                svg()
+                                    .size(px(9.0))
+                                    .flex_none()
+                                    .text_color(theme.text_subtle.opacity(0.85))
+                                    .path(Icon::ChevronRightThin.path())
+                                    .with_transformation(gpui::Transformation::rotate(
+                                        gpui::percentage(0.25),
+                                    )),
+                            ),
                     )
                     .child(
                         svg()
@@ -2856,6 +3029,17 @@ impl SidebarFileTree {
             row
         };
 
+        let chevron_open = match &self.tree_motion {
+            Some(m) if is_directory && m.parent == row_index => m.reveal(),
+            _ if is_expanded => 1.0,
+            _ => 0.0,
+        };
+        let chevron_color = if is_selected {
+            theme.accent_foreground.opacity(0.88)
+        } else {
+            theme.text_subtle.opacity(0.85)
+        };
+
         let row = row.child(
             div()
                 .w_full()
@@ -2876,18 +3060,20 @@ impl SidebarFileTree {
                             div()
                                 .w(px(12.0))
                                 .flex_none()
-                                .text_color(if is_selected {
-                                    theme.accent_foreground
-                                } else {
-                                    theme.text_subtle
-                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(if is_directory {
-                                    if is_expanded { "▾" } else { "▸" }
-                                } else {
-                                    ""
+                                .when(is_directory, |this| {
+                                    this.child(
+                                        svg()
+                                            .size(px(9.0))
+                                            .flex_none()
+                                            .text_color(chevron_color)
+                                            .path(Icon::ChevronRightThin.path())
+                                            .with_transformation(gpui::Transformation::rotate(
+                                                gpui::percentage(0.25 * chevron_open),
+                                            )),
+                                    )
                                 }),
                         )
                         .child(
@@ -2926,11 +3112,6 @@ impl SidebarFileTree {
                             .child("↗"),
                     )
                 })
-                // 展开中正在读取的子目录：行尾给一个转圈。
-                //
-                // 不能用「插一行」表示加载中——本列表是固定行高的 `uniform_list`，
-                // 插入行会让其后所有行位移、并打乱 `visible_range` 与选中行的对应。
-                // 放在行尾既不改变行数，也紧挨着即将出现内容的位置。
                 .when(
                     is_directory && is_expanded && self.loader.is_loading(&path),
                     |row| {
@@ -3116,6 +3297,39 @@ impl Render for SidebarFileTree {
             self.rebuild_flat_cache()
         };
 
+        if !cfg!(test)
+            && let Some((pending_path, started)) = self.pending_expand_motion.clone()
+        {
+            if started.elapsed() > Duration::from_millis(600)
+                || !self.expanded_folders.contains(&pending_path)
+            {
+                self.pending_expand_motion = None;
+            } else if let Some((parent, start, end)) = self.find_descendant_span(&pending_path) {
+                let count = end.saturating_sub(start);
+                if count > 0 {
+                    self.pending_expand_motion = None;
+                    self.tree_motion = Some(TreeMotion {
+                        parent,
+                        count,
+                        expanding: true,
+                        removed: Vec::new(),
+                        started_at: std::time::Instant::now(),
+                    });
+                }
+            }
+        }
+
+        if self
+            .tree_motion
+            .as_ref()
+            .is_some_and(|m| m.done() || m.parent >= flat_count)
+        {
+            self.tree_motion = None;
+        }
+        if self.tree_motion.is_some() {
+            window.request_animation_frame();
+        }
+
         let is_directory_loaded = self.loader.has_cached(&directory);
         let root_is_loading = self.loader.is_loading(&directory);
         let root_failed = self.load_failures.contains_key(&directory);
@@ -3204,28 +3418,136 @@ impl Render for SidebarFileTree {
                 .into_any_element()
         } else {
             let scroll_handle = self.scroll_handle.clone();
-            // 折叠动画期间，被收回的子行要留在列表里画完，否则下面的行会瞬移。
+            let removed_len = self.tree_motion.as_ref().map_or(0, |m| m.removed.len());
+            let total_rows = flat_count + removed_len;
+            // 参照 Winc：折叠动画期间被收回的子行留在列表里画完；子行区按 reveal 高度裁剪，
+            // 下方行统一上移 hidden 像素，并在视口末槽补齐被上移拉进视口的尾行避免留白。
             let list = uniform_list(
                 "sidebar-file-tree-list",
-                flat_count,
-                cx.processor(|this, range: Range<usize>, _window, _cx| {
+                total_rows,
+                cx.processor(|this, range: Range<usize>, _window, cx| {
                     this.visible_range = range.clone();
-                    let start = range.start;
-                    // 借用即可：行内容不复制，只把深度和行号带进渲染。
-                    let rows: Vec<(FileEntry, usize)> = if let Some(flat) = &this.flat_cache {
-                        range
-                            .filter_map(|ix| flat.get(ix))
-                            .map(|row| (row.entry.clone(), row.depth))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    rows.iter()
-                        .enumerate()
-                        .map(|(offset, (entry, depth))| {
-                            this.render_tree_row(entry, depth + 1, start + offset, _cx)
+                    let motion = this.tree_motion.clone();
+                    let Some((block_start, block_end, reveal, hidden, removed)) = motion
+                        .as_ref()
+                        .map(|m| {
+                            let (s, e) = m.block();
+                            (s, e, m.reveal(), m.hidden(), m.removed.as_slice())
                         })
-                        .collect()
+                    else {
+                        let start = range.start;
+                        let rows: Vec<(FileEntry, usize)> = if let Some(flat) = &this.flat_cache {
+                            range
+                                .filter_map(|ix| flat.get(ix))
+                                .map(|row| (row.entry.clone(), row.depth))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        return rows
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, (entry, depth))| {
+                                this.render_tree_row(entry, depth + 1, start + offset, cx)
+                            })
+                            .collect();
+                    };
+
+                    let flat_len = this.flat_cache.as_ref().map_or(0, Vec::len);
+                    let total = flat_len + removed.len();
+                    let visible_h = reveal * (block_end - block_start) as f32 * LIST_ROW_HEIGHT;
+                    let slot_row = |this: &SidebarFileTree, v: usize| -> Option<(FileEntry, usize, usize)> {
+                        if !removed.is_empty() && v >= block_start {
+                            if v < block_end {
+                                let r = removed.get(v - block_start)?;
+                                Some((r.entry.clone(), r.depth, v))
+                            } else {
+                                let real_ix = v - removed.len();
+                                let r = this.flat_cache.as_ref()?.get(real_ix)?;
+                                Some((r.entry.clone(), r.depth, real_ix))
+                            }
+                        } else {
+                            let r = this.flat_cache.as_ref()?.get(v)?;
+                            Some((r.entry.clone(), r.depth, v))
+                        }
+                    };
+
+                    let last_slot = range.end.saturating_sub(1);
+                    let mut out = Vec::with_capacity(range.len());
+                    for v in range.clone() {
+                        let base: AnyElement = if let Some((entry, depth, row_ix)) = slot_row(this, v) {
+                            let row_el = this.render_tree_row(&entry, depth + 1, row_ix, cx);
+                            if (block_start..block_end).contains(&v) {
+                                let local_y = (v - block_start) as f32 * LIST_ROW_HEIGHT;
+                                let clip_h = (visible_h - local_y).clamp(0.0, LIST_ROW_HEIGHT);
+                                div()
+                                    .w_full()
+                                    .h(px(LIST_ROW_HEIGHT))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(clip_h))
+                                            .overflow_hidden()
+                                            .child(row_el),
+                                    )
+                                    .into_any_element()
+                            } else if v >= block_end {
+                                div()
+                                    .w_full()
+                                    .h(px(LIST_ROW_HEIGHT))
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .top(px(-hidden))
+                                            .h(px(LIST_ROW_HEIGHT))
+                                            .child(row_el),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                row_el
+                            }
+                        } else {
+                            div().w_full().h(px(LIST_ROW_HEIGHT)).into_any_element()
+                        };
+
+                        if v == last_slot && hidden > 0.5 {
+                            let extra = (hidden / LIST_ROW_HEIGHT).ceil() as usize;
+                            let first_tail = range.end.max(block_end);
+                            let last_tail = (range.end + extra).min(total);
+                            if first_tail < last_tail {
+                                let mut wrapper = div()
+                                    .w_full()
+                                    .h(px(LIST_ROW_HEIGHT))
+                                    .relative()
+                                    .child(base);
+                                for tail_v in first_tail..last_tail {
+                                    if let Some((entry, depth, row_ix)) = slot_row(this, tail_v) {
+                                        let row_el =
+                                            this.render_tree_row(&entry, depth + 1, row_ix, cx);
+                                        let top_rel =
+                                            (tail_v as f32 - v as f32) * LIST_ROW_HEIGHT - hidden;
+                                        wrapper = wrapper.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .top(px(top_rel))
+                                                .h(px(LIST_ROW_HEIGHT))
+                                                .child(row_el),
+                                        );
+                                    }
+                                }
+                                out.push(wrapper.into_any_element());
+                                continue;
+                            }
+                        }
+
+                        out.push(base);
+                    }
+                    out
                 }),
             )
             .with_sizing_behavior(gpui::ListSizingBehavior::Infer)

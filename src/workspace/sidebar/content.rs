@@ -236,17 +236,14 @@ impl MacosSidebar {
                 let is_collapsed = section.collapsed;
                 let is_hovered = self.hovered_section == Some(section_idx);
 
-                let chevron_icon = if is_collapsed {
-                    gpui::svg()
-                        .size(px(8.0))
-                        .path(Icon::ChevronRight.path())
-                        .text_color(theme.text_subtle)
-                } else {
-                    gpui::svg()
-                        .size(px(12.0))
-                        .path(Icon::ChevronDown.path())
-                        .text_color(theme.text_subtle)
-                };
+                let chevron_icon = gpui::svg()
+                    .size(px(9.0))
+                    .flex_none()
+                    .path(Icon::ChevronRightThin.path())
+                    .text_color(theme.text_subtle.opacity(0.85))
+                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                        if is_collapsed { 0.0 } else { 0.25 },
+                    )));
 
                 let sidebar = cx.entity().downgrade();
                 let on_hover = move |hovered: &bool, _: &mut Window, cx: &mut App| {

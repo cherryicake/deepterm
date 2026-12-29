@@ -23,6 +23,8 @@ const FIND_TTL: Duration = Duration::from_secs(30);
 const GIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 提交/修正可能触发用户 hook（跑测试、格式检查），给更长超时。
 const GIT_COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// 网络同步操作（fetch / pull / push）的超时。
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 /// diff 单侧内容的大小上限：超过后不再整文件读入，给只读提示。
 const DIFF_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// 一次传给 git 的路径数量上限，避免大批量文件撞 argv 长度限制。
@@ -50,6 +52,8 @@ const REPOSITORY_ENV: [&str; 13] = [
 
 /// status+numstat 合并命令两段输出之间的分隔标记（含前导 NUL）。
 const STATUS_NUMSTAT_MARKER: &[u8] = b"\0__DEEPTERM_NUMSTAT__\n";
+/// 远端合并命令中 staged numstat 与 unstaged numstat 之间的分隔标记。
+const STATUS_NUMSTAT_UNSTAGED_MARKER: &[u8] = b"\0__DEEPTERM_NUMSTAT_UNSTAGED__\n";
 
 /// 构造一次 `git` 调用，**不弹控制台窗口**（仅 windows 生效）。
 ///
@@ -100,7 +104,15 @@ fn decode_bytes_to_string(bytes: &[u8]) -> String {
 }
 
 type HeadCache = HashMap<String, (Instant, Option<String>)>;
-type StatusCache = HashMap<String, (Instant, GitStatus, Vec<(String, DiffStat)>)>;
+type StatusCache = HashMap<
+    String,
+    (
+        Instant,
+        GitStatus,
+        Vec<(String, DiffStat)>,
+        Vec<(String, DiffStat)>,
+    ),
+>;
 /// 键 = 远端会话标识 + 起始路径；值为 find 结果。
 type FindCache = HashMap<String, (Instant, Result<Option<GitRepository>, String>)>;
 
@@ -130,7 +142,12 @@ fn bounded_insert_head(cache: &mut HeadCache, key: String, value: (Instant, Opti
 fn bounded_insert_status(
     cache: &mut StatusCache,
     key: String,
-    value: (Instant, GitStatus, Vec<(String, DiffStat)>),
+    value: (
+        Instant,
+        GitStatus,
+        Vec<(String, DiffStat)>,
+        Vec<(String, DiffStat)>,
+    ),
 ) {
     cache.retain(|_, (at, ..)| at.elapsed() < STATUS_TTL);
     if cache.len() >= STATUS_CACHE_CAP && !cache.contains_key(&key) {
@@ -415,8 +432,8 @@ fn classify_bytes(bytes: &[u8]) -> DiffSideContent {
     DiffSideContent::Text(crate::editor::encoding::decode_bytes(bytes).text)
 }
 
-/// status + numstat 合并拉取的结果。
-type StatusAndNumstat = (GitStatus, Vec<(String, DiffStat)>);
+/// status + staged/unstaged numstat 合并拉取的结果。
+type StatusAndNumstat = (GitStatus, Vec<(String, DiffStat)>, Vec<(String, DiffStat)>);
 
 impl GitRepository {
     /// Find the git repository root starting from the given path.
@@ -579,28 +596,28 @@ impl GitRepository {
         Ok(GitStatus::parse(&stdout))
     }
 
-    /// 远端专用：一条命令同时取 status 与 numstat，结果进共享缓存。
+    /// 远端专用：一条命令同时取 status 与 staged/unstaged numstat，结果进共享缓存。
     /// status/numstat 两个入口都从这份缓存取，保证一次 SSH 往返。
     ///
-    /// 合并形式：`git status --porcelain=v2 --branch -z ... && printf '\0MARKER\n' && git diff --numstat HEAD`。
-    /// marker 自带前导 NUL，porcelain 输出本身以 NUL 结尾，切分稳定；
-    /// numstat 输出是行分隔文本。
+    /// 合并形式：`git status --porcelain=v2 --branch -z ... && printf '\0MARKER\n' && git diff --cached --numstat ... && printf '\0UNSTAGED_MARKER\n' && git diff --numstat ...`。
     fn status_and_numstat(&self) -> Result<StatusAndNumstat, String> {
         let key = self.cache_key();
-        if let Some((at, cached_status, cached_stat)) = status_cache().lock().get(&key).cloned()
+        if let Some((at, cached_status, cached_staged, cached_unstaged)) =
+            status_cache().lock().get(&key).cloned()
             && at.elapsed() < STATUS_TTL
         {
-            return Ok((cached_status, cached_stat));
+            return Ok((cached_status, cached_staged, cached_unstaged));
         }
         let GitBackend::Remote { config } = &self.backend else {
-            // 本地退化为两条独立命令（本地进程开销可忽略）。
             let status = self.status_uncached()?;
-            let numstat = self.diff_stat_uncached()?;
-            return Ok((status, numstat));
+            let staged = self.diff_stat_staged_uncached()?;
+            let unstaged = self.diff_stat_unstaged_uncached()?;
+            return Ok((status, staged, unstaged));
         };
         let command = format!(
             "cd {} && GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 --branch --untracked-files=all -z -- . \
-             && printf '\\0__DEEPTERM_NUMSTAT__\\n' && (git diff --numstat --no-renames HEAD || true)",
+             && printf '\\0__DEEPTERM_NUMSTAT__\\n' && (git diff --cached --numstat --no-renames || true) \
+             && printf '\\0__DEEPTERM_NUMSTAT_UNSTAGED__\\n' && (git diff --numstat --no-renames || true)",
             shell_quote(&self.root),
         );
         let raw = sftp_fs::with_cached_session(config, |session| {
@@ -615,22 +632,49 @@ impl GitRepository {
             return Err("git status 合并输出缺少分隔标记".to_string());
         };
         let status_text = decode_bytes_to_string(&bytes[..pos]);
-        let numstat_text = decode_bytes_to_string(&bytes[pos + STATUS_NUMSTAT_MARKER.len()..]);
+        let rest = &bytes[pos + STATUS_NUMSTAT_MARKER.len()..];
+        let (staged_text, unstaged_text) =
+            if let Some(u_pos) = find_subslice(rest, STATUS_NUMSTAT_UNSTAGED_MARKER) {
+                (
+                    decode_bytes_to_string(&rest[..u_pos]),
+                    decode_bytes_to_string(&rest[u_pos + STATUS_NUMSTAT_UNSTAGED_MARKER.len()..]),
+                )
+            } else {
+                (decode_bytes_to_string(rest), String::new())
+            };
         let status = GitStatus::parse(&status_text);
-        let numstat = parse_numstat(&numstat_text);
+        let staged = parse_numstat(&staged_text);
+        let unstaged = parse_numstat(&unstaged_text);
         {
             let mut cache = status_cache().lock();
             bounded_insert_status(
                 &mut cache,
                 key,
-                (Instant::now(), status.clone(), numstat.clone()),
+                (
+                    Instant::now(),
+                    status.clone(),
+                    staged.clone(),
+                    unstaged.clone(),
+                ),
             );
         }
-        Ok((status, numstat))
+        Ok((status, staged, unstaged))
     }
 
     fn diff_stat_uncached(&self) -> Result<Vec<(String, DiffStat)>, String> {
         self.run_git(&["diff", "--numstat", "--no-renames", "HEAD"])
+            .map(|s| parse_numstat(&s))
+            .or(Ok(Vec::new()))
+    }
+
+    fn diff_stat_staged_uncached(&self) -> Result<Vec<(String, DiffStat)>, String> {
+        self.run_git(&["diff", "--cached", "--numstat", "--no-renames"])
+            .map(|s| parse_numstat(&s))
+            .or(Ok(Vec::new()))
+    }
+
+    fn diff_stat_unstaged_uncached(&self) -> Result<Vec<(String, DiffStat)>, String> {
+        self.run_git(&["diff", "--numstat", "--no-renames"])
             .map(|s| parse_numstat(&s))
             .or(Ok(Vec::new()))
     }
@@ -664,15 +708,32 @@ impl GitRepository {
     }
 
     /// Get diff stat for all files using `git diff --numstat` (remote has 5s cache).
-    ///
-    /// 注意缓存命中条件不能加 `!cached.is_empty()`：只有未跟踪改动的仓库
-    /// numstat 恒为空，那是合法结果而非未缓存——加了条件会让这类仓库
-    /// 每次轮询都真跑一次远端命令。
     pub fn diff_stat(&self) -> Result<Vec<(String, DiffStat)>, String> {
         if matches!(&self.backend, GitBackend::Local) {
             return self.diff_stat_uncached();
         }
-        Ok(self.status_and_numstat()?.1)
+        let (_, staged, unstaged) = self.status_and_numstat()?;
+        let mut combined: HashMap<String, DiffStat> = HashMap::new();
+        for (path, stat) in staged.into_iter().chain(unstaged) {
+            let entry = combined.entry(path).or_default();
+            entry.added += stat.added;
+            entry.deleted += stat.deleted;
+        }
+        let mut result: Vec<(String, DiffStat)> = combined.into_iter().collect();
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(result)
+    }
+
+    /// 分别获取已暂存（`git diff --cached --numstat`）和未暂存（`git diff --numstat`）的行数统计。
+    /// 远端复用 `status_and_numstat` 共享缓存，零额外 SSH 往返。
+    pub fn diff_stat_split(&self) -> Result<(Vec<(String, DiffStat)>, Vec<(String, DiffStat)>), String> {
+        if matches!(&self.backend, GitBackend::Local) {
+            let staged = self.diff_stat_staged_uncached()?;
+            let unstaged = self.diff_stat_unstaged_uncached()?;
+            return Ok((staged, unstaged));
+        }
+        let (_, staged, unstaged) = self.status_and_numstat()?;
+        Ok((staged, unstaged))
     }
 
     /// 单个路径的 git 状态（`has_staged` 判定用；远端随 status 缓存）。
@@ -1848,6 +1909,564 @@ impl GitRepository {
             }
         }
     }
+
+    // ---- P1: 远端同步、分支管理、提交历史与贮藏列表 ----
+
+    /// 从远端拉取最新引用并清理已删除的远端分支（`git fetch --prune`）。
+    pub fn fetch(&self) -> Result<(), String> {
+        self.run_git_with_timeout(&["fetch", "--prune"], GIT_NETWORK_TIMEOUT)
+            .map_err(|e| format!("拉取远端引用失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 从上游拉取并合并（`git pull`）。
+    pub fn pull(&self) -> Result<(), String> {
+        self.run_git_with_timeout(&["pull"], GIT_NETWORK_TIMEOUT)
+            .map_err(|e| format!("拉取失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 推送当前分支到远端；若尚未设置上游且 `publish_if_no_upstream` 为 true，
+    /// 自动执行 `git push -u origin HEAD` 发布分支。
+    pub fn push(&self, publish_if_no_upstream: bool) -> Result<(), String> {
+        let has_upstream = self
+            .run_git(&["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .is_ok();
+        let res = if !has_upstream && publish_if_no_upstream {
+            self.run_git_with_timeout(&["push", "-u", "origin", "HEAD"], GIT_NETWORK_TIMEOUT)
+        } else {
+            self.run_git_with_timeout(&["push"], GIT_NETWORK_TIMEOUT)
+        };
+        res.map_err(|e| format!("推送失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 列出所有本地与远端分支（当前分支优先，其次本地、再远端，各自按最近提交排序）。
+    pub fn list_branches(&self) -> Result<Vec<BranchItem>, String> {
+        let output = self.run_git(&[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(HEAD)%09%(refname:short)%09%(refname)%09%(upstream:short)",
+            "refs/heads",
+            "refs/remotes",
+        ])?;
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
+        for line in output.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let head = parts.next().unwrap_or("").trim();
+            let short = parts.next().unwrap_or("").trim();
+            let full = parts.next().unwrap_or("").trim();
+            let upstream = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if short.is_empty() || full.ends_with("/HEAD") {
+                continue;
+            }
+            let is_remote = full.starts_with("refs/remotes/");
+            let item = BranchItem {
+                name: short.to_string(),
+                is_current: head == "*",
+                is_remote,
+                upstream,
+            };
+            if is_remote {
+                remote.push(item);
+            } else {
+                local.push(item);
+            }
+        }
+        if let Some(pos) = local.iter().position(|b| b.is_current)
+            && pos > 0
+        {
+            let current = local.remove(pos);
+            local.insert(0, current);
+        }
+        local.extend(remote);
+        Ok(local)
+    }
+
+    /// 切换分支（远端分支自动尝试创建本地跟踪分支，若本地已存在同名分支则直接切换）。
+    pub fn checkout_branch(&self, name: &str, is_remote: bool) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("分支名不能为空".to_string());
+        }
+        if is_remote {
+            if self.run_git(&["checkout", "--track", name]).is_err() {
+                let local_name = name.split_once('/').map(|(_, rest)| rest).unwrap_or(name);
+                self.run_git(&["checkout", local_name])
+                    .map_err(|e| format!("切换分支失败：{e}"))?;
+            }
+        } else {
+            self.run_git(&["checkout", name])
+                .map_err(|e| format!("切换分支失败：{e}"))?;
+        }
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 基于当前 HEAD 创建并切换到新分支（`git checkout -b`）。
+    pub fn create_branch(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("分支名不能为空".to_string());
+        }
+        self.run_git(&["checkout", "-b", name])
+            .map_err(|e| format!("创建分支失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 删除本地分支（`git branch -d` 或 `-D`）。
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("分支名不能为空".to_string());
+        }
+        let flag = if force { "-D" } else { "-d" };
+        self.run_git(&["branch", flag, name])
+            .map_err(|e| format!("删除分支失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 获取最近 `limit` 条提交历史；尚无提交的空仓库返回空列表。
+    pub fn log(&self, limit: usize) -> Result<Vec<CommitEntry>, String> {
+        let limit_str = limit.max(1).to_string();
+        let output = match self.run_git(&[
+            "log",
+            "-n",
+            &limit_str,
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%D%x1e",
+        ]) {
+            Ok(out) => out,
+            Err(e) if e.contains("does not have any commits yet") => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut commits = Vec::new();
+        for record in output.split('\x1e') {
+            let record = record.trim();
+            if record.is_empty() {
+                continue;
+            }
+            let mut fields = record.split('\x1f');
+            let Some(hash) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let short_hash = fields.next().unwrap_or("").trim().to_string();
+            let subject = fields.next().unwrap_or("").trim().to_string();
+            let author = fields.next().unwrap_or("").trim().to_string();
+            let relative_time = fields.next().unwrap_or("").trim().to_string();
+            let refs_raw = fields.next().unwrap_or("").trim();
+            let refs = refs_raw
+                .split(", ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| r.strip_prefix("HEAD -> ").unwrap_or(r).to_string())
+                .collect();
+            commits.push(CommitEntry {
+                hash: hash.to_string(),
+                short_hash,
+                subject,
+                author,
+                relative_time,
+                refs,
+            });
+        }
+        Ok(commits)
+    }
+
+    /// 获取指定提交改动的文件列表（含初始提交 `--root`）。
+    pub fn commit_files(&self, hash: &str) -> Result<Vec<CommitFileEntry>, String> {
+        let output = self.run_git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "--root",
+            hash,
+        ])?;
+        let mut files = Vec::new();
+        for line in output.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            let Some(status_str) = parts.next() else {
+                continue;
+            };
+            let status = status_str.chars().next().unwrap_or('M');
+            let Some(path) = parts.last().filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            files.push(CommitFileEntry {
+                status,
+                path: path.to_string(),
+            });
+        }
+        Ok(files)
+    }
+
+    /// 获取贮藏列表（`git stash list`）。
+    pub fn stash_list(&self) -> Result<Vec<StashEntry>, String> {
+        let output = self
+            .run_git(&["stash", "list", "--format=%gd%x1f%gs%x1f%ar%x1e"])
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for record in output.split('\x1e') {
+            let record = record.trim();
+            if record.is_empty() {
+                continue;
+            }
+            let mut fields = record.split('\x1f');
+            let Some(reference) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let message = fields.next().unwrap_or("").trim().to_string();
+            let relative_time = fields.next().unwrap_or("").trim().to_string();
+            entries.push(StashEntry {
+                reference: reference.to_string(),
+                message,
+                relative_time,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// 应用指定贮藏但不删除（`git stash apply <ref>`）。
+    pub fn stash_apply(&self, reference: &str) -> Result<(), String> {
+        self.run_git(&["stash", "apply", reference])
+            .map_err(|e| format!("应用贮藏失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 弹出指定贮藏（`git stash pop <ref>`）。
+    pub fn stash_pop_ref(&self, reference: &str) -> Result<(), String> {
+        self.run_git(&["stash", "pop", reference])
+            .map_err(|e| format!("弹出贮藏失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 删除指定贮藏（`git stash drop <ref>`）。
+    pub fn stash_drop(&self, reference: &str) -> Result<(), String> {
+        self.run_git(&["stash", "drop", reference])
+            .map_err(|e| format!("删除贮藏失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    // ---- P2: 提交单文件只读 Diff、Worktree 管理、撤销上次提交、进行中操作检测 ----
+
+    /// 读取指定 revision 下的单个文件内容（用于历史提交只读 Diff 预览）。
+    /// 路径在该 revision 不存在（初始提交、新增或删除）时返回空串；二进制文件返回占位提示。
+    fn rev_file_text(&self, rev_spec: &str) -> String {
+        let Ok(bytes) = self.backend.execute_bytes(&["show", rev_spec], &self.root) else {
+            return String::new();
+        };
+        if bytes.is_empty() {
+            return String::new();
+        }
+        if bytes.len() as u64 > DIFF_MAX_BYTES {
+            return format!(
+                "<文件过大（超过 {} MB），无法显示文本差异>",
+                DIFF_MAX_BYTES / (1024 * 1024)
+            );
+        }
+        if sftp_fs::is_binary_bytes(&bytes) {
+            return "<二进制文件，无法显示文本差异>".to_string();
+        }
+        encoding::decode_bytes(&bytes).text
+    }
+
+    /// 获取指定提交某文件的 `(父提交内容, 当前提交内容)`，供只读 Diff 视图对比。
+    /// 初始提交或新增文件时父侧为空串；删除文件时当前侧为空串。
+    pub fn commit_file_contents(&self, hash: &str, path: &str) -> Result<(String, String), String> {
+        let hash = hash.trim();
+        let path = path.trim();
+        if hash.is_empty() || path.is_empty() {
+            return Err("提交哈希或文件路径不能为空".to_string());
+        }
+        let parent_ref = format!("{hash}^:{path}");
+        let commit_ref = format!("{hash}:{path}");
+        let old = self.rev_file_text(&parent_ref);
+        let new = self.rev_file_text(&commit_ref);
+        Ok((old, new))
+    }
+
+    /// 列出仓库的所有工作树（解析 `git worktree list --porcelain`）。
+    pub fn list_worktrees(&self) -> Result<Vec<WorktreeItem>, String> {
+        let output = self
+            .run_git(&["worktree", "list", "--porcelain"])
+            .map_err(|e| format!("获取工作树列表失败：{e}"))?;
+        let mut items = Vec::new();
+        let mut current: Option<WorktreeItem> = None;
+
+        for line in output.lines() {
+            let line = line.trim_end();
+            if line.is_empty() {
+                if let Some(item) = current.take() {
+                    items.push(item);
+                }
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("worktree ") {
+                if let Some(item) = current.take() {
+                    items.push(item);
+                }
+                let is_main = items.is_empty();
+                current = Some(WorktreeItem {
+                    path: path.trim().to_string(),
+                    head: String::new(),
+                    branch: None,
+                    is_main,
+                    is_detached: false,
+                    is_bare: false,
+                    is_locked: false,
+                    is_prunable: false,
+                });
+            } else if let Some(item) = current.as_mut() {
+                if let Some(head) = line.strip_prefix("HEAD ") {
+                    item.head = head.trim().chars().take(7).collect();
+                } else if let Some(branch) = line.strip_prefix("branch ") {
+                    let b = branch.trim();
+                    item.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+                } else if line == "detached" {
+                    item.is_detached = true;
+                } else if line == "bare" {
+                    item.is_bare = true;
+                } else if line == "locked" || line.starts_with("locked ") {
+                    item.is_locked = true;
+                } else if line == "prunable" || line.starts_with("prunable ") {
+                    item.is_prunable = true;
+                }
+            }
+        }
+        if let Some(item) = current.take() {
+            items.push(item);
+        }
+        Ok(items)
+    }
+
+    /// 创建新工作树。
+    /// - `create_branch = true` 且提供了分支名：`git worktree add -b <branch> <path>`
+    /// - `create_branch = false` 且提供了分支名：`git worktree add <path> <branch>`
+    /// - 未提供分支名：`git worktree add --detach <path>`
+    pub fn add_worktree(
+        &self,
+        path: &str,
+        branch: Option<&str>,
+        create_branch: bool,
+    ) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("工作树路径不能为空".to_string());
+        }
+        let branch = branch.map(str::trim).filter(|s| !s.is_empty());
+        let res = match (branch, create_branch) {
+            (Some(b), true) => self.run_git(&["worktree", "add", "-b", b, path]),
+            (Some(b), false) => self.run_git(&["worktree", "add", path, b]),
+            (None, _) => self.run_git(&["worktree", "add", "--detach", path]),
+        };
+        res.map_err(|e| format!("创建工作树失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 移除指定工作树（`git worktree remove [--force] <path>`）。
+    pub fn remove_worktree(&self, path: &str, force: bool) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("工作树路径不能为空".to_string());
+        }
+        let res = if force {
+            self.run_git(&["worktree", "remove", "--force", path])
+        } else {
+            self.run_git(&["worktree", "remove", path])
+        };
+        res.map_err(|e| format!("移除工作树失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 撤销最近一次提交，并将该提交的改动保留在暂存区（`git reset --soft HEAD~1`）。
+    pub fn soft_reset_last_commit(&self) -> Result<(), String> {
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD~1"])
+            .is_err()
+        {
+            return Err("无法撤销初始提交（没有父提交）".to_string());
+        }
+        self.run_git(&["reset", "--soft", "HEAD~1"])
+            .map_err(|e| format!("撤销上次提交失败：{e}"))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+
+    /// 检测仓库当前是否处于进行中的合并/变基/拣选/回退状态。
+    pub fn in_progress_operation(&self) -> Option<GitInProgressOp> {
+        match &self.backend {
+            GitBackend::Local => {
+                let out = self
+                    .run_git(&[
+                        "rev-parse",
+                        "--git-path",
+                        "MERGE_HEAD",
+                        "--git-path",
+                        "rebase-merge",
+                        "--git-path",
+                        "rebase-apply",
+                        "--git-path",
+                        "CHERRY_PICK_HEAD",
+                        "--git-path",
+                        "REVERT_HEAD",
+                    ])
+                    .ok()?;
+                let paths: Vec<PathBuf> = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|p| {
+                        let pb = PathBuf::from(p);
+                        if pb.is_absolute() {
+                            pb
+                        } else {
+                            Path::new(&self.root).join(pb)
+                        }
+                    })
+                    .collect();
+                if paths.first().is_some_and(|p| p.exists()) {
+                    return Some(GitInProgressOp::Merge);
+                }
+                if paths.get(1).is_some_and(|p| p.exists())
+                    || paths.get(2).is_some_and(|p| p.exists())
+                {
+                    return Some(GitInProgressOp::Rebase);
+                }
+                if paths.get(3).is_some_and(|p| p.exists()) {
+                    return Some(GitInProgressOp::CherryPick);
+                }
+                if paths.get(4).is_some_and(|p| p.exists()) {
+                    return Some(GitInProgressOp::Revert);
+                }
+                None
+            }
+            GitBackend::Remote { config } => {
+                let cmd = format!(
+                    "cd {} && g=$(git rev-parse --git-dir 2>/dev/null) && 
+                     if [ -e \"$g/MERGE_HEAD\" ]; then echo merge; 
+                     elif [ -d \"$g/rebase-merge\" ] || [ -d \"$g/rebase-apply\" ]; then echo rebase; 
+                     elif [ -e \"$g/CHERRY_PICK_HEAD\" ]; then echo cherry-pick; 
+                     elif [ -e \"$g/REVERT_HEAD\" ]; then echo revert; fi",
+                    shell_quote(&self.root)
+                );
+                let raw = sftp_fs::with_cached_session(config, |session| {
+                    session.execute_command_bytes(&cmd, REMOTE_GIT_TIMEOUT)
+                })
+                .ok()?;
+                match decode_bytes_to_string(&raw.stdout).trim() {
+                    "merge" => Some(GitInProgressOp::Merge),
+                    "rebase" => Some(GitInProgressOp::Rebase),
+                    "cherry-pick" => Some(GitInProgressOp::CherryPick),
+                    "revert" => Some(GitInProgressOp::Revert),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// 中止当前进行中的合并/变基/拣选/回退操作。
+    pub fn abort_operation(&self, op: GitInProgressOp) -> Result<(), String> {
+        let args: &[&str] = match op {
+            GitInProgressOp::Merge => &["merge", "--abort"],
+            GitInProgressOp::Rebase => &["rebase", "--abort"],
+            GitInProgressOp::CherryPick => &["cherry-pick", "--abort"],
+            GitInProgressOp::Revert => &["revert", "--abort"],
+        };
+        self.run_git(args)
+            .map_err(|e| format!("中止{}失败：{e}", op.label()))?;
+        self.invalidate_status_cache();
+        Ok(())
+    }
+}
+
+/// 分支列表项（本地或远端分支）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchItem {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub upstream: Option<String>,
+}
+
+/// 提交历史列表项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author: String,
+    pub relative_time: String,
+    pub refs: Vec<String>,
+}
+
+/// 单次提交中的变更文件项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitFileEntry {
+    pub status: char,
+    pub path: String,
+}
+
+/// 贮藏列表项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashEntry {
+    pub reference: String,
+    pub message: String,
+    pub relative_time: String,
+}
+
+/// 工作树列表项（`git worktree list --porcelain`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeItem {
+    pub path: String,
+    pub head: String,
+    pub branch: Option<String>,
+    pub is_main: bool,
+    pub is_detached: bool,
+    pub is_bare: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+}
+
+/// 进行中的仓库级操作状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitInProgressOp {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl GitInProgressOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "合并",
+            Self::Rebase => "变基",
+            Self::CherryPick => "拣选",
+            Self::Revert => "回退",
+        }
+    }
 }
 
 fn execute_local_git(args: &[&str], cwd: &str) -> Result<String, String> {
@@ -2904,5 +3523,196 @@ mod tests {
         let key_b = connection_key(Some(&config));
         assert_ne!(key_a, key_b, "不同主机必须使用不同缓存键");
         assert!(!key_a.contains("secret"), "缓存键不得包含凭据");
+    }
+
+    #[test]
+    fn test_branch_crud_and_log_and_stash_list() {
+        let temp = temp_dir("deepterm-git-p1");
+        init_repo(&temp);
+        let repo = GitRepository::find(&temp, true, None)
+            .unwrap()
+            .expect("should find repo");
+
+        // 空仓库 log 应返回空列表而非错误
+        assert!(repo.log(20).unwrap().is_empty());
+
+        std::fs::write(temp.join("a.txt"), "v1\n").unwrap();
+        repo.stage(&["a.txt"]).unwrap();
+        repo.commit("first commit").unwrap();
+
+        // 创建并切换分支
+        repo.create_branch("feat/p1").unwrap();
+        assert_eq!(repo.branch_name().as_deref(), Some("feat/p1"));
+        let branches = repo.list_branches().unwrap();
+        assert!(branches.len() >= 2);
+        assert!(branches[0].is_current && branches[0].name == "feat/p1");
+
+        // 切回原分支并删除 feat/p1
+        let base_branch = branches
+            .iter()
+            .find(|b| !b.is_current && !b.is_remote)
+            .unwrap()
+            .name
+            .clone();
+        repo.checkout_branch(&base_branch, false).unwrap();
+        assert_eq!(repo.branch_name().as_deref(), Some(base_branch.as_str()));
+        repo.delete_branch("feat/p1", false).unwrap();
+        assert!(!repo.list_branches().unwrap().iter().any(|b| b.name == "feat/p1"));
+
+        // 提交历史与提交文件清单
+        std::fs::write(temp.join("b.txt"), "hello\n").unwrap();
+        repo.stage(&["b.txt"]).unwrap();
+        repo.commit("second commit").unwrap();
+        let commits = repo.log(10).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].subject, "second commit");
+        let files = repo.commit_files(&commits[0].hash).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "b.txt");
+        assert_eq!(files[0].status, 'A');
+
+        // 贮藏列表、apply、drop
+        std::fs::write(temp.join("a.txt"), "v2-stash\n").unwrap();
+        repo.stash_push(Some("wip-p1")).unwrap();
+        let stashes = repo.stash_list().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].reference, "stash@{0}");
+        assert!(stashes[0].message.contains("wip-p1"));
+
+        repo.stash_apply("stash@{0}").unwrap();
+        assert_eq!(std::fs::read_to_string(temp.join("a.txt")).unwrap(), "v2-stash\n");
+        repo.stash_drop("stash@{0}").unwrap();
+        assert!(repo.stash_list().unwrap().is_empty());
+
+        cleanup(&temp);
+    }
+
+    #[test]
+    fn test_commit_file_contents_initial_modified_deleted() {
+        let temp = temp_dir("deepterm-git-commit-diff");
+        init_repo(&temp);
+        let repo = GitRepository::find(&temp, true, None)
+            .unwrap()
+            .expect("should find repo");
+
+        // 初始提交：父侧应为空
+        std::fs::write(temp.join("doc.txt"), "v1\n").unwrap();
+        repo.stage(&["doc.txt"]).unwrap();
+        repo.commit("initial").unwrap();
+
+        // 修改提交：父侧 v1，当前侧 v2
+        std::fs::write(temp.join("doc.txt"), "v2\n").unwrap();
+        repo.stage(&["doc.txt"]).unwrap();
+        repo.commit("modify").unwrap();
+
+        // 删除提交：父侧 v2，当前侧为空
+        std::fs::remove_file(temp.join("doc.txt")).unwrap();
+        repo.stage(&["doc.txt"]).unwrap();
+        repo.commit("delete").unwrap();
+
+        let commits = repo.log(10).unwrap();
+        assert_eq!(commits.len(), 3);
+
+        let (old_del, new_del) = repo.commit_file_contents(&commits[0].hash, "doc.txt").unwrap();
+        assert_eq!((old_del.as_str(), new_del.as_str()), ("v2\n", ""));
+
+        let (old_mod, new_mod) = repo.commit_file_contents(&commits[1].hash, "doc.txt").unwrap();
+        assert_eq!((old_mod.as_str(), new_mod.as_str()), ("v1\n", "v2\n"));
+
+        let (old_init, new_init) = repo.commit_file_contents(&commits[2].hash, "doc.txt").unwrap();
+        assert_eq!((old_init.as_str(), new_init.as_str()), ("", "v1\n"));
+
+        cleanup(&temp);
+    }
+
+    #[test]
+    fn test_worktree_list_add_remove_and_soft_reset() {
+        let temp = temp_dir("deepterm-git-worktree");
+        let wt_dir = temp_dir("deepterm-git-worktree-extra");
+        init_repo(&temp);
+        let repo = GitRepository::find(&temp, true, None)
+            .unwrap()
+            .expect("should find repo");
+
+        std::fs::write(temp.join("a.txt"), "v1\n").unwrap();
+        repo.stage(&["a.txt"]).unwrap();
+        repo.commit("c1").unwrap();
+
+        // 初始提交无法 soft reset
+        assert!(repo.soft_reset_last_commit().is_err());
+
+        // 第二个提交可以 soft reset，改动保留在暂存区
+        std::fs::write(temp.join("a.txt"), "v2\n").unwrap();
+        repo.stage(&["a.txt"]).unwrap();
+        repo.commit("c2").unwrap();
+        assert_eq!(repo.log(10).unwrap().len(), 2);
+        repo.soft_reset_last_commit().unwrap();
+        assert_eq!(repo.log(10).unwrap().len(), 1);
+        let status = repo.status().unwrap();
+        assert_eq!(status.len(), 1);
+        assert!(status[0].status.has_staged_changes());
+        repo.commit("c2-recommit").unwrap();
+
+        // Worktree 列表、新增、移除
+        let list0 = repo.list_worktrees().unwrap();
+        assert_eq!(list0.len(), 1);
+        assert!(list0[0].is_main);
+
+        repo.add_worktree(wt_dir.to_str().unwrap(), Some("wt-branch"), true)
+            .unwrap();
+        let list1 = repo.list_worktrees().unwrap();
+        assert_eq!(list1.len(), 2);
+        assert!(list1.iter().any(|w| w.branch.as_deref() == Some("wt-branch") && !w.is_main));
+
+        repo.remove_worktree(wt_dir.to_str().unwrap(), false).unwrap();
+        let list2 = repo.list_worktrees().unwrap();
+        assert_eq!(list2.len(), 1);
+
+        cleanup(&wt_dir);
+        cleanup(&temp);
+    }
+
+    #[test]
+    fn test_in_progress_merge_detect_and_abort() {
+        let temp = temp_dir("deepterm-git-inprogress");
+        init_repo(&temp);
+        let repo = GitRepository::find(&temp, true, None)
+            .unwrap()
+            .expect("should find repo");
+
+        std::fs::write(temp.join("f.txt"), "base\n").unwrap();
+        repo.stage(&["f.txt"]).unwrap();
+        repo.commit("base").unwrap();
+        assert_eq!(repo.in_progress_operation(), None);
+
+        repo.create_branch("side").unwrap();
+        std::fs::write(temp.join("f.txt"), "side\n").unwrap();
+        repo.stage(&["f.txt"]).unwrap();
+        repo.commit("side").unwrap();
+
+        let base_branch = repo
+            .list_branches()
+            .unwrap()
+            .into_iter()
+            .find(|b| !b.is_current && !b.is_remote)
+            .unwrap()
+            .name;
+        repo.checkout_branch(&base_branch, false).unwrap();
+        std::fs::write(temp.join("f.txt"), "main\n").unwrap();
+        repo.stage(&["f.txt"]).unwrap();
+        repo.commit("main").unwrap();
+
+        let out = Command::new("git")
+            .args(["merge", "side"])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "应制造合并冲突");
+
+        assert_eq!(repo.in_progress_operation(), Some(GitInProgressOp::Merge));
+        repo.abort_operation(GitInProgressOp::Merge).unwrap();
+        assert_eq!(repo.in_progress_operation(), None);
+
+        cleanup(&temp);
     }
 }

@@ -691,6 +691,23 @@ impl AppWindow {
                         }
                     });
                 }
+                SidebarEvent::OpenCommitDiff {
+                    hash,
+                    short_hash,
+                    path,
+                    repo,
+                } => {
+                    let editor = editor_for_open.clone();
+                    let (hash, short_hash, path, repo) =
+                        (hash.clone(), short_hash.clone(), path.clone(), repo.clone());
+                    window.defer(cx, move |window, cx| {
+                        if let Some(editor) = editor.upgrade() {
+                            editor.update(cx, |e, cx| {
+                                e.open_commit_file_diff(hash, short_hash, path, repo, window, cx)
+                            });
+                        }
+                    });
+                }
                 SidebarEvent::GitIndexChanged { path } => {
                     // Git 面板已经自行刷新列表，这里让编辑器重算行标记；
                     // 放弃更改还会改变工作区内容，已打开的 diff 页一并刷新。
