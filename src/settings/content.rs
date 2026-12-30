@@ -26,6 +26,8 @@ pub struct SettingsContent {
     pub markdown: MarkdownContent,
     /// 语言服务器配置。缺省时走 [`crate::editor::lsp::registry`] 的内置默认表。
     pub lsp: LspContent,
+    /// 应用自动更新检查偏好与已跳过版本。
+    pub update: UpdateContent,
 }
 
 impl SettingsContent {
@@ -42,6 +44,7 @@ impl SettingsContent {
         merge(&mut self.vim, &other.vim);
         merge(&mut self.markdown, &other.markdown);
         merge(&mut self.lsp, &other.lsp);
+        merge(&mut self.update, &other.update);
     }
 }
 
@@ -372,6 +375,39 @@ impl Settings for MarkdownContent {
 impl Settings for LspContent {
     fn from_settings(content: &SettingsContent) -> Self {
         content.lsp.clone()
+    }
+}
+
+// ============================== update ==============================
+
+/// 应用更新检查设置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateContent {
+    /// 启动时在后台自动检查新版本（默认开启）。
+    #[serde(default = "default_update_auto_check")]
+    pub auto_check: bool,
+    /// 用户点击「跳过此版本」后记录的版本号；手动检查不受此限制。
+    #[serde(default)]
+    pub skipped_version: String,
+}
+
+fn default_update_auto_check() -> bool {
+    true
+}
+
+impl Default for UpdateContent {
+    fn default() -> Self {
+        Self {
+            auto_check: default_update_auto_check(),
+            skipped_version: String::new(),
+        }
+    }
+}
+
+impl Settings for UpdateContent {
+    fn from_settings(content: &SettingsContent) -> Self {
+        content.update.clone()
     }
 }
 

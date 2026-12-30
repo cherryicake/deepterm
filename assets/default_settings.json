@@ -43,5 +43,9 @@
   "lsp": {
     "enabled": false,
     "servers": {}
+  },
+  "update": {
+    "auto_check": true,
+    "skipped_version": ""
   }
 }

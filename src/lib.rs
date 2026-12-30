@@ -29,6 +29,7 @@ pub mod ssh_view;
 pub mod terminal;
 pub mod terminal_view;
 pub mod theme;
+pub mod updater;
 pub mod workspace;
 
 /// 独立 crate 的转发。
@@ -43,6 +44,7 @@ pub use daemon;
 pub use ssh;
 pub use support as utils;
 
+pub use updater::CheckForUpdates;
 pub use workspace::app_window::{AppWindow, NewWindow, OpenSettings, Quit};
 
 /// 测试二进制的分配计数器装配（见 [`utils::alloc_probe`]）。
@@ -80,6 +82,7 @@ pub fn init(cx: &mut gpui::App) {
     workspace::init(cx);
     editor::init(cx);
     workspace::window_manager::WindowManager::init(cx);
+    updater::init(cx);
 
     // macOS 的 Cmd+Q 走平台原生退出，不保证经过 `actions!(Quit)`；只靠
     // 快捷键 Action 补存会漏掉用户最常见的退出路径。退出钩子在任何退出

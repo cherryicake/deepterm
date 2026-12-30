@@ -3,9 +3,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use deepterm::{
-    AppWindow, NewWindow, OpenSettings, Quit, builtin_commands::executor::init_global_executor,
-    settings_view::SettingsPage, ssh_view::picker::ShowSshPicker,
-    workspace::window_manager::WindowManager,
+    AppWindow, CheckForUpdates, NewWindow, OpenSettings, Quit,
+    builtin_commands::executor::init_global_executor, settings_view::SettingsPage,
+    ssh_view::picker::ShowSshPicker, updater, workspace::window_manager::WindowManager,
 };
 use gpui::App;
 
@@ -123,6 +123,8 @@ fn main() {
             cx.set_menus(vec![gpui::Menu {
                 name: "DeepTerm".into(),
                 items: vec![
+                    gpui::MenuItem::action("检查更新…", CheckForUpdates),
+                    gpui::MenuItem::separator(),
                     gpui::MenuItem::action("设置…", OpenSettings),
                     gpui::MenuItem::separator(),
                     gpui::MenuItem::action("新建窗口", NewWindow),
@@ -131,6 +133,9 @@ fn main() {
                 ],
                 disabled: false,
             }]);
+            cx.on_action(|_: &CheckForUpdates, cx| {
+                updater::check_for_updates(updater::CheckTrigger::ManualMenu, cx);
+            });
             cx.on_action(|_: &OpenSettings, cx| {
                 WindowManager::open_settings_window(cx, SettingsPage::General);
             });
@@ -166,6 +171,7 @@ fn main() {
                 }
             }
             WindowManager::open_window(cx, open_paths);
+            updater::schedule_auto_check(cx);
             cx.activate(true);
         });
 }

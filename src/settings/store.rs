@@ -147,6 +147,7 @@ impl SettingsStore {
         self.register::<super::content::VimContent>();
         self.register::<super::content::MarkdownContent>();
         self.register::<super::content::LspContent>();
+        self.register::<super::content::UpdateContent>();
     }
 
     pub fn register<T: Settings>(&mut self) {

@@ -124,7 +124,7 @@ impl SettingsPage {
             return true;
         }
         let haystack = match self {
-            Self::General => "通用 general about 版本 配置 settings",
+            Self::General => "通用 general about 版本 配置 更新 检查更新 settings update check upgrade",
             Self::RemoteHosts => "远程主机 主机 服务器 ssh host hosts remote server 文件夹",
             Self::Keychain => "钥匙串 密钥 身份 凭据 私钥 密码 keychain key identity credential",
             Self::Themes => "主题 配色 外观 深色 浅色 theme appearance color scheme dark light",
@@ -714,6 +714,13 @@ impl SettingsWindow {
             cx.notify();
         });
         self._subscriptions.push(modal_sub);
+
+        if let Some(checker) = crate::updater::global_checker(cx) {
+            let update_sub = cx.observe(&checker, |_this, _, cx| {
+                cx.notify();
+            });
+            self._subscriptions.push(update_sub);
+        }
 
         let term_size_sub = cx.subscribe(
             &self.font_size_input.clone(),

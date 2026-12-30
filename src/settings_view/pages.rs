@@ -9,15 +9,16 @@ use gpui::{AnyElement, Context, MouseButton, Window, div, px};
 use crate::assets::Icon;
 use crate::components::input::EditorInput;
 use crate::settings::{
-    EditorContent, MarkdownContent, SettingsStore, TerminalContent, VimContent,
+    EditorContent, FontState, MarkdownContent, SettingsStore, TerminalContent, UpdateContent,
+    VimContent,
 };
-use crate::settings::FontState;
 use crate::theme::{ActiveTheme, ThemeAppearance, ThemeState};
+use crate::updater::{CheckTrigger, UpdateStatus};
 
 use super::controls::{
     AppearancePreviewKind, appearance_preview_card, card_background, keycap,
-    macos_input, macos_segmented, macos_toggle, settings_card, settings_row, settings_section,
-    stepper_button,
+    macos_inline_accent_button, macos_input, macos_segmented, macos_toggle, settings_card,
+    settings_row, settings_section, stepper_button,
 };
 use super::{SettingsPage, SettingsWindow, ThemeAppearanceFilter};
 
@@ -1361,6 +1362,161 @@ impl SettingsWindow {
             theme,
         );
 
+        let update_settings = cx
+            .try_global::<SettingsStore>()
+            .and_then(|s| s.get::<UpdateContent>())
+            .cloned()
+            .unwrap_or_default();
+        let update_status = crate::updater::global_checker(cx)
+            .map(|c| c.read(cx).status().clone())
+            .unwrap_or_default();
+
+        let (status_text, status_color) = match &update_status {
+            UpdateStatus::Idle => (
+                format!("当前版本 v{}", env!("CARGO_PKG_VERSION")),
+                theme.text_muted,
+            ),
+            UpdateStatus::Checking => ("正在检查更新…".to_string(), theme.text_muted),
+            UpdateStatus::UpToDate { checked_at } => (
+                format!("已是最新版本 v{}（上次检查 {checked_at}）", env!("CARGO_PKG_VERSION")),
+                theme.text_muted,
+            ),
+            UpdateStatus::UpdateAvailable(info) => (
+                format!("发现新版本 v{}（当前 v{}）", info.version, env!("CARGO_PKG_VERSION")),
+                theme.accent,
+            ),
+            UpdateStatus::Error(err) => (format!("检查失败：{err}"), theme.error),
+        };
+
+        let update_action_control: AnyElement = match &update_status {
+            UpdateStatus::Checking => div()
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded_full()
+                .bg(theme.text.opacity(if is_dark { 0.08 } else { 0.06 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child("检查中…")
+                .into_any_element(),
+            UpdateStatus::UpdateAvailable(info) => {
+                let release = info.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(macos_inline_accent_button(
+                        "settings-update-view-btn",
+                        "查看更新",
+                        theme,
+                        is_dark,
+                        move |_, _, cx| {
+                            crate::updater::show_update_available_prompt(release.clone(), cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("settings-update-recheck-btn")
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(theme.text.opacity(if is_dark { 0.08 } else { 0.06 }))
+                            .hover(move |s| {
+                                s.bg(theme.text.opacity(if is_dark { 0.14 } else { 0.11 }))
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .text_color(theme.text)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| {
+                                cx.stop_propagation();
+                                crate::updater::check_for_updates(
+                                    CheckTrigger::ManualSettings,
+                                    cx,
+                                );
+                            })
+                            .child("重新检查"),
+                    )
+                    .into_any_element()
+            }
+            _ => macos_inline_accent_button(
+                "settings-check-updates-btn",
+                "检查更新",
+                theme,
+                is_dark,
+                |_, _, cx| {
+                    crate::updater::check_for_updates(CheckTrigger::ManualSettings, cx);
+                },
+            ),
+        };
+
+        let check_update_row = div()
+            .w_full()
+            .min_h(px(38.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text)
+                            .child("检查更新"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(status_color)
+                            .child(status_text),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(update_action_control))
+            .into_any_element();
+
+        let software_update = settings_section(
+            "软件更新",
+            settings_card(
+                vec![
+                    check_update_row,
+                    settings_row(
+                        "启动时自动检查更新",
+                        Some("打开 DeepTerm 时在后台检查最新发布版本"),
+                        macos_toggle(
+                            "update-auto-check",
+                            update_settings.auto_check,
+                            theme,
+                            is_dark,
+                            |_, cx| {
+                                SettingsStore::update_user(cx, |c| {
+                                    c.update.auto_check = !c.update.auto_check;
+                                });
+                            },
+                        ),
+                        theme,
+                    ),
+                ],
+                theme,
+                is_dark,
+            ),
+            theme,
+        );
+
         let about = settings_section(
             "关于 DeepTerm",
             settings_card(
@@ -1396,6 +1552,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(14.0))
             .child(quick_nav)
+            .child(software_update)
             .child(about)
             .into_any_element()
     }
