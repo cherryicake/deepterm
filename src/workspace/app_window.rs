@@ -423,12 +423,16 @@ impl AppWindow {
         let app_window_for_tab_group = app_window.downgrade();
         sidebar.update(cx, |sidebar, _cx| {
             sidebar.on_tab_group_select(move |group_id, window, cx| {
-                if let Some(app_window) = app_window_for_tab_group.upgrade() {
-                    let group_id = group_id.to_string();
-                    app_window.update(cx, |this, cx| {
-                        this.switch_tab_group_workspace(&group_id, window, cx);
-                    });
-                }
+                let app_window = app_window_for_tab_group.clone();
+                let group_id = group_id.to_string();
+                // 延后到侧边栏点击监听释放写租约后再切组，避免与 MacosSidebar 重入。
+                window.defer(cx, move |window, cx| {
+                    if let Some(app_window) = app_window.upgrade() {
+                        app_window.update(cx, |this, cx| {
+                            this.switch_tab_group_workspace(&group_id, window, cx);
+                        });
+                    }
+                });
             });
         });
 
@@ -437,69 +441,84 @@ impl AppWindow {
         tab_group_select.update(cx, |select, cx| {
             select.set_popup_position(SelectPopupPosition::BelowTrigger, cx);
             select.on_select(move |_label, index, window, cx| {
-                if let Some(app_window) = app_window_for_select.upgrade() {
-                    // 先以只读方式取标签页组快照，避免在回调内嵌套 update AppWindow
-                    let tab_items = {
-                        let app = app_window.read(cx);
-                        let count = app.default_workspace.read(cx).tab_bar.read(cx).tabs.len();
-                        app.sidebar
-                            .read(cx)
-                            .tab_group_select_items(format!("{}个标签页", count))
-                    };
-                    if let Some((group_id, _)) = tab_items.get(index) {
-                        let group_id = group_id.clone();
-                        app_window.update(cx, |this, cx| {
-                            this.switch_tab_group_workspace(&group_id, window, cx);
-                        });
+                let app_window = app_window_for_select.clone();
+                // 延后到 MacosSelect 释放写租约后再切组，避免与下拉框或侧边栏重入。
+                window.defer(cx, move |window, cx| {
+                    if let Some(app_window) = app_window.upgrade() {
+                        let tab_items = {
+                            let app = app_window.read(cx);
+                            let count = app.default_workspace.read(cx).tab_bar.read(cx).tabs.len();
+                            app.sidebar
+                                .read(cx)
+                                .tab_group_select_items(format!("{}个标签页", count))
+                        };
+                        if let Some((group_id, _)) = tab_items.get(index) {
+                            let group_id = group_id.clone();
+                            app_window.update(cx, |this, cx| {
+                                this.switch_tab_group_workspace(&group_id, window, cx);
+                            });
+                        }
                     }
-                }
+                });
             });
         });
 
-        // 设置侧边栏标签页双击回调：立即打开文件树页，后台加载内容
+        // 设置侧边栏标签页双击回调：延后到侧边栏释放写租约后切 workspace 并打开文件树页
         let app_window_for_dblclick = app_window.downgrade();
         let sidebar_for_dblclick = sidebar.clone();
         sidebar.update(cx, |sidebar, _cx| {
-            sidebar.on_tab_double_click(move |group_id, tab_id, _tab_label, this, window, cx| {
+            sidebar.on_tab_double_click(move |group_id, tab_id, _tab_label, _this, window, cx| {
+                let app_window = app_window_for_dblclick.clone();
                 let sidebar = sidebar_for_dblclick.clone();
                 let group_id = group_id.to_string();
                 let tab_id = tab_id.to_string();
-                if let Some(workspace) = Self::activate_sidebar_tab(
-                    app_window_for_dblclick.clone(),
-                    &group_id,
-                    &tab_id,
-                    this,
-                    window,
-                    cx,
-                ) {
-                    this.show_file_tree_page();
-                    window.defer(cx, move |window, cx| {
+                window.defer(cx, move |window, cx| {
+                    if let Some(workspace) = Self::activate_sidebar_tab(
+                        app_window,
+                        &group_id,
+                        &tab_id,
+                        &sidebar,
+                        window,
+                        cx,
+                    ) {
+                        sidebar.update(cx, |sidebar, cx| {
+                            sidebar.show_file_tree_page();
+                            cx.notify();
+                        });
                         workspace.update(cx, |ws, cx| {
                             ws.handle_sidebar_tab_double_click(&tab_id, sidebar, window, cx);
                         });
-                    });
-                }
+                    }
+                });
             });
         });
 
-        // 设置侧边栏标签页单击回调：切换 workspace + 顶部标签页 + 聚焦终端 + 高亮侧边栏（立即执行）
+        // 设置侧边栏标签页单击回调：延后到侧边栏释放写租约后切 workspace + 顶部标签页 + 聚焦终端
         let app_window_for_single = app_window.downgrade();
+        let sidebar_for_single = sidebar.clone();
         sidebar.update(cx, |sidebar, _cx| {
-            sidebar.on_tab_single_click(move |group_id, tab_id, _tab_label, this, window, cx| {
-                Self::activate_sidebar_tab(
-                    app_window_for_single.clone(),
-                    group_id,
-                    tab_id,
-                    this,
-                    window,
-                    cx,
-                );
+            sidebar.on_tab_single_click(move |group_id, tab_id, _tab_label, _this, window, cx| {
+                let app_window = app_window_for_single.clone();
+                let sidebar = sidebar_for_single.clone();
+                let group_id = group_id.to_string();
+                let tab_id = tab_id.to_string();
+                window.defer(cx, move |window, cx| {
+                    Self::activate_sidebar_tab(
+                        app_window,
+                        &group_id,
+                        &tab_id,
+                        &sidebar,
+                        window,
+                        cx,
+                    );
+                });
             });
         });
         // 创建 Editor
         let editor: Entity<Editor> = cx.new(|cx| Editor::new(window, cx));
         editor.update(cx, |editor, _cx| {
             editor.bind_app_window(app_window.downgrade());
+            editor.bind_sidebar(sidebar.downgrade());
         });
 
         // 文件树点击 → Editor 打开文件
@@ -776,7 +795,7 @@ impl AppWindow {
         app_window: WeakEntity<Self>,
         group_id: &str,
         tab_id: &str,
-        sidebar: &mut MacosSidebar,
+        sidebar: &Entity<MacosSidebar>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Entity<Workspace>> {
@@ -799,7 +818,10 @@ impl AppWindow {
             ws.switch_to_tab(tab_id, cx);
             ws.focus_active_tab_panel(window, cx);
         });
-        sidebar.select_item(group_id);
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.select_item(group_id);
+            cx.notify();
+        });
         aw.update(cx, |_, cx| cx.notify());
         Some(workspace)
     }
@@ -850,19 +872,22 @@ impl AppWindow {
                     ssh_config,
                     terminal_cwd,
                 } => {
-                    crate::workspace::sidebar::handle_open_path(
-                        this.editor.clone(),
-                        this.sidebar.clone(),
-                        crate::workspace::sidebar::OpenPathRequest {
-                            path: path.clone(),
-                            line: *line,
-                            col: *col,
-                            ssh_config: ssh_config.as_deref().cloned(),
-                            terminal_cwd: terminal_cwd.clone(),
-                        },
-                        window,
-                        cx,
-                    );
+                    let editor = this.editor.clone();
+                    let sidebar = this.sidebar.clone();
+                    let request = crate::workspace::sidebar::OpenPathRequest {
+                        path: path.clone(),
+                        line: *line,
+                        col: *col,
+                        ssh_config: ssh_config.as_deref().cloned(),
+                        terminal_cwd: terminal_cwd.clone(),
+                    };
+                    // 延后到 AppWindow 的事件订阅写租约释放后再打开文件，
+                    // 与其他 WorkspaceEvent/SidebarEvent 分支保持一致。
+                    window.defer(cx, move |window, cx| {
+                        crate::workspace::sidebar::handle_open_path(
+                            editor, sidebar, request, window, cx,
+                        );
+                    });
                 }
                 WorkspaceEvent::TransferFinished { dirs, moves } => {
                     // 传输真正结束后再刷新文件树（远端没有 watcher，只能靠这条链路）。
@@ -1260,11 +1285,15 @@ impl AppWindow {
         let app_window = cx.entity().downgrade();
         let on_chip_select: crate::workspace::tab_bar::WorkspaceChipSelectCallback =
             std::rc::Rc::new(move |group_id, window, cx| {
-                if let Some(app_window) = app_window.upgrade() {
-                    app_window.update(cx, |this, cx| {
-                        this.switch_tab_group_workspace(group_id.as_ref(), window, cx);
-                    });
-                }
+                let app_window = app_window.clone();
+                // 延后到 TabBar 胶囊菜单释放写租约后再切组，避免与 TabBar 重入。
+                window.defer(cx, move |window, cx| {
+                    if let Some(app_window) = app_window.upgrade() {
+                        app_window.update(cx, |this, cx| {
+                            this.switch_tab_group_workspace(group_id.as_ref(), window, cx);
+                        });
+                    }
+                });
             });
         self.workspace.update(cx, |workspace, cx| {
             workspace.tab_bar.update(cx, |bar, cx| {

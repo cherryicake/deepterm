@@ -23,7 +23,7 @@ static CONTENT: RwLock<Option<Arc<LspContent>>> = RwLock::new(None);
 
 /// 推送最新的 `lsp` 段设置。由 app 的设置合并流程调用。
 pub fn set_lsp_content(content: LspContent) {
-    *CONTENT.write().expect("lsp settings lock") = Some(Arc::new(content));
+    *CONTENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(content));
 }
 
 /// 当前 LSP 设置。
@@ -32,7 +32,7 @@ pub fn set_lsp_content(content: LspContent) {
 pub fn lsp_content() -> Arc<LspContent> {
     CONTENT
         .read()
-        .expect("lsp settings lock")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         // 尚未推送（例如纯协议单测）：与 app 侧「没有 SettingsStore」同口径。
         .unwrap_or_else(|| Arc::new(LspContent::default_disabled()))

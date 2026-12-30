@@ -21,6 +21,7 @@ fn word_range_for_index(text: &str, index: usize) -> std::ops::Range<usize> {
     if text.is_empty() {
         return 0..0;
     }
+    let index = index.min(text.len());
     let mut start = index;
     // Move start left to char boundary
     while start > 0 && !text.is_char_boundary(start) {

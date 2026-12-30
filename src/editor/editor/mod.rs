@@ -601,6 +601,10 @@ pub struct Editor {
     /// 0.0 表示尚未下发（如单测），此时沿用 [`EDITOR_DEFAULT_WIDTH`]。
     available_width: f32,
     app_window: Option<WeakEntity<crate::AppWindow>>,
+    /// 侧边栏弱引用：`sidebar_workspace_root` 直接读侧边栏文件树，
+    /// 不再绕道 `app_window.read(cx).sidebar`，避免在 `AppWindow::update`
+    /// 期间触发 GPUI double-lease panic。
+    sidebar: Option<WeakEntity<crate::workspace::sidebar::MacosSidebar>>,
     /// 主窗口句柄：fs 事件回调中没有 Window，弹窗时用它取回窗口。
     window_handle: Option<gpui::AnyWindowHandle>,
     tab_bar_pad_epoch: u32,
@@ -903,6 +907,7 @@ impl Editor {
             window_follow_limit: f32::INFINITY,
             available_width: 0.0,
             app_window: None,
+            sidebar: None,
             window_handle: Some(_window.window_handle()),
             tab_bar_pad_epoch: 0,
             tab_bar_pad_start: 2.0,
@@ -967,6 +972,10 @@ impl Editor {
 
     pub fn bind_app_window(&mut self, app_window: WeakEntity<crate::AppWindow>) {
         self.app_window = Some(app_window);
+    }
+
+    pub fn bind_sidebar(&mut self, sidebar: WeakEntity<crate::workspace::sidebar::MacosSidebar>) {
+        self.sidebar = Some(sidebar);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2429,13 +2438,13 @@ impl Editor {
     /// 只用于给相对图片引用兜底（见 [`Self::md_image_roots`]）：拿不到
     /// （未绑定窗口 / 没有文件树 / 远端树）就返回 `None`，行为与以前一致。
     fn sidebar_workspace_root(&self, cx: &mut App) -> Option<std::path::PathBuf> {
-        // 恢复文件树状态时 AppWindow 正被更新，不能反向 read 它；
-        // 根路径由调用方在更新栈外算好并通过 `restore_workspace_root` 传入。
         if let Some(root) = &self.restore_workspace_root {
             return root.clone();
         }
-        let app_window = self.app_window.as_ref()?.upgrade()?;
-        let tree = app_window.read(cx).sidebar.read(cx).file_tree_view()?;
+        // 直接读侧边栏弱引用，不经由 `app_window.read(cx)`，
+        // 彻底避免在 `AppWindow::update` 租约期间触发 double-lease panic。
+        let sidebar = self.sidebar.as_ref()?.upgrade()?;
+        let tree = sidebar.read(cx).file_tree_view()?;
         let tree = tree.read(cx);
         // 远端树根是本机看不见的路径，拿它当本地基准只会读不到文件。
         tree.is_local().then(|| tree.root_path().to_path_buf())
@@ -2462,12 +2471,20 @@ impl Editor {
         kind: crate::components::notification::NotificationKind,
         cx: &mut App,
     ) {
-        if let Some(aw) = &self.app_window {
+        let Some(aw) = &self.app_window else {
+            return;
+        };
+        let aw = aw.clone();
+        let message: gpui::SharedString = message.into();
+        // 与 `notify_app_window` 同理：编辑器方法可能在 `AppWindow::update`
+        // 租约内被调用（如恢复文件树时打开失败），同步 `aw.update` 会触发
+        // double-lease panic。
+        cx.defer(move |cx| {
             aw.update(cx, |this, cx| {
                 this.show_notification(message, kind, cx);
             })
             .ok();
-        }
+        });
     }
 
     fn setup_tab_bar_handlers(&mut self, cx: &mut Context<Self>) {

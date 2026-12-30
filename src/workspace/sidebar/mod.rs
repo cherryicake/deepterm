@@ -408,9 +408,15 @@ impl MacosSidebar {
 
     /// 通知父级 AppWindow 重绘
     pub fn notify_app_window(&self, cx: &mut App) {
-        if let Some(aw) = &self.app_window {
+        let Some(aw) = &self.app_window else {
+            return;
+        };
+        let aw = aw.clone();
+        // 延后到当前 effect cycle 结束后再通知，避免在 AppWindow 持有写租约
+        // 期间（如终端事件级联或父组件 update 侧边栏时）触发 double-lease panic。
+        cx.defer(move |cx| {
             aw.update(cx, |_, cx| cx.notify()).ok();
-        }
+        });
     }
 
     /// 当前宽度

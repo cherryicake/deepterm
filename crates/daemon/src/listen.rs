@@ -233,7 +233,7 @@ pub fn run_at(
             Ok(stream) => {
                 let _ = transport::set_blocking(&stream, true);
                 connections.fetch_add(1, Ordering::SeqCst);
-                *idle_since.lock().expect("idle") = std::time::Instant::now();
+                *idle_since.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
 
                 let ctx = serve_ctx.clone();
                 let counter = connections.clone();
@@ -272,7 +272,7 @@ pub fn run_at(
                     log::info!("holder 已 drain 且没有终端，退出");
                     break;
                 }
-                let idle = *idle_since.lock().expect("idle");
+                let idle = *idle_since.lock().unwrap_or_else(|e| e.into_inner());
                 if idle_exit
                     && connections.load(Ordering::SeqCst) == 0
                     && registry.is_empty()
