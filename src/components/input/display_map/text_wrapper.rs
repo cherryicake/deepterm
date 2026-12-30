@@ -7,9 +7,7 @@ use gpui::{
 use ropey::Rope;
 use smallvec::SmallVec;
 
-use crate::components::input::{
-    LastLayout, Point as TreeSitterPoint, RopeExt, WhitespaceIndicators,
-};
+use crate::components::input::{LastLayout, RopeExt, WhitespaceIndicators};
 
 /// A line with soft wrapped lines info.
 #[derive(Debug, Clone)]
@@ -323,6 +321,7 @@ impl TextWrapper {
     /// Return display point (with soft wrap) from the given byte offset in the text.
     ///
     /// Panics if the `offset` is out of bounds.
+    #[cfg(test)]
     pub(crate) fn offset_to_display_point(&self, offset: usize) -> WrapDisplayPoint {
         let row = self.text.offset_to_point(offset).row;
         let start = self.text.line_start_offset(row);
@@ -360,6 +359,7 @@ impl TextWrapper {
     /// Return byte offset in the text from the given display point (with soft wrap).
     ///
     /// Panics if the `point.row` is out of bounds.
+    #[cfg(test)]
     pub(crate) fn display_point_to_offset(&self, point: WrapDisplayPoint) -> usize {
         let mut wrapped_row = 0;
         for (row, line) in self.lines.iter().enumerate() {
@@ -380,10 +380,6 @@ impl TextWrapper {
         self.text.len()
     }
 
-    pub(crate) fn display_point_to_point(&self, point: WrapDisplayPoint) -> TreeSitterPoint {
-        let offset = self.display_point_to_offset(point);
-        self.text.offset_to_point(offset)
-    }
 }
 
 /// A display point within the soft-wrapped text.

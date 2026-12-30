@@ -172,7 +172,7 @@ fn terminal_unchanged_sync_zero_alloc(cx: &mut TestAppContext) {
 ///   O2 后 paint 直接遍历行缓存，只剩 1 行增量更新的分配（实测 44 次）。
 #[gpui::test]
 fn terminal_view_prepaint_frame_allocations(cx: &mut TestAppContext) {
-    use crate::sidebar_view::font_settings::FontState;
+    use crate::settings::FontState;
     use crate::terminal_view::TerminalElement;
     use crate::theme;
     use gpui::{point, px, size};

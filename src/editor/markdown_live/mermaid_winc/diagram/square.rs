@@ -450,12 +450,11 @@ pub(super) fn square_routes(
                 }
                 let other_label_x = label_pos_in_lane(other, &lanes);
                 for &my_y in &mid_ys {
-                    if let Some(ol) = other_label_x {
-                        if level(ol, (cx, my_y))
-                            && (ol.0 - cx).abs() < my_half + label_half(other)
-                        {
-                            return true;
-                        }
+                    if let Some(ol) = other_label_x
+                        && level(ol, (cx, my_y))
+                        && (ol.0 - cx).abs() < my_half + label_half(other)
+                    {
+                        return true;
                     }
                     if lanes[other]
                         .iter()

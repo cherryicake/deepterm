@@ -11,7 +11,7 @@ use crate::components::input::EditorInput;
 use crate::settings::{
     EditorContent, MarkdownContent, SettingsStore, TerminalContent, VimContent,
 };
-use crate::sidebar_view::font_settings::FontState;
+use crate::settings::FontState;
 use crate::theme::{ActiveTheme, ThemeAppearance, ThemeState};
 
 use super::controls::{

@@ -23,7 +23,7 @@ use crate::editor::vim::engine::VimActions as _;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent, ShapedLine, SharedString,
+    MouseUpEvent, Pixels, Point, ScrollHandle, ScrollEvent, ShapedLine, SharedString,
     Subscription, TextRun, UTF16Selection, WeakEntity, Window, actions, point, px,
 };
 use gpui::{Half, TextAlign};
@@ -3796,7 +3796,7 @@ impl InputState {
 
     pub(crate) fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4500,7 +4500,7 @@ impl InputState {
             all.push((sel, false));
         }
         // 按起点降序替换，避免前序编辑偏移影响后续区间。
-        all.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+        all.sort_by_key(|a| std::cmp::Reverse(a.0.start));
 
         self.history.start_grouping();
         let mut new_primary = self.selected_range;
@@ -4524,19 +4524,26 @@ impl InputState {
         self.history.end_grouping();
 
         // 调整每个新光标：凡是位于它之前的编辑产生的 delta 都要累加。
-        let shift_sel = |sel: Selection| -> Selection {
+        fn shift_sel(
+            text: &Rope,
+            cumulative_deltas: &[(usize, isize)],
+            sel: Selection,
+        ) -> Selection {
             let mut pos = sel.start as isize;
-            for &(edit_start, delta) in &cumulative_deltas {
+            for &(edit_start, delta) in cumulative_deltas {
                 if edit_start < sel.start {
                     pos += delta;
                 }
             }
-            let clamped = (pos.max(0) as usize).min(self.text.len());
-            let snapped = self.text.clip_offset(clamped, Bias::Left);
+            let clamped = (pos.max(0) as usize).min(text.len());
+            let snapped = text.clip_offset(clamped, Bias::Left);
             Selection::new(snapped, snapped)
-        };
-        self.selected_range = shift_sel(new_primary);
-        self.extra_selections = new_extras.into_iter().map(shift_sel).collect();
+        }
+        self.selected_range = shift_sel(&self.text, &cumulative_deltas, new_primary);
+        self.extra_selections = new_extras
+            .into_iter()
+            .map(|sel| shift_sel(&self.text, &cumulative_deltas, sel))
+            .collect();
         self.normalize_extra_selections();
         cx.notify();
     }

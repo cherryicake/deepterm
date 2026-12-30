@@ -72,6 +72,7 @@ pub(crate) fn macos_input_compact(
     macos_input_styled(state, window, cx, theme, is_dark, 24.0, 10.0, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn macos_input_styled(
     state: &Entity<InputState>,
     window: &Window,

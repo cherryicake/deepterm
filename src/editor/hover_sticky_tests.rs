@@ -5,7 +5,7 @@
 //! `Editor`（它要文件、标签页、LSP 会话）直接驱动这三支。
 
 use gpui::{
-    AppContext as _, Bounds, Context, Pixels, Point, Render, Styled as _, Window, px, size,
+    AppContext as _, Bounds, Context, Pixels, Point, Window, px, size,
 };
 
 use super::hover::{HoverState, OffTargetAction};

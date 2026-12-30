@@ -24,7 +24,7 @@ tokio.workspace = true
 # 编译单元，只需重编它自己。
 tokio-util.workspace = true
 uuid.workspace = true
-zeroize = "1"
+zeroize.workspace = true
 dirs.workspace = true
 log.workspace = true
 alacritty_terminal.workspace = true

@@ -2,7 +2,7 @@
 
 use alacritty_terminal::index::{Column as GridCol, Line as GridLine, Point as AlacPoint, Side};
 use alacritty_terminal::term::TermMode;
-use gpui::{Modifiers, MouseButton, Pixels, Point, ScrollWheelEvent, px};
+use gpui::{Modifiers, MouseButton, Pixels, Point, ScrollEvent, px};
 
 use crate::terminal::terminal::TerminalBounds;
 
@@ -67,7 +67,7 @@ impl AlacMouseButton {
         }
     }
 
-    fn from_scroll(e: &ScrollWheelEvent) -> Self {
+    fn from_scroll(e: &ScrollEvent) -> Self {
         let is_positive = match e.delta {
             gpui::ScrollDelta::Pixels(pixels) => pixels.y > px(0.),
             gpui::ScrollDelta::Lines(lines) => lines.y > 0.,
@@ -100,7 +100,7 @@ pub fn scroll_report(
     point: AlacPoint,
     pixel_pos: Point<Pixels>,
     scroll_lines: i32,
-    e: &ScrollWheelEvent,
+    e: &ScrollEvent,
     mode: TermMode,
     pixels: PixelCoords,
 ) -> Option<Vec<u8>> {
@@ -440,7 +440,7 @@ mod tests {
     fn one_wheel_gesture_produces_a_single_concatenated_report() {
         let position = relative(15.0, 30.0);
         let point = AlacPoint::new(GridLine(1), GridCol(1));
-        let event = ScrollWheelEvent {
+        let event = ScrollEvent {
             source: gpui::ScrollSource::Pointer,
             position,
             // 负 delta = 向下滚（`from_scroll` 只判符号）。

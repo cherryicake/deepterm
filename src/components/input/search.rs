@@ -1527,7 +1527,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::keymap::init(cx);
         });
 

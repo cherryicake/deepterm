@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::assets::Icon;
-use crate::sidebar_view::style::{border_color, glass_bg};
+use crate::theme::style::{border_color, glass_bg};
 use crate::theme::UiTheme;
 
 /// 通知横幅：对齐 macOS 通知中心卡片——

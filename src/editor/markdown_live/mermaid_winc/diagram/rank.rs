@@ -365,10 +365,10 @@ pub(crate) fn layout(
             let mut g_edges: std::collections::HashMap<(usize, usize), usize> =
                 std::collections::HashMap::new();
             for &(_, a, b, _) in &dag {
-                if let (Some(ga), Some(gb)) = (top_of(a), top_of(b)) {
-                    if ga != gb {
-                        *g_edges.entry((ga, gb)).or_insert(0) += 1;
-                    }
+                if let (Some(ga), Some(gb)) = (top_of(a), top_of(b))
+                    && ga != gb
+                {
+                    *g_edges.entry((ga, gb)).or_insert(0) += 1;
                 }
             }
             for _ in 0..top_groups.len() {

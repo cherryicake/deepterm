@@ -771,8 +771,8 @@ fn mark_html_tags(text: &str, a: &mut Attrs, links: &mut Vec<String>) {
             continue;
         }
         let rest = &text[i..];
-        if rest.starts_with("<!--") {
-            let end = rest[4..]
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after
                 .find("-->")
                 .map_or(text.len(), |off| i + 4 + off + 3);
             set(&mut a.marker, i..end);

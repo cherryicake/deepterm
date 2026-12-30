@@ -212,6 +212,7 @@ pub fn remote_scp_timeout_secs() -> u64 {
         .unwrap_or(86_400)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn copy_remote_to_different_remote(
     source_config: &SshConnectionConfig,
     remote_path: &str,

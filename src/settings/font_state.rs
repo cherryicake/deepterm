@@ -118,3 +118,17 @@ fn build_platform_default_fallbacks() -> FontFallbacks {
         ])
     }
 }
+
+pub const DEFAULT_FONT_SUFFIX: &str = " (default)";
+
+pub fn format_font_choice(family: &str, is_default: bool) -> String {
+    if is_default {
+        format!("{}{}", family, DEFAULT_FONT_SUFFIX)
+    } else {
+        family.to_string()
+    }
+}
+
+pub fn clean_font_choice(label: &str) -> &str {
+    label.trim_end_matches(DEFAULT_FONT_SUFFIX)
+}

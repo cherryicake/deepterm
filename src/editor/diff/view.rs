@@ -2770,7 +2770,7 @@ mod render_tests {
         // Scrolling runs the list's scroll handler while it holds its own borrow: reading the
         // list back from inside it would panic with a double borrow.
         for _ in 0..20 {
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(400.), px(300.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-300.))),

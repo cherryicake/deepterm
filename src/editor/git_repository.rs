@@ -103,16 +103,11 @@ fn decode_bytes_to_string(bytes: &[u8]) -> String {
     encoding::decode_bytes(bytes).text
 }
 
+pub type DiffStatList = Vec<(String, DiffStat)>;
+pub type SplitDiffStats = (DiffStatList, DiffStatList);
 type HeadCache = HashMap<String, (Instant, Option<String>)>;
-type StatusCache = HashMap<
-    String,
-    (
-        Instant,
-        GitStatus,
-        Vec<(String, DiffStat)>,
-        Vec<(String, DiffStat)>,
-    ),
->;
+type StatusCacheEntry = (Instant, GitStatus, DiffStatList, DiffStatList);
+type StatusCache = HashMap<String, StatusCacheEntry>;
 /// 键 = 远端会话标识 + 起始路径；值为 find 结果。
 type FindCache = HashMap<String, (Instant, Result<Option<GitRepository>, String>)>;
 
@@ -139,16 +134,7 @@ fn bounded_insert_head(cache: &mut HeadCache, key: String, value: (Instant, Opti
 }
 
 /// 有界插入 STATUS 缓存（语义同 [`bounded_insert_head`]）。
-fn bounded_insert_status(
-    cache: &mut StatusCache,
-    key: String,
-    value: (
-        Instant,
-        GitStatus,
-        Vec<(String, DiffStat)>,
-        Vec<(String, DiffStat)>,
-    ),
-) {
+fn bounded_insert_status(cache: &mut StatusCache, key: String, value: StatusCacheEntry) {
     cache.retain(|_, (at, ..)| at.elapsed() < STATUS_TTL);
     if cache.len() >= STATUS_CACHE_CAP && !cache.contains_key(&key) {
         cache.clear();
@@ -433,7 +419,7 @@ fn classify_bytes(bytes: &[u8]) -> DiffSideContent {
 }
 
 /// status + staged/unstaged numstat 合并拉取的结果。
-type StatusAndNumstat = (GitStatus, Vec<(String, DiffStat)>, Vec<(String, DiffStat)>);
+type StatusAndNumstat = (GitStatus, DiffStatList, DiffStatList);
 
 impl GitRepository {
     /// Find the git repository root starting from the given path.
@@ -726,7 +712,7 @@ impl GitRepository {
 
     /// 分别获取已暂存（`git diff --cached --numstat`）和未暂存（`git diff --numstat`）的行数统计。
     /// 远端复用 `status_and_numstat` 共享缓存，零额外 SSH 往返。
-    pub fn diff_stat_split(&self) -> Result<(Vec<(String, DiffStat)>, Vec<(String, DiffStat)>), String> {
+    pub fn diff_stat_split(&self) -> Result<SplitDiffStats, String> {
         if matches!(&self.backend, GitBackend::Local) {
             let staged = self.diff_stat_staged_uncached()?;
             let unstaged = self.diff_stat_unstaged_uncached()?;
@@ -2106,7 +2092,7 @@ impl GitRepository {
                 continue;
             };
             let status = status_str.chars().next().unwrap_or('M');
-            let Some(path) = parts.last().filter(|p| !p.is_empty()) else {
+            let Some(path) = parts.next_back().filter(|p| !p.is_empty()) else {
                 continue;
             };
             files.push(CommitFileEntry {

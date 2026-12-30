@@ -763,7 +763,7 @@ impl NewHostForm {
         let danger = theme.error;
         let danger_text = tinted_label_color(danger, is_dark);
         let host_prefix = self.forward_host_prefix(cx);
-        let mono_font = crate::sidebar_view::font_settings::platform_default_font_family();
+        let mono_font = crate::settings::platform_default_font_family();
 
         let mut card_rows: Vec<AnyElement> = self
             .port_forwards

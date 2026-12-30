@@ -70,7 +70,7 @@ static TEST_ALLOCATOR: utils::alloc_probe::CountingAllocator<std::alloc::System>
 pub fn init(cx: &mut gpui::App) {
     settings::init(cx);
     theme::init(cx);
-    sidebar_view::font_settings::FontState::init(cx);
+    settings::FontState::init(cx);
     keymap::init(cx);
     file_manager::watcher::init(cx);
     editor::lsp::init(cx);

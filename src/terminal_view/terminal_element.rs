@@ -1,7 +1,7 @@
 //! Terminal element for rendering
 
 use crate::components::cursor_animation::{CursorQuad, CursorShape, CursorTarget};
-use crate::sidebar_view::font_settings::{FontState, platform_default_fallbacks};
+use crate::settings::{FontState, platform_default_fallbacks};
 use crate::terminal::mappings::colors::TerminalPalette;
 use crate::terminal::terminal::{IndexedCell, Terminal, TerminalBounds};
 use crate::terminal_view::box_drawing;
@@ -1636,7 +1636,7 @@ impl Element for TerminalElement {
         let line_height = font_size * settings.terminal_line_height;
 
         let font_family =
-            crate::sidebar_view::font_settings::clean_font_choice(&settings.terminal_font_family)
+            crate::settings::clean_font_choice(&settings.terminal_font_family)
                 .to_string()
                 .into();
         let font_fallbacks = Some(platform_default_fallbacks());
@@ -3043,7 +3043,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {
@@ -3167,7 +3167,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {
@@ -3249,7 +3249,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {
@@ -3337,7 +3337,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {
@@ -3446,7 +3446,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {
@@ -3548,7 +3548,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {
@@ -3638,7 +3638,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|_window, cx| {

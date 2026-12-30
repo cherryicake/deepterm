@@ -58,6 +58,7 @@ impl MacosSidebar {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_top_icon_button<F>(
         &self,
         cx: &gpui::App,

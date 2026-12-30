@@ -72,7 +72,7 @@ impl LargeTextDocument {
             }
             total_newlines += count_newlines(&buf[..n]);
             scanned += n;
-            if scanned % CHECKPOINT_STRIDE == 0 || scanned == original_len {
+            if scanned.is_multiple_of(CHECKPOINT_STRIDE) || scanned == original_len {
                 checkpoints.push(total_newlines);
             }
         }
@@ -179,7 +179,7 @@ impl LargeTextDocument {
             BufferKind::Add => count_newlines(&self.add_buffer[start..start + len]),
             BufferKind::Original => {
                 // 若恰好对齐整个检查点区间，直接 O(1) 差值；否则按需读取子区间统计。
-                if start % CHECKPOINT_STRIDE == 0 && (start + len) % CHECKPOINT_STRIDE == 0 {
+                if start.is_multiple_of(CHECKPOINT_STRIDE) && (start + len).is_multiple_of(CHECKPOINT_STRIDE) {
                     let s_idx = start / CHECKPOINT_STRIDE;
                     let e_idx = (start + len) / CHECKPOINT_STRIDE;
                     if e_idx < self.original_checkpoints.len() {
@@ -352,10 +352,8 @@ impl TextDocument for LargeTextDocument {
             }
         }
 
-        if !inserted {
-            if let Some(ap) = add_piece {
-                next_pieces.push(ap);
-            }
+        if !inserted && let Some(ap) = add_piece {
+            next_pieces.push(ap);
         }
 
         self.total_len = next_pieces.iter().map(|p| p.len).sum();

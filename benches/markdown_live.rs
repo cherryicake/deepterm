@@ -30,7 +30,7 @@
 //! 使这些读数都随文档规模线性上升。
 
 use deepterm::editor::markdown_live::LiveMarkdownView;
-use deepterm::sidebar_view::font_settings::FontState;
+use deepterm::settings::FontState;
 use deepterm::theme;
 use gpui::prelude::*;
 use gpui::{BenchAppContext, Entity};

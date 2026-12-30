@@ -145,7 +145,7 @@ pub fn read_clipboard_html() -> Option<String> {
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
     let raw_bytes = hex.as_bytes();
-    for pair in raw_bytes.chunks_exact(2) {
+    for pair in raw_bytes.as_chunks::<2>().0 {
         let hi = hex_val(pair[0])?;
         let lo = hex_val(pair[1])?;
         bytes.push((hi << 4) | lo);
@@ -404,31 +404,29 @@ pub fn html_to_markdown(html: &str) -> Option<String> {
                         table_rows.push(std::mem::take(&mut cur_row));
                     }
                 }
-                ("table", true) => {
-                    if in_table {
-                        in_table = false;
-                        if let Some(cols) = table_rows.iter().map(Vec::len).max()
-                            && cols > 0
-                        {
-                            for (ri, mut row) in table_rows.drain(..).enumerate() {
-                                row.resize(cols, String::new());
-                                out.push('|');
-                                for c in &row {
-                                    out.push(' ');
-                                    out.push_str(c);
-                                    out.push_str(" |");
-                                }
-                                out.push('\n');
-                                if ri == 0 {
-                                    out.push('|');
-                                    for _ in 0..cols {
-                                        out.push_str(" --- |");
-                                    }
-                                    out.push('\n');
-                                }
+                ("table", true) if in_table => {
+                    in_table = false;
+                    if let Some(cols) = table_rows.iter().map(Vec::len).max()
+                        && cols > 0
+                    {
+                        for (ri, mut row) in table_rows.drain(..).enumerate() {
+                            row.resize(cols, String::new());
+                            out.push('|');
+                            for c in &row {
+                                out.push(' ');
+                                out.push_str(c);
+                                out.push_str(" |");
                             }
                             out.push('\n');
+                            if ri == 0 {
+                                out.push('|');
+                                for _ in 0..cols {
+                                    out.push_str(" --- |");
+                                }
+                                out.push('\n');
+                            }
                         }
+                        out.push('\n');
                     }
                 }
                 _ => {}

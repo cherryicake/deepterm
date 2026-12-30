@@ -198,16 +198,16 @@ fn walk_files(base: &Path, images_only: bool) -> Vec<String> {
             }
             if is_dir {
                 walk(&path, base, depth + 1, images_only, out);
-            } else if !images_only || is_image_file(&path) {
-                if let Ok(rel) = path.strip_prefix(base) {
-                    let s = rel
-                        .components()
-                        .filter_map(|c| c.as_os_str().to_str())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    if !s.is_empty() {
-                        out.push(s);
-                    }
+            } else if (!images_only || is_image_file(&path))
+                && let Ok(rel) = path.strip_prefix(base)
+            {
+                let s = rel
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !s.is_empty() {
+                    out.push(s);
                 }
             }
         }
@@ -244,7 +244,7 @@ fn fuzzy_score(hay: &str, query: &str) -> Option<i32> {
     let mut gaps = 0i32;
     for qc in query.chars() {
         let mut found = false;
-        while let Some(c) = hi.next() {
+        for c in hi.by_ref() {
             if c == qc {
                 found = true;
                 break;

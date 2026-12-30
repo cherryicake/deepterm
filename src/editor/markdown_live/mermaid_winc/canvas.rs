@@ -301,9 +301,9 @@ fn paint_strokes(
         }
     }
 
-    if has_any {
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
-        }
+    if has_any
+        && let Ok(path) = builder.build()
+    {
+        window.paint_path(path, color);
     }
 }

@@ -718,6 +718,7 @@ pub fn table_last_row_line(
 /// **start** (`to_end = false`) or **end** of its content. `extend` keeps
 /// the selection anchor (shift 移动)。`None` when that cell does not exist
 /// (caller then exits the table).
+#[allow(clippy::too_many_arguments)]
 pub fn table_goto_cell(
     model: &mut EditorModel,
     lines: &[Line],

@@ -47,7 +47,7 @@ fn vim_editor_with_language<'a>(
     cx.update(|cx| {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         // vim 键位表只在 `settings.vim.enabled` 时加载，所以测试里
         // 显式打开开关，再重建键位表——这也是真实用户打开 vim 的路径。
         crate::settings::SettingsStore::update_user(cx, |content| {
@@ -308,7 +308,7 @@ fn vim_disabled_leaves_editing_untouched(cx: &mut TestAppContext) {
     cx.update(|cx| {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         crate::keymap::reload(cx);
         // 寄存器是全局的，测试里也要装上。
         crate::editor::vim::Registers::init(cx);
@@ -1065,7 +1065,7 @@ fn enabling_vim_installs_state_on_existing_editors(cx: &mut TestAppContext) {
     cx.update(|cx| {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         crate::editor::vim::Registers::init(cx);
         crate::editor::vim::Marks::init(cx);
         crate::keymap::reload(cx);
@@ -1116,7 +1116,7 @@ fn input_host_with(
     cx.update(|cx| {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         crate::settings::SettingsStore::update_user(cx, |content| {
             content.vim.enabled = true;
         });
@@ -1274,7 +1274,7 @@ fn vim_applies_to_code_editors_but_not_plain_inputs(cx: &mut TestAppContext) {
     cx.update(|cx| {
         crate::settings::SettingsStore::init_for_test(cx);
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         crate::settings::SettingsStore::update_user(cx, |content| {
             content.vim.enabled = true;
         });

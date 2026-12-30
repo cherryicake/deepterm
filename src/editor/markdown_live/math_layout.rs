@@ -71,7 +71,7 @@ pub(crate) enum MathPaint {
     Text {
         x: f32,
         y: f32,
-        line: ShapedLine,
+        line: Box<ShapedLine>,
         size: f32,
     },
     Fill {
@@ -431,7 +431,7 @@ impl Typesetter<'_> {
             items: vec![MathPaint::Text {
                 x: 0.0,
                 y: 0.0,
-                line,
+                line: Box::new(line),
                 size,
             }],
         }
@@ -933,6 +933,7 @@ impl Typesetter<'_> {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grid(
         &mut self,
         rows: &[Vec<MathNode>],

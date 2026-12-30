@@ -1735,7 +1735,6 @@ dependencies = [
  "log",
  "lsp",
  "lsp-types",
- "mach2 0.4.3",
  "memchr",
  "merman",
  "mimalloc",

@@ -59,6 +59,7 @@ pub struct RopeDocument {
 }
 
 impl RopeDocument {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Self {
         Self {
             rope: Rope::from(text),

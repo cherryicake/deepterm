@@ -39,7 +39,7 @@ use crate::file_manager::file_tree_event::FileTreeEvent;
 use crate::file_manager::filesystem::{FileSystem, LocalFileSystem, RemoteFileSystem};
 use crate::sidebar_view::file_tree::{FileTreePanel, FileTreePanelTabs, SidebarFileTree};
 use crate::sidebar_view::file_tree_panel_tabs::{self, TAB_ITEMS};
-use crate::sidebar_view::style::{
+use crate::theme::style::{
     border_color, glass_bg, glass_bottom_shade, glass_top_highlight, hover_bg, round_icon_button,
     row_selection_state,
 };

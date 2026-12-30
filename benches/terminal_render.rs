@@ -13,7 +13,7 @@
 //! 仓库的 `target`）。criterion 找不到该环境变量时会执行 `cargo metadata`
 //! 来定位输出目录，本项目解析 git 依赖较慢，bench 会看起来卡在启动阶段。
 
-use deepterm::sidebar_view::font_settings::FontState;
+use deepterm::settings::FontState;
 use deepterm::terminal::Terminal;
 use deepterm::terminal_view::TerminalView;
 use deepterm::theme;

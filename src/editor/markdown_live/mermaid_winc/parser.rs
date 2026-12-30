@@ -139,10 +139,11 @@ fn parse_style_props(props: &str) -> NodeStyle {
             "color" => out.color = parse_hex_color(val),
             "stroke-width" => {
                 let num = val.trim_end_matches("px").trim();
-                if let Ok(w) = num.parse::<f32>() {
-                    if w.is_finite() && w > 0.0 {
-                        out.stroke_width = Some(w);
-                    }
+                if let Ok(w) = num.parse::<f32>()
+                    && w.is_finite()
+                    && w > 0.0
+                {
+                    out.stroke_width = Some(w);
                 }
             }
             "stroke-dasharray" => {
@@ -632,10 +633,10 @@ impl FlowBuilder {
         // 建立「子图 ID -> 子图序号」映射（仅对非空子图生效；若子图为空则保留同名节点）。
         let mut sg_by_id: HashMap<String, usize> = HashMap::new();
         for (gi, g) in self.flow.groups.iter().enumerate() {
-            if !g.members.is_empty() {
-                if let Some(id) = &g.id {
-                    sg_by_id.entry(id.clone()).or_insert(gi);
-                }
+            if !g.members.is_empty()
+                && let Some(id) = &g.id
+            {
+                sg_by_id.entry(id.clone()).or_insert(gi);
             }
         }
 

@@ -5,7 +5,11 @@
 //! - 右侧内容区：`< | >` 历史导航胶囊 + 页面标题 + 分组圆角卡片与原生风格控件
 
 pub(crate) mod controls;
+pub mod folder_dialog;
+pub mod host_form;
 mod hosts_keychain;
+pub mod hosts_view;
+pub mod keychain_editor;
 mod pages;
 
 use std::time::{Duration, Instant};
@@ -20,17 +24,17 @@ use crate::assets::Icon;
 use crate::components::input::{EditorInput, InputEvent, InputState};
 use crate::components::macos_select::MacosSelect;
 use crate::components::modal::ModalState;
-use crate::settings::{MarkdownContent, SettingsStore};
-use crate::sidebar_view::folder_dialog::FolderNameDialog;
-use crate::sidebar_view::font_settings::{
-    FontState, clean_font_choice, format_font_choice, platform_default_font_family,
+use crate::settings::{
+    FontState, MarkdownContent, SettingsStore, clean_font_choice, format_font_choice,
+    platform_default_font_family,
 };
-use crate::sidebar_view::host_form::NewHostForm;
-use crate::sidebar_view::keychain_editor::KeychainEditor;
 use crate::theme::ActiveTheme;
 use crate::workspace::client_decorations::client_side_decorations;
 
 use controls::card_border;
+use folder_dialog::FolderNameDialog;
+use host_form::NewHostForm;
+use keychain_editor::KeychainEditor;
 
 const SIDEBAR_WIDTH: f32 = 220.0;
 const DOUBLE_CLICK_THRESHOLD: Duration = Duration::from_millis(400);
@@ -1086,9 +1090,7 @@ impl SettingsWindow {
                     })
                 })
                 .when(!selected, |this| {
-                    this.hover(move |style| {
-                        style.bg(theme.text.opacity(if is_dark { 0.05 } else { 0.05 }))
-                    })
+                    this.hover(move |style| style.bg(theme.text.opacity(0.05)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.navigate_to(page, cx);

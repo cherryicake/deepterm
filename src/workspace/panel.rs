@@ -586,6 +586,7 @@ impl Panel {
     /// `working_directory` 是宿主侧起点目录（复制 / 重连标签继承来源标签的
     /// 当前目录）；WSL 的 Linux cwd 由 [`TerminalView::new_with_command`]
     /// 翻译成 `wsl.exe --cd` 参数。
+    #[allow(clippy::too_many_arguments)]
     pub fn with_terminal_command(
         panel_id: impl Into<String>,
         workspace_id: impl Into<String>,

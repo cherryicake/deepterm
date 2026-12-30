@@ -230,7 +230,7 @@ impl WindowManager {
         cx.spawn(async move |cx| {
             match opened.await {
                 Ok(handle) => {
-                    let _ = cx.update(|cx| {
+                    cx.update(|cx| {
                         if cx.has_global::<Self>() {
                             cx.update_global::<Self, _>(|this, _| {
                                 this.settings_window = Some(handle);

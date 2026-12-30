@@ -1,5 +1,5 @@
 use super::file_tree::FileTreePanel;
-use super::style::{button_bg, button_bg_hover};
+use crate::theme::style::{button_bg, button_bg_hover};
 use crate::assets::Icon;
 use crate::theme::UiTheme;
 use gpui::prelude::*;

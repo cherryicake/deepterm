@@ -939,7 +939,7 @@ fn parse_snippet_choices<'a>(mut src: &'a str, edit: &mut SnippetEdit) -> Option
 ///
 /// 变换在展开阶段才求值，静态插入时没有意义；这里只需要**正确跳过**，
 /// 不能把 `/`、`}` 之类的语法字符写进代码（旧实现会留下 `/}`）。
-fn skip_snippet_transform<'a>(mut src: &'a str) -> Option<&'a str> {
+fn skip_snippet_transform(mut src: &str) -> Option<&str> {
     let mut depth = 0usize;
     loop {
         let rest = src.strip_prefix("${");
@@ -968,7 +968,7 @@ fn skip_snippet_transform<'a>(mut src: &'a str) -> Option<&'a str> {
 ///
 /// 连默认值也丢弃：VSCode 展开变量失败时才用默认值，我们不能保证
 /// 变量环境与用户编辑器一致，写死默认值反而会插进错的内容。
-fn skip_snippet_variable<'a>(mut src: &'a str) -> Option<&'a str> {
+fn skip_snippet_variable(mut src: &str) -> Option<&str> {
     let mut depth = 0usize;
     loop {
         let rest = src.strip_prefix("${");

@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::components::button::{Button, ButtonCustomVariant, ButtonVariants, Icon, Sizable, Size};
-use crate::sidebar_view::font_settings::FontState;
+use crate::settings::FontState;
 use crate::theme::ActiveTheme;
 
 use super::{InputState, element::TextElement};
@@ -399,7 +399,7 @@ impl RenderOnce for EditorInput {
                 MouseButton::Right,
                 window.listener_for(&self.state, InputState::on_mouse_up),
             )
-            .on_scroll_wheel(window.listener_for(&self.state, InputState::on_scroll_wheel))
+            .on_scroll(window.listener_for(&self.state, InputState::on_scroll_wheel))
             .when_some(editor_font, |this, (family, size, weight)| {
                 this.font_family(family)
                     .text_size(px(size))

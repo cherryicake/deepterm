@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Element, ElementId, Entity, FocusHandle, GlobalElementId, ImageFormat,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseDownEvent, ParentElement,
-    Pixels, Render, ScrollDelta, ScrollWheelEvent, Style, Styled, Window, actions, checkerboard,
+    Pixels, Render, ScrollDelta, ScrollEvent, Style, Styled, Window, actions, checkerboard,
     div, img, px,
 };
 
@@ -99,7 +99,7 @@ impl ImageViewer {
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -139,7 +139,7 @@ impl Render for ImageViewer {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().editor_background())
-            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(Self::handle_mouse_down),

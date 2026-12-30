@@ -224,8 +224,8 @@ impl<'a> Parser<'a> {
     fn run(&mut self) {
         while self.pos < self.src.len() {
             let rest = &self.src[self.pos..];
-            if rest.starts_with("<!--") {
-                if let Some(end) = rest[4..].find("-->") {
+            if let Some(after) = rest.strip_prefix("<!--") {
+                if let Some(end) = after.find("-->") {
                     self.pos += 4 + end + 3;
                 } else {
                     self.pos = self.src.len();

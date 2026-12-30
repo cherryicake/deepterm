@@ -34,6 +34,6 @@ Windows Terminal 的 `conpty.dll` + `OpenConsole.exe` 在输出**与输入**两�
   `build\native\runtimes\x64\OpenConsole.exe`
 
 更新时保持两个文件同版本。当前只收录 x64（与 `windows/deepterm.iss` 的
-`x64compatible` 及 `script/bundle-windows.ps1` 的 `x86_64-pc-windows-msvc`
+`x64compatible` 及 `scripts/bundle-windows.ps1` 的 `x86_64-pc-windows-msvc`
 一致）；若将来发 arm64 包，从同一 nupkg 的 `win-arm64` / `arm64` 目录取，
 并把 `build.rs` 的选择逻辑扩到 `target_arch = "aarch64"`。

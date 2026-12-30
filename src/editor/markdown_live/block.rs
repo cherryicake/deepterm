@@ -431,8 +431,8 @@ fn html_block_start(line: &str, prev_paragraph: bool) -> Option<HtmlStart> {
     if !rest.starts_with('<') {
         return None;
     }
-    if rest.starts_with("<!--") {
-        return Some(if rest[4..].contains("-->") {
+    if let Some(after) = rest.strip_prefix("<!--") {
+        return Some(if after.contains("-->") {
             HtmlStart::Single
         } else {
             HtmlStart::UntilBlank

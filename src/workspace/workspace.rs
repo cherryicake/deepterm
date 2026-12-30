@@ -2197,7 +2197,7 @@ impl Workspace {
     /// 切换到指定tab
     /// 调整终端字号（cmd +/-）：clamp 到上下限后持久化 + 全窗口刷新。
     pub fn change_font_size(&mut self, delta: f32, cx: &mut App) {
-        let current = crate::sidebar_view::font_settings::FontState::global(cx)
+        let current = crate::settings::FontState::global(cx)
             .settings
             .terminal_font_size;
         let next = (current + delta).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
@@ -2205,7 +2205,7 @@ impl Workspace {
         if (next - current).abs() < f32::EPSILON {
             return;
         }
-        crate::sidebar_view::font_settings::FontState::update(cx, |settings| {
+        crate::settings::FontState::update(cx, |settings| {
             settings.terminal_font_size = next;
         });
     }
@@ -3223,8 +3223,8 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|_this, _: &ResetFontSize, _window, cx| {
                 let default_size =
-                    crate::sidebar_view::font_settings::FontSettings::default().terminal_font_size;
-                crate::sidebar_view::font_settings::FontState::update(cx, |settings| {
+                    crate::settings::FontContent::default().terminal_font_size;
+                crate::settings::FontState::update(cx, |settings| {
                     settings.terminal_font_size = default_size;
                 });
             }))
@@ -3427,10 +3427,10 @@ mod tests {
         vec![
             ("workspace.rs", include_str!("workspace.rs")),
             ("deepterm.rs", include_str!("../bin/deepterm.rs")),
-            ("editor.rs", include_str!("../editor/editor.rs")),
+            ("editor/mod.rs", include_str!("../editor/editor/mod.rs")),
             (
-                "terminal_view.rs",
-                include_str!("../terminal_view/terminal_view.rs"),
+                "terminal_view/mod.rs",
+                include_str!("../terminal_view/terminal_view/mod.rs"),
             ),
         ]
     }

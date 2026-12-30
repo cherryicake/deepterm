@@ -55,7 +55,7 @@ fn draw_with_probe<R>(
 ) -> (gpui::Entity<InputState>, R) {
     cx.update(|cx| {
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
     });
 
     let cell = std::cell::RefCell::new(None);
@@ -293,7 +293,7 @@ fn enter_on_visible_completion_menu_does_not_leak_to_newline(cx: &mut gpui::Test
 
     cx.update(|cx| {
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
         crate::keymap::init(cx);
     });
 
@@ -1411,7 +1411,7 @@ fn inlay_hint_paints_inline_at_anchor(cx: &mut gpui::TestAppContext) {
 fn inlay_hint_arrival_invalidates_line_cache(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
     });
 
     let cell = std::cell::RefCell::new(None);
@@ -1469,7 +1469,7 @@ fn pending_scroll_to_center_is_applied_after_first_layout(cx: &mut gpui::TestApp
 
     cx.update(|cx| {
         crate::theme::init(cx);
-        crate::sidebar_view::font_settings::FontState::init(cx);
+        crate::settings::FontState::init(cx);
     });
 
     struct EmptyHost;

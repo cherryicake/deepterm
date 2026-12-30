@@ -72,7 +72,7 @@ pub fn compute_stats(markdown: &str) -> DocumentStats {
     let reading_minutes = if words == 0 {
         0
     } else {
-        (words + 299) / 300
+        words.div_ceil(300)
     };
 
     DocumentStats {

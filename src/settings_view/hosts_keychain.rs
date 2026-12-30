@@ -12,10 +12,10 @@ use gpui::{AnyElement, ClipboardItem, Context, MouseButton, SharedString, Window
 use crate::assets::Icon;
 use crate::components::input::EditorInput;
 use crate::components::modal::Modal;
-use crate::sidebar_view::folder_dialog::{FolderDialogMode, FolderNameDialog};
-use crate::sidebar_view::host_form::NewHostForm;
-use crate::sidebar_view::hosts_view::{Host, folder_subtitle, load_grouped_hosts_from, sort_hosts};
-use crate::sidebar_view::keychain_editor::KeychainEditor;
+use crate::settings_view::folder_dialog::{FolderDialogMode, FolderNameDialog};
+use crate::settings_view::host_form::NewHostForm;
+use crate::settings_view::hosts_view::{Host, folder_subtitle, load_grouped_hosts_from, sort_hosts};
+use crate::settings_view::keychain_editor::KeychainEditor;
 use crate::ssh::config::{
     HostGroup, SortMode, SshConnectionConfig, SshGlobalConfig, sort_host_groups,
 };
@@ -841,6 +841,7 @@ impl SettingsWindow {
         page.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_folder_card_row(
         &self,
         idx: usize,

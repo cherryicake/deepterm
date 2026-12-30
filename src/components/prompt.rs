@@ -508,10 +508,10 @@ mod tests {
     fn prompt_root_paints_without_deferred_prepaint_panic(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
             crate::components::init(cx);
         });
-        let (_host, mut vcx) = cx.add_window_view(|_window, _cx| PromptHost);
+        let (_host, vcx) = cx.add_window_view(|_window, _cx| PromptHost);
         vcx.update(|window, cx| {
             let _receiver = window.prompt(
                 PromptLevel::Warning,

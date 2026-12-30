@@ -8,7 +8,6 @@
 //! `stop_propagation`，平台输入处理器再也拿不到这个字符。所以一个绑错
 //! 上下文的快捷键会**静默吃掉字符输入**，而不是「多触发一个动作」。
 
-use super::*;
 
 /// 与 `EditorInput` 渲染时一致的上下文栈：外层 `EditorPanel` + 内层 `Input`。
 fn editor_contexts(vim_mode: Option<&str>) -> Vec<gpui::KeyContext> {
@@ -49,7 +48,7 @@ fn init_keymaps(cx: &mut gpui::App, vim: bool) {
         content.vim.enabled = vim;
     });
     crate::theme::init(cx);
-    crate::sidebar_view::font_settings::FontState::init(cx);
+    crate::settings::FontState::init(cx);
     // `Hover` 等 LSP 快捷键注册在 Rust 侧（`Editor::init`），只加载 JSON 键位表
     // 是看不到它们的 —— 漏这一步，测试会对所有键都返回 `None` 而「假通过」。
     crate::editor::init(cx);

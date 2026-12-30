@@ -119,16 +119,16 @@ impl BackupStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(meta) = serde_json::from_slice::<BackupMeta>(&bytes) {
-                    let key = Self::key_for_path(&meta.original_path);
-                    if self.data_path(&key).is_file() {
-                        metas.push(meta);
-                    }
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(meta) = serde_json::from_slice::<BackupMeta>(&bytes)
+            {
+                let key = Self::key_for_path(&meta.original_path);
+                if self.data_path(&key).is_file() {
+                    metas.push(meta);
                 }
             }
         }
-        metas.sort_by(|a, b| b.updated_at_secs.cmp(&a.updated_at_secs));
+        metas.sort_by_key(|b| std::cmp::Reverse(b.updated_at_secs));
         metas
     }
 }

@@ -877,32 +877,32 @@ fn clip_polyline_to_groups(points: &mut Vec<Point>, from_box: Option<Rect>, to_b
     if let Some(r) = to_box {
         for i in 0..points.len().saturating_sub(1) {
             let (a, b) = (points[i], points[i + 1]);
-            if !in_rect(a, r) {
-                if let Some((t0, _)) = segment_rect_clip(a, b, r) {
-                    let hit = lerp(a, b, t0);
-                    points.truncate(i + 1);
-                    if (hit.0 - a.0).hypot(hit.1 - a.1) > 0.5 {
-                        points.push(hit);
-                    }
-                    break;
+            if !in_rect(a, r)
+                && let Some((t0, _)) = segment_rect_clip(a, b, r)
+            {
+                let hit = lerp(a, b, t0);
+                points.truncate(i + 1);
+                if (hit.0 - a.0).hypot(hit.1 - a.1) > 0.5 {
+                    points.push(hit);
                 }
+                break;
             }
         }
     }
     if let Some(r) = from_box {
         for i in (0..points.len().saturating_sub(1)).rev() {
             let (a, b) = (points[i], points[i + 1]);
-            if !in_rect(b, r) {
-                if let Some((_, t1)) = segment_rect_clip(a, b, r) {
-                    let hit = lerp(a, b, t1);
-                    let mut rest = Vec::with_capacity(points.len() - i);
-                    if (hit.0 - b.0).hypot(hit.1 - b.1) > 0.5 {
-                        rest.push(hit);
-                    }
-                    rest.extend_from_slice(&points[i + 1..]);
-                    *points = rest;
-                    break;
+            if !in_rect(b, r)
+                && let Some((_, t1)) = segment_rect_clip(a, b, r)
+            {
+                let hit = lerp(a, b, t1);
+                let mut rest = Vec::with_capacity(points.len() - i);
+                if (hit.0 - b.0).hypot(hit.1 - b.1) > 0.5 {
+                    rest.push(hit);
                 }
+                rest.extend_from_slice(&points[i + 1..]);
+                *points = rest;
+                break;
             }
         }
     }

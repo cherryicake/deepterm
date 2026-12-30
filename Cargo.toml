@@ -114,6 +114,9 @@ flate2 = "1"
 regex = "1"
 memchr = "2"
 sha2 = "0.10"
+image = "0.25.1"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
+zeroize = "1"
 
 gpui = { version = "0.3.0" }
 
@@ -194,7 +197,7 @@ anyhow.workspace = true
 encoding_rs.workspace = true
 
 # Image / SVG preview
-image = "0.25.1"
+image.workspace = true
 usvg = "0.46.0"
 # Kitty 图形协议 `o=z` 负载解压（zlib/DEFLATE 流；已在依赖树中，显式声明）
 flate2.workspace = true
@@ -204,17 +207,17 @@ pulldown-cmark = "0.12"
 # Markdown 远程图片：同步 HTTP(S) 客户端。默认 feature 是 `rustls`（ring 加密
 # 后端 + 内置根证书，纯 Rust，不依赖系统 OpenSSL/SChannel）与 `gzip`。
 # 只用于 markdown 图片加载，不参与启动路径。
-ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
+ureq.workspace = true
 
 # Utility
-memchr = "2"
+memchr.workspace = true
 uuid.workspace = true
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 notify = "7"
 aho-corasick = "1"
 # 敏感内存清零（口令/私钥字节），防堆内存残留与 core dump 泄露
-zeroize = "1"
+zeroize.workspace = true
 
 # Code Editor
 ropey.workspace = true
@@ -293,7 +296,7 @@ async-lock.workspace = true
 mimalloc = "0.1.52"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 # `cross_remote` 直接调 russh 的密钥加载（不经 ssh crate 的封装）。
 russh = "0.61.1"
 
@@ -343,7 +346,6 @@ gpui_platform = { version = "0.3.0", features = [
 gpui_platform = { version = "0.3.0", features = [
     "font-kit",
 ] }
-mach2 = "0.4"
 
 # gpui 现在是独立仓库 zed-industries/gpui 的 crates.io 发布（0.3.0），不再
 # 从 zed 主仓按 rev 拉取，也没有本地 `[patch]`。此前那几处 Metal 显存补丁的

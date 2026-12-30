@@ -7,7 +7,9 @@
 use std::ops::Range;
 
 use crate::editor::markdown_live::layout::{byte_for_col, col_for_byte};
-use crate::editor::markdown_live::model::{EditorModel, Pos};
+use crate::editor::markdown_live::model::EditorModel;
+#[cfg(test)]
+use crate::editor::markdown_live::model::Pos;
 
 /// One edit description: replace `range` (byte offsets in the line) with
 /// `text`, then select `select` (byte offsets in the resulting line).

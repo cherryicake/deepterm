@@ -20,7 +20,7 @@ use crate::{
     editor::markdown_live::scrollbar::{
         BAR_THICKNESS, GRAB_SLOP, THUMB_RADIUS, scroll_for_drag, thumb_metrics,
     },
-    sidebar_view::font_settings::FontState,
+    settings::FontState,
     theme::ActiveTheme as _,
 };
 
@@ -5381,6 +5381,7 @@ fn shape_line_with_hints(
 /// 的倍数上），所以每个起点都能拿到该列的精确 x；返回值可能比该行的
 /// 层数（`ceil(前缀列数 / indent_size)`）多一项——多出的是前缀终点，
 /// 绘制时按层数取用，不会读到。
+#[cfg(test)]
 pub(super) fn measure_guide_xs(
     line: &str,
     indent_size: usize,
@@ -5563,7 +5564,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (_host, cx) = cx.add_window_view(|_window, _cx| {
@@ -5629,7 +5630,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (_host, cx) = cx.add_window_view(|_window, _cx| {
@@ -5693,7 +5694,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (_host, cx) = cx.add_window_view(|_window, _cx| {
@@ -5767,7 +5768,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|window, cx| {
@@ -5845,7 +5846,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|window, cx| {
@@ -5938,7 +5939,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         // 首行足够长 → 内容横向溢出，才能真的滚起来（soft_wrap 默认已关）。
@@ -6043,7 +6044,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let long = "x".repeat(400);
@@ -6123,7 +6124,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let long = "x".repeat(400);
@@ -6199,7 +6200,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         // 搭一个真实渲染过的编辑器（input_bounds / scroll_size 由 prepaint+paint
@@ -6287,7 +6288,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|window, cx| {
@@ -6395,7 +6396,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) = cx.add_window_view(|window, cx| {
             let state = cx.new(|cx| {
@@ -6494,7 +6495,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let build = |cx: &mut gpui::TestAppContext, text: String| {
@@ -6608,7 +6609,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let long = "x".repeat(400);
@@ -6719,7 +6720,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|window, cx| {
@@ -6768,7 +6769,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
 
         let (host, cx) = cx.add_window_view(|window, cx| {
@@ -6827,7 +6828,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::theme::init(cx);
-            crate::sidebar_view::font_settings::FontState::init(cx);
+            crate::settings::FontState::init(cx);
         });
         let (host, cx) = cx.add_window_view(|window, cx| {
             let state = cx.new(|cx| {

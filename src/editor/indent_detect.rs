@@ -208,13 +208,13 @@ fn parse_editorconfig_for_file(file_path: &Path) -> Option<EditorConfigProps> {
     let mut dir = file_path.parent();
     while let Some(current) = dir {
         let candidate = current.join(".editorconfig");
-        if candidate.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&candidate) {
-                let is_root = is_editorconfig_root(&text);
-                configs.push((current.to_path_buf(), text));
-                if is_root {
-                    break;
-                }
+        if candidate.is_file()
+            && let Ok(text) = std::fs::read_to_string(&candidate)
+        {
+            let is_root = is_editorconfig_root(&text);
+            configs.push((current.to_path_buf(), text));
+            if is_root {
+                break;
             }
         }
         dir = current.parent();
@@ -251,10 +251,11 @@ fn is_editorconfig_root(text: &str) -> bool {
             // `root` 仅在顶层 preamble 有效
             break;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("root") && v.trim().eq_ignore_ascii_case("true") {
-                return true;
-            }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("root")
+            && v.trim().eq_ignore_ascii_case("true")
+        {
+            return true;
         }
     }
     false
@@ -296,20 +297,20 @@ fn apply_editorconfig_text(text: &str, rel_path: &str, out: &mut EditorConfigPro
                 "tab" => out.indent_size = Some(EditorConfigIndentSize::Tab),
                 "unset" => out.indent_size = None,
                 other => {
-                    if let Ok(n) = other.parse::<usize>() {
-                        if n > 0 {
-                            out.indent_size = Some(EditorConfigIndentSize::Number(n));
-                        }
+                    if let Ok(n) = other.parse::<usize>()
+                        && n > 0
+                    {
+                        out.indent_size = Some(EditorConfigIndentSize::Number(n));
                     }
                 }
             },
             "tab_width" => match val.as_str() {
                 "unset" => out.tab_width = None,
                 other => {
-                    if let Ok(n) = other.parse::<usize>() {
-                        if n > 0 {
-                            out.tab_width = Some(n);
-                        }
+                    if let Ok(n) = other.parse::<usize>()
+                        && n > 0
+                    {
+                        out.tab_width = Some(n);
                     }
                 }
             },

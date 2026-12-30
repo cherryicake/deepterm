@@ -205,9 +205,11 @@ impl GitStatusSnapshot {
     /// 合并多个仓库（含嵌套仓库）的状态快照：绝对路径为键，天然区分仓库。
     fn from_repositories(repos: Vec<crate::editor::git_status::RepoStatusSnapshot>) -> Self {
         let repo_root = (repos.len() == 1).then(|| repos[0].root.clone());
-        let only_by_path = (repos.len() == 1)
-            .then(|| repos[0].by_path.clone())
-            .unwrap_or_default();
+        let only_by_path = if repos.len() == 1 {
+            repos[0].by_path.clone()
+        } else {
+            Default::default()
+        };
         let mut files: HashMap<PathBuf, crate::editor::git_status::FileStatus> = HashMap::new();
         let mut directories: HashMap<PathBuf, crate::editor::git_status::FileStatus> =
             HashMap::new();
@@ -1645,20 +1647,20 @@ impl SidebarFileTree {
             self.prefetch_dir_first_files(&path, cx);
             self.invalidate_flat_cache();
             self.rebuild_flat_cache();
-            if !cfg!(test) {
-                if let Some((parent, start, end)) = self.find_descendant_span(&path) {
-                    let count = end.saturating_sub(start);
-                    if count > 0 {
-                        self.tree_motion = Some(TreeMotion {
-                            parent,
-                            count,
-                            expanding: true,
-                            removed: Vec::new(),
-                            started_at: std::time::Instant::now(),
-                        });
-                    } else if !self.loader.has_cached(&path) {
-                        self.pending_expand_motion = Some((path, std::time::Instant::now()));
-                    }
+            if !cfg!(test)
+                && let Some((parent, start, end)) = self.find_descendant_span(&path)
+            {
+                let count = end.saturating_sub(start);
+                if count > 0 {
+                    self.tree_motion = Some(TreeMotion {
+                        parent,
+                        count,
+                        expanding: true,
+                        removed: Vec::new(),
+                        started_at: std::time::Instant::now(),
+                    });
+                } else if !self.loader.has_cached(&path) {
+                    self.pending_expand_motion = Some((path, std::time::Instant::now()));
                 }
             }
         }
@@ -4038,7 +4040,7 @@ mod tree_state_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let before_x = tree.read_with(cx, |tree, _| tree.horizontal_scroll_handle.offset().x);
         assert_eq!(tree.read_with(cx, |tree, _| tree.visible_range.start), 0);
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             source: gpui::ScrollSource::Pointer,
             position: gpui::point(px(150.), px(150.)),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-240.))),
@@ -4109,7 +4111,7 @@ mod tree_state_tests {
 
         // 重复几次横向滚动：单次小增量可能被手势轴锁过滤掉。
         for _ in 0..4 {
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(150.), px(150.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
@@ -4178,7 +4180,7 @@ mod tree_state_tests {
 
         // 横向为主、带一点 y 漂移：主轴仍然是横向。
         for _ in 0..6 {
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(150.), px(150.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(-60.), px(4.))),
@@ -4582,7 +4584,7 @@ mod tree_state_tests {
 
         // 滚到 b 的子项中间：此时 a / b 的 sticky 头贴在列表顶部。
         for _ in 0..20 {
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 source: gpui::ScrollSource::Pointer,
                 position: gpui::point(px(150.), px(150.)),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),

@@ -3957,6 +3957,7 @@ struct TrayColors {
     selected_top: Hsla,
     selected_bottom: Hsla,
     selected_edge: Hsla,
+    #[cfg_attr(not(test), allow(dead_code))]
     hover: Hsla,
     hover_top: Hsla,
     hover_bottom: Hsla,
@@ -5836,7 +5837,7 @@ mod tests {
         use crate::terminal_view::terminal_view::TerminalView;
 
         cx.update(crate::theme::init);
-        cx.update(crate::sidebar_view::font_settings::FontState::init);
+        cx.update(crate::settings::FontState::init);
 
         let view = cx.new(|cx| {
             let terminal = Terminal::new_headless(cx, 200);

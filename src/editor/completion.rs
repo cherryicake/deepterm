@@ -1307,7 +1307,8 @@ pub fn render_completion_documentation_panel(
                     .map(|item| div().flex_shrink_0().w_full().child(item)),
             )
             .into_any_element()
-    } else if let Some(text) = candidate.documentation.as_ref() {
+    } else {
+        let text = candidate.documentation.as_ref()?;
         let mut lines = div()
             .flex()
             .flex_col()
@@ -1322,8 +1323,6 @@ pub fn render_completion_documentation_panel(
             lines = lines.child(div().flex_shrink_0().child(rendered.to_string()));
         }
         lines.into_any_element()
-    } else {
-        return None;
     };
 
     let scroll_handle = state.completion_documentation_scroll_handle();

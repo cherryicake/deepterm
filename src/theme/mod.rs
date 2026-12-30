@@ -21,6 +21,7 @@ pub const ISLAND_CARD_PADDING: Pixels = px(4.0);
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod style;
 pub mod syntax_theme;
 
 use syntax_theme::{HighlightTheme, HighlightThemeStyle, StatusColors, SyntaxColors, ThemeStyle};
