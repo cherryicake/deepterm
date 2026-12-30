@@ -3581,6 +3581,191 @@ mod scroll_stability_tests {
             }
         }
     }
+
+    /// 回归：打开 `docs/markdown-showcase.md` 并滚到最底端后，位于视口上方
+    /// overscan 内的 Mermaid 块（含 `G[保留或回环]`）在 200ms 防抖结束完成
+    /// 异步渲染时，必须在完成渲染的**同一帧**同步更新 `group_heights` 并执行
+    /// 锚定补偿，不能先向上跳动一帧再拉回。
+    #[gpui::test]
+    fn mermaid_async_render_above_viewport_does_not_jump_on_same_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const SHOWCASE: &str = include_str!("../../../../docs/markdown-showcase.md");
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let cell = std::cell::RefCell::new(None);
+        let handle = cx.open_window(gpui::size(px(900.), px(500.)), |_, cx| {
+            let view = cx.new(|cx| LiveMarkdownView::with_text(SHOWCASE, cx));
+            *cell.borrow_mut() = Some(view.clone());
+            Host(view)
+        });
+        let view = cell.into_inner().unwrap();
+        let mut vc = gpui::VisualTestContext::from_window(handle.into(), cx);
+
+        // 直接滚到文档最底端（不推进防抖时钟，此时上方 Mermaid 块仍处于源码占位态）。
+        for _ in 0..6 {
+            vc.refresh().unwrap();
+            vc.run_until_parked();
+            let done = view.read_with(&vc, |v, _| {
+                let o = v.scroll.offset();
+                let m = v.scroll.max_offset();
+                (f32::from(o.y) + f32::from(m.y)).abs() <= 1.0
+            });
+            view.update(&mut vc, |v, _| {
+                let m = v.scroll.max_offset();
+                v.scroll.set_offset(gpui::point(px(0.), -m.y));
+            });
+            if done {
+                break;
+            }
+        }
+        vc.refresh().unwrap();
+        vc.run_until_parked();
+
+        // 确认 showcase 走了虚拟化，且记录渲染前末尾 group 相对视口的 Y 位置。
+        let (last_gi, before_pos, before_mm_ready) = view.read_with(&vc, |v, _| {
+            assert!(
+                !v.virt_prefix.is_empty(),
+                "docs/markdown-showcase.md 应进入虚拟化模式"
+            );
+            let g = v.virt_prefix.len() - 1;
+            let last_gi = g - 1;
+            let off = f32::from(v.scroll.offset().y);
+            let mm_ready = v
+                .planned_geometry
+                .mermaid_blocks
+                .iter()
+                .any(|b| matches!(v.mermaid.body(&b.source), MermaidBody::Image { .. }));
+            (last_gi, v.virt_prefix[last_gi] + off, mm_ready)
+        });
+        assert!(
+            !before_mm_ready,
+            "推进 200ms 防抖前，Mermaid 块应仍处于源码占位态"
+        );
+
+        // 推进假时钟越过 200ms 防抖，让后台 Mermaid 渲染完成并触发重绘。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            vc.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            vc.run_until_parked();
+            let is_ready = view.read_with(&vc, |v, _| {
+                v.planned_geometry
+                    .mermaid_blocks
+                    .iter()
+                    .any(|b| matches!(v.mermaid.body(&b.source), MermaidBody::Image { .. }))
+            });
+            if is_ready {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "Mermaid 块应在推进防抖时钟后完成异步渲染");
+
+        // 触发 Frame N（图首次替换源码占位的帧）并检查末尾内容未向上跳动。
+        vc.refresh().unwrap();
+        vc.run_until_parked();
+        let (pos_frame_n, has_tracked_h) = view.read_with(&vc, |v, _| {
+            let off = f32::from(v.scroll.offset().y);
+            (
+                v.virt_prefix[last_gi] + off,
+                !v.last_mermaid_image_h.is_empty(),
+            )
+        });
+        assert!(has_tracked_h, "Frame N 应记录已渲染 Mermaid 图高度");
+        assert!(
+            (pos_frame_n - before_pos).abs() <= 16.0,
+            "Mermaid 异步渲染落地当帧发生跳动：before={before_pos:.1} -> frame_n={pos_frame_n:.1}"
+        );
+
+        // 触发 Frame N+1（实测 bounds_for_item 收敛帧）同样保持稳定。
+        view.update(&mut vc, |_, cx| cx.notify());
+        vc.refresh().unwrap();
+        vc.run_until_parked();
+        let pos_frame_n1 = view.read_with(&vc, |v, _| {
+            let off = f32::from(v.scroll.offset().y);
+            v.virt_prefix[last_gi] + off
+        });
+        assert!(
+            (pos_frame_n1 - pos_frame_n).abs() <= 16.0,
+            "Frame N+1 实测校准发生跳动：frame_n={pos_frame_n:.1} -> frame_n1={pos_frame_n1:.1}"
+        );
+    }
+
+    /// 回归：纯矢量 Mermaid 缓存与块级缩放/源码 tab 状态在滚出虚拟化窗口后
+    /// 应保留（不因 2 帧淘汰而被清空，避免滚回时重跑防抖与跳变）。
+    #[gpui::test]
+    fn mermaid_vector_cache_and_ui_state_survive_scrolling_away(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const SHOWCASE: &str = include_str!("../../../../docs/markdown-showcase.md");
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::settings::FontState::init(cx);
+        });
+        let cell = std::cell::RefCell::new(None);
+        let handle = cx.open_window(gpui::size(px(900.), px(500.)), |_, cx| {
+            let view = cx.new(|cx| LiveMarkdownView::with_text(SHOWCASE, cx));
+            *cell.borrow_mut() = Some(view.clone());
+            Host(view)
+        });
+        let view = cell.into_inner().unwrap();
+        let mut vc = gpui::VisualTestContext::from_window(handle.into(), cx);
+
+        // 滚到底部让 showcase 里的 Mermaid 块进入窗口并完成渲染。
+        for _ in 0..6 {
+            vc.refresh().unwrap();
+            vc.run_until_parked();
+            view.update(&mut vc, |v, _| {
+                let m = v.scroll.max_offset();
+                v.scroll.set_offset(gpui::point(px(0.), -m.y));
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut block_id_and_src = None;
+        while std::time::Instant::now() < deadline {
+            vc.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            vc.run_until_parked();
+            block_id_and_src = view.read_with(&vc, |v, _| {
+                v.planned_geometry.mermaid_blocks.iter().find_map(|b| {
+                    matches!(v.mermaid.body(&b.source), MermaidBody::Image { .. })
+                        .then(|| (b.block_id, b.source.clone()))
+                })
+            });
+            if block_id_and_src.is_some() {
+                break;
+            }
+        }
+        let (block_id, src) = block_id_and_src.expect("Mermaid 块应完成渲染");
+
+        // 给该块设置自定义缩放，然后滚回文档最顶端并多渲染几帧使其彻底离开虚拟化窗口。
+        view.update(&mut vc, |v, cx| {
+            v.mermaid.set_zoom(block_id, 1.25);
+            v.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            cx.notify();
+        });
+        for _ in 0..4 {
+            vc.refresh().unwrap();
+            vc.run_until_parked();
+            view.update(&mut vc, |_, cx| cx.notify());
+        }
+
+        view.read_with(&vc, |v, _| {
+            assert!(
+                matches!(v.mermaid.body(&src), MermaidBody::Image { .. }),
+                "离开视口后纯矢量 Mermaid 缓存应保留"
+            );
+            assert_eq!(
+                v.mermaid.zoom(block_id),
+                Some(1.25),
+                "离开视口后块级缩放状态应保留"
+            );
+        });
+    }
 }
 
 #[cfg(test)]

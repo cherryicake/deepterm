@@ -338,6 +338,10 @@ pub struct LiveMarkdownView {
     /// 上一帧实测的 group 高（`scroll.bounds_for_item` 回填；跨帧保留，
     /// 缺失时用实测均值校准后的行数估算，绘制后逐帧自我修正）。
     group_heights: std::collections::HashMap<usize, f32>,
+    /// 上一帧以图形态渲染的 Mermaid 块高度（`group_index -> dh`）。
+    /// 后台异步渲染完成后，本帧 `virtual_window` 在重建 prefix 前即可感知
+    /// 源码态→图态的高度跃变并同帧完成锚定补偿，消除 1 帧向上跳动。
+    last_mermaid_image_h: HashMap<usize, f32>,
     heights_version: u64,
     /// Whether `virt_prefix` must be recomputed this frame. The prefix sum
     /// covers every group (O(groups)), so on an idle frame — a blink tick, or
@@ -569,6 +573,7 @@ impl LiveMarkdownView {
             search_sync_version: None,
             _subscriptions,
             group_heights: std::collections::HashMap::new(),
+            last_mermaid_image_h: HashMap::new(),
             heights_version: u64::MAX,
             prefix_dirty: true,
             last_vp_width: 0.0,
@@ -691,6 +696,7 @@ impl LiveMarkdownView {
         self.wide_blocks.clear();
         self.folded_headings.clear();
         self.mermaid.clear_block_state();
+        self.last_mermaid_image_h.clear();
         self.h_scroll.clear();
         // 同理：图片缓存以**解析后的身份**（绝对路径 / 远程 URL）为键持有解码后的
         // 位图（`Arc<gpui::Image>`，单张可达数 MB），键空间是「本文档出现过的每个
@@ -3875,6 +3881,7 @@ impl LiveMarkdownView {
     pub(crate) fn toggle_wide_doc(&mut self, cx: &mut Context<Self>) {
         self.wide_doc = !self.wide_doc;
         self.group_heights.clear();
+        self.last_mermaid_image_h.clear();
         self.prefix_dirty = true;
         cx.notify();
     }

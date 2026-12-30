@@ -13,13 +13,14 @@ impl LiveMarkdownView {
     /// `group_heights`, estimates cover the rest.
     fn virtual_window(
         &mut self,
-        ginfo: &[(usize, u8, (usize, usize))],
+        geometry: &PlanGeometry,
         row_count: usize,
         cursor_line: usize,
         text_version: u64,
         geometry_revision: u64,
         want_caret: bool,
     ) -> Option<(usize, usize, f32, f32)> {
+        let ginfo = &geometry.ginfo;
         let g = ginfo.len();
         // 小文档整篇渲染省掉一层间接；但「组少」必须和「行少」同时成立，
         // 否则长代码块组成的文档会被整篇建出来（见 `VIRTUALIZE_ROWS`）。
@@ -65,6 +66,7 @@ impl LiveMarkdownView {
         let vp_w = f32::from(vp.size.width);
         if vp_w > 0.0 && (self.last_vp_width - vp_w).abs() > 1.0 {
             self.group_heights.clear();
+            self.last_mermaid_image_h.clear();
             self.prefix_dirty = true;
         }
         self.last_vp_width = vp_w;
@@ -138,6 +140,57 @@ impl LiveMarkdownView {
                         first_of += *c;
                     }
                 }
+            }
+        }
+        // 同帧 Mermaid 高度同步：后台异步渲染完成后，本帧 `Group::Fence` 会立刻
+        // 把短源码占位替换成高大的 `MermaidCanvasElement`。`bounds_for_item` 此时
+        // 仍是上一帧（源码态）的高度，若等到下一帧才修正，视口上方的块撑开会造成
+        // 1 帧向上跳动（把上方节点闪入视口，随后下一帧锚定补偿再拉回）。
+        // 在这里抢先用已知的图展示高度更新 `group_heights` 并标脏 `prefix_dirty`，
+        // 让本帧的锚定补偿与实际渲染同帧完成；下一帧仍由 `bounds_for_item` 精确校准。
+        for block in &geometry.mermaid_blocks {
+            let Some(&gi_u32) = geometry.group_of_row.get(block.block_id) else {
+                continue;
+            };
+            let gi = gi_u32 as usize;
+            if gi >= g {
+                continue;
+            }
+            let near_window = old_window.is_some_and(|(olo, ohi)| {
+                gi >= olo.saturating_sub(OVERSCAN_GROUPS) && gi <= ohi + OVERSCAN_GROUPS
+            });
+            if !near_window && !self.group_heights.contains_key(&gi) {
+                continue;
+            }
+            let show_image_now = !self.show_source
+                && !self.mermaid.is_showing_code(block.block_id)
+                && matches!(self.mermaid.body(&block.source), MermaidBody::Image { .. });
+            if show_image_now {
+                if let MermaidBody::Image { image, .. } = self.mermaid.body(&block.source) {
+                    let (nat_w, nat_h) = image.natural_size();
+                    let wide = self.block_is_wide(block.block_id);
+                    let (_, dh) = match self.mermaid.zoom(block.block_id) {
+                        Some(z) => zoomed_size((nat_w, nat_h), z),
+                        None if wide => match self.mermaid_viewport_w(block.block_id) {
+                            Some(vp) => image.fit_width(vp),
+                            None => image.display_size(),
+                        },
+                        None => image.display_size(),
+                    };
+                    let prev_dh = self.last_mermaid_image_h.get(&gi).copied();
+                    if prev_dh.is_none_or(|p| (p - dh).abs() >= 0.5) {
+                        let (g_first, g_last) = ginfo[gi].2;
+                        let mt = if g_first == 0 { 0.0 } else { 16.0 };
+                        let mb = if g_last + 1 >= row_count { 0.0 } else { 20.0 };
+                        // code_block: padding(14+14) + border(1+1) + lang header pt(24) = 54
+                        let est_h = dh + 54.0 + mt + mb;
+                        self.group_heights.insert(gi, est_h);
+                        self.prefix_dirty = true;
+                        self.last_mermaid_image_h.insert(gi, dh);
+                    }
+                }
+            } else {
+                self.last_mermaid_image_h.remove(&gi);
             }
         }
         // Prefix sums over measured heights, per-row-kind calibrated
@@ -284,8 +337,8 @@ impl LiveMarkdownView {
             && olo <= ohi
             && lo.abs_diff(olo) <= WIN_HYST_GROUPS
             && hi.abs_diff(ohi) <= WIN_HYST_GROUPS
-            && prefix[olo] <= off_y + 1.0
-            && off_y + vp_h <= prefix[ohi + 1] + 1.0
+            && (olo == 0 || prefix[olo] <= off_y + 1.0)
+            && (ohi + 1 == g || off_y + vp_h <= prefix[ohi + 1] + 1.0)
         {
             lo = olo;
             hi = ohi;
@@ -453,11 +506,13 @@ impl LiveMarkdownView {
     /// 整个大文档持续增长」变为与文档规模无关的常数窗口（M3）。
     pub(super) fn prune_group_heights(&mut self, lo: usize, hi: usize) {
         let before = self.group_heights.len();
-        self.group_heights.retain(|&gi, _| {
+        let keep = |gi: usize| {
             hi < lo
                 || (gi >= lo.saturating_sub(GROUP_HEIGHT_KEEP_MARGIN)
                     && gi <= hi + GROUP_HEIGHT_KEEP_MARGIN)
-        });
+        };
+        self.group_heights.retain(|&gi, _| keep(gi));
+        self.last_mermaid_image_h.retain(|&gi, _| keep(gi));
         if self.group_heights.len() != before {
             self.prefix_dirty = true;
         }
@@ -698,6 +753,7 @@ impl Render for LiveMarkdownView {
             self.hl_style_key = hl_key;
             self.hl.clear();
             self.group_heights.clear();
+            self.last_mermaid_image_h.clear();
             self.prefix_dirty = true;
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
@@ -772,7 +828,7 @@ impl Render for LiveMarkdownView {
         let text_version = self.buffer.text_version();
         let want_caret = self.scroll_to_cursor;
         let vw = self.virtual_window(
-            ginfo,
+            &geometry,
             rows.len(),
             cursor.line,
             text_version,
@@ -1064,7 +1120,8 @@ impl Render for LiveMarkdownView {
                 self.mermaid
                     .ensure(block.block_id, &block.source, &mm_colors, cx);
             }
-            self.mermaid.end_frame();
+            self.mermaid
+                .end_frame(|id| geometry.mermaid_source(id).is_some());
         }
         // 横向滚动条（表格 / 图）与纵向滚动条的状态帧：`slot` 记录本帧用到的
         // 块，`end_frame` 淘汰其余（删块后不留垃圾）。

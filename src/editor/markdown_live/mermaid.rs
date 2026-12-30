@@ -60,6 +60,11 @@ use crate::theme::AppTheme;
 /// 缓存 entry 被 prune 时其 Task 一并 drop（取消），连续编辑只留下最后一次。
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// 离开视口后仍保留的纯矢量 Mermaid 缓存上限（仅限 `MermaidContent::Vector`，
+/// 不含 GPU 栅格纹理 `Svg`）。避免在 Mermaid 块附近小幅滚出再滚回时反复
+/// 触发 200ms 防抖与源码态→图态高度跳变。
+const MAX_OFFSCREEN_VECTOR_CACHE: usize = 16;
+
 /// 图片展示最大宽度（`image_card` 同款上限；卡片 `overflow_hidden` 兜底裁剪）。
 pub(crate) const MAX_DISPLAY_W: f32 = 640.0;
 
@@ -609,12 +614,13 @@ struct Entry {
     /// 插入时从上一帧同位置块拷来的成品图：编辑/切主题重渲染期间继续显示
     /// （呼吸脉冲），不闪回源码（zed `fallback_image` 同款，按文档序位置对应）。
     fallback: Option<Arc<RenderedMermaid>>,
+    /// 最近一次在视口内命中的帧号（离屏矢量 LRU 淘汰用）。
+    last_used_frame: u64,
     /// 后台渲染任务；entry 被 prune 时随 drop 取消。
     _task: Task<()>,
 }
 
-/// 每帧生命周期：`begin_frame` → 对每个 mermaid 块 `ensure`（全量、含未在
-/// 视口内的组，保证位置回退跨滚动稳定）→ `end_frame`（prune + 帧推进）。
+/// 每帧生命周期：`begin_frame` → 对每个可见 mermaid 块 `ensure` → `end_frame`。
 pub(crate) struct MermaidState {
     entries: HashMap<MermaidKey, Entry>,
     /// 本帧（pass1）遇到的 mermaid 块键，按文档序。
@@ -632,10 +638,12 @@ pub(crate) struct MermaidState {
     /// 缩放百分比：围栏首行 → 倍率（1.0 = 100% = 自然尺寸）。
     ///
     /// 只在用户按过 `+` / `-` 后才有条目（`None` 时按「适配宽度」展示）。
-    /// 与 `showing_code` 同款：按块首行记账，`end_frame` 时裁到仍存在的块。
+    /// 与 `showing_code` 同款：按块首行记账，`end_frame` 时裁到文档中仍存在的块。
     zoom: HashMap<usize, f32>,
     /// 本帧主题指纹（`begin_frame` 写入；帧间查询用上一帧值）。
     theme_fp: u64,
+    /// 帧序号（`begin_frame` 递增，用于离屏矢量缓存 LRU 排序）。
+    frame_seq: u64,
 }
 
 impl MermaidState {
@@ -649,6 +657,7 @@ impl MermaidState {
             showing_code: HashSet::new(),
             zoom: HashMap::new(),
             theme_fp: 0,
+            frame_seq: 0,
         }
     }
 
@@ -667,6 +676,7 @@ impl MermaidState {
 
     /// 开帧：写主题指纹、清空本帧键槽（`prev_keys` 保留上一帧，供 ensure 取回退图）。
     pub(crate) fn begin_frame(&mut self, theme_fp: u64) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         self.theme_fp = theme_fp;
         self.frame_keys.clear();
         self.frame_ids.clear();
@@ -674,8 +684,7 @@ impl MermaidState {
 
     /// 保证 `block_id` 块有渲染 entry（没有则防抖后台渲染一张）。
     ///
-    /// 幂等：同键已存在直接记帧位后返回。新 entry 的回退图取「上一帧同位置」
-    /// 块的成品图（按文档序对齐，滚动/虚拟化不影响 —— pass1 遍历全部块）。
+    /// 幂等：同键已存在直接记帧位并刷新最近使用帧号后返回。
     pub(crate) fn ensure(
         &mut self,
         block_id: usize,
@@ -687,10 +696,11 @@ impl MermaidState {
         // 查询键直接克隆调用方（geometry）缓存的 `Arc<str>`：只加引用计数，
         // 不再每帧把整块源码 `Arc::from` 拷贝一次。
         let key: MermaidKey = (source.clone(), self.theme_fp);
-        if self.entries.contains_key(&key) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used_frame = self.frame_seq;
             // Already rendered (or in flight): record the frame slot with the
             // *cached* key so pruning compares shared pointers, not contents.
-            self.frame_keys.push(key.clone());
+            self.frame_keys.push(key);
             self.frame_ids.push(block_id);
             return;
         }
@@ -721,14 +731,21 @@ impl MermaidState {
             Entry {
                 result,
                 fallback,
+                last_used_frame: self.frame_seq,
                 _task: task,
             },
         );
     }
 
-    /// 收帧：prune 不再出现的键（保留本帧 + 上一帧，上一帧是回退图来源），
-    /// 推进帧位、清理越界的 tab / 缩放状态。
-    pub(crate) fn end_frame(&mut self) {
+    /// 收帧：prune 不再出现的键、推进帧位、清理已删除块的 tab / 缩放状态。
+    ///
+    /// - 本帧 + 上一帧命中的键一律保留（含 SVG 纹理与进行中的任务）。
+    /// - 离开视口的 `MermaidContent::Svg`、进行中任务、失败条目与旧主题条目
+    ///   立即释放，保持显存有界；
+    /// - 离开视口但已渲染完成的当前主题纯矢量 `MermaidContent::Vector` 保留
+    ///   最近 [`MAX_OFFSCREEN_VECTOR_CACHE`] 项，避免滚出再滚回时重新防抖跳变。
+    /// - `showing_code` / `zoom` 按整篇文档仍存在的块 id 裁剪（跨虚拟化窗口保留）。
+    pub(crate) fn end_frame(&mut self, mut keep_block_id: impl FnMut(usize) -> bool) {
         // 本帧各块的成品图（回退来源）：先按块 id 记下来，再 prune。
         self.prev_block_images.clear();
         for (key, id) in self.frame_keys.iter().zip(self.frame_ids.iter()) {
@@ -748,11 +765,35 @@ impl MermaidState {
         self.prev_keys = std::mem::take(&mut self.frame_keys);
         let cur = &self.prev_keys;
         let old = &old_prev;
-        self.entries
-            .retain(|k, _| cur.contains(k) || old.contains(k));
-        let ids = std::mem::take(&mut self.frame_ids);
-        self.showing_code.retain(|id| ids.contains(id));
-        self.zoom.retain(|id, _| ids.contains(id));
+        let theme_fp = self.theme_fp;
+        // 先淘汰所有非活跃且不可保留的条目（SVG 纹理、未完成任务、失败、旧主题）。
+        self.entries.retain(|k, entry| {
+            if cur.contains(k) || old.contains(k) {
+                return true;
+            }
+            k.1 == theme_fp
+                && matches!(
+                    entry.result.get(),
+                    Some(Ok(img)) if matches!(img.content, MermaidContent::Vector { .. })
+                )
+        });
+        // 若离屏矢量缓存超过上限，按 `last_used_frame` 淘汰最久未用的条目。
+        let mut offscreen: Vec<(MermaidKey, u64)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| !cur.contains(k) && !old.contains(k))
+            .map(|(k, e)| (k.clone(), e.last_used_frame))
+            .collect();
+        if offscreen.len() > MAX_OFFSCREEN_VECTOR_CACHE {
+            offscreen.sort_by_key(|(_, seq)| *seq);
+            let drop_n = offscreen.len() - MAX_OFFSCREEN_VECTOR_CACHE;
+            for (k, _) in offscreen.into_iter().take(drop_n) {
+                self.entries.remove(&k);
+            }
+        }
+        self.frame_ids.clear();
+        self.showing_code.retain(|id| keep_block_id(*id));
+        self.zoom.retain(|id, _| keep_block_id(*id));
     }
 
     // ---- 缩放 -----------------------------------------------------------
