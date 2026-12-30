@@ -120,11 +120,14 @@ pub(crate) const LIST_ROW_HEIGHT: f32 = 24.0;
 pub(crate) const INDENT_SIZE: f32 = 14.0;
 /// git 徽标（目录是圆点、文件是首字母）的占位宽度。
 const GIT_BADGE_WIDTH: Pixels = px(10.0);
-/// git 徽标与右侧纵向滚动条之间保留的间隙。
-///
-/// 徽标是贴行右缘的覆盖层，滚动条也贴行右缘：不单独留一段缝，两者会挨在
-/// 一起，看起来像徽标压在滚动条上。
-const GIT_BADGE_BAR_GAP: Pixels = px(8.0);
+/// git 徽标右缘与文件树内容区右缘的偏移：
+/// 文件树外层 `SIDEBAR_FILE_TREE_RIGHT_INSET = 5px` 是为了补偿根目录 24×24 SVG 图标
+/// 内置的 ~5.4px 透明留白；git 徽标字符自身只有 ~1.5px 居中余白，这里再往内收 5px
+/// 后，`U`/`M` 可见右缘与根目录最右图标及顶部侧边栏开关按钮对齐在同一条垂直线（距侧栏
+/// 右边界 ~12.2px），同时与外层纵向滚动条保持安全距离。
+const GIT_BADGE_RIGHT_INSET: Pixels = px(5.0);
+/// 文件名右缘与 git 徽标左缘之间保留的安全间隙，防止长文件名覆盖 `U`/`M`/圆点。
+const GIT_BADGE_TEXT_GAP: Pixels = px(6.0);
 /// watcher 事件触发目录刷新的防抖间隔，避免事件风暴（如 npm install / git checkout）
 const REFRESH_DEBOUNCE_DELAY: Duration = Duration::from_millis(300);
 /// 初次加载/可见目录加载失败后的重试基数，按指数退避到上限。
@@ -311,6 +314,9 @@ pub struct SidebarFileTree {
     v_scrollbar: gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState>,
     h_scrollbar: gpui::Entity<crate::editor::markdown_live::scrollbar::ScrollBarState>,
     tree_content_width: Pixels,
+    /// 最近一次 prepaint 测到的文件树横向视口宽度；侧栏拖拽缩放时若与渲染帧
+    /// 不一致会触发补绘，避免徽标在拖拽结束后停留在旧视口宽度而被半裁或裁没。
+    viewport_width: Pixels,
     extra_roots: Vec<PathBuf>,
     collapsed_extra_roots: HashSet<PathBuf>,
     root_view_states: HashMap<PathBuf, RootViewState>,
@@ -420,6 +426,7 @@ impl SidebarFileTree {
             scroll_handle: UniformListScrollHandle::new(),
             horizontal_scroll_handle: gpui::ScrollHandle::new(),
             tree_content_width: px(240.0),
+            viewport_width: px(0.0),
             extra_roots: Vec::new(),
             collapsed_extra_roots: HashSet::new(),
             root_view_states: HashMap::new(),
@@ -2537,7 +2544,6 @@ impl SidebarFileTree {
             // 其余行仍按 `LIST_ROW_HEIGHT` 排。
             .min_h(px(LIST_ROW_HEIGHT))
             .pl(px(4.0))
-            .pr(px(4.0))
             .cursor_pointer()
             // 注意：悬停高亮与点击折叠都挂在**标题区**（见下方
             // `sidebar-file-tree-root-label`），那一块才是「文件夹本身」。
@@ -2579,7 +2585,7 @@ impl SidebarFileTree {
             div()
                 .w_full()
                 .h_full()
-                .px(px(2.0))
+                .pl(px(2.0))
                 .flex()
                 .items_center()
                 .gap(px(2.0))
@@ -2902,7 +2908,6 @@ impl SidebarFileTree {
             .w_full()
             .h(px(LIST_ROW_HEIGHT))
             .pl(px(4.0) + indent)
-            .pr(px(4.0))
             .cursor_pointer()
             .tooltip(Tooltip::text(path.to_string_lossy().into_owned()))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
@@ -3042,88 +3047,118 @@ impl SidebarFileTree {
             theme.text_subtle.opacity(0.85)
         };
 
+        let viewport = if self.viewport_width > px(0.) {
+            self.viewport_width
+        } else {
+            self.horizontal_scroll_handle.bounds().size.width
+        };
+        let shift = self.horizontal_scroll_handle.offset().x;
+        let needs_hscroll = viewport > px(0.) && self.tree_content_width > viewport;
+        let badge_left = (viewport - shift - GIT_BADGE_RIGHT_INSET - GIT_BADGE_WIDTH).max(px(0.));
+        // 内容区起点 = row 的左侧缩进 + 背景胶囊的 2px 左内边距；
+        // 右缘止于 git 徽标左侧再留 `GIT_BADGE_TEXT_GAP`，避免长文件名在
+        // 任意侧栏宽度或横向滚动位置下延伸并覆盖右侧的 `U`/`M`/圆点。
+        let content_left = px(4.0) + indent + px(2.0);
+        let row_content = div()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .overflow_hidden()
+            .map(|el| {
+                if needs_hscroll {
+                    let max_w = (badge_left - GIT_BADGE_TEXT_GAP - content_left).max(px(0.));
+                    el.w(max_w)
+                } else {
+                    el.flex_1()
+                        .min_w_0()
+                        .pr(GIT_BADGE_RIGHT_INSET + GIT_BADGE_WIDTH + GIT_BADGE_TEXT_GAP)
+                }
+            })
+            .child(
+                // Chevron + Icon
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_directory, |this| {
+                                this.child(
+                                    svg()
+                                        .size(px(9.0))
+                                        .flex_none()
+                                        .text_color(chevron_color)
+                                        .path(Icon::ChevronRightThin.path())
+                                        .with_transformation(gpui::Transformation::rotate(
+                                            gpui::percentage(0.25 * chevron_open),
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        svg()
+                            .size(if is_directory { px(14.0) } else { px(18.0) })
+                            .text_color(if is_selected {
+                                theme.accent_foreground
+                            } else if is_directory {
+                                git_status
+                                    .map(|status| git_status_color(status, &theme))
+                                    .unwrap_or(theme.accent)
+                            } else {
+                                theme.icon_muted
+                            })
+                            .path(icon.path()),
+                    ),
+            )
+            .child(
+                // File name
+                div()
+                    .debug_selector(|| "file-tree-entry-name".to_string())
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_sm()
+                    .text_color(row_text)
+                    .child(name),
+            )
+            .when(entry.kind == FileEntryKind::Symlink, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.text_subtle)
+                        .child("↗"),
+                )
+            })
+            .when(
+                is_directory && is_expanded && self.loader.is_loading(&path),
+                |row| {
+                    row.child(
+                        crate::components::spinner::Spinner::new()
+                            .size_px(px(12.0))
+                            .color(theme.text_subtle),
+                    )
+                },
+            );
         let row = row.child(
             div()
                 .w_full()
                 .h_full()
-                .px(px(2.0))
+                .pl(px(2.0))
                 .rounded(px(4.0))
                 .flex()
                 .items_center()
-                .gap(px(2.0))
                 .bg(row_background)
-                .child(
-                    // Chevron + Icon
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .w(px(12.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(is_directory, |this| {
-                                    this.child(
-                                        svg()
-                                            .size(px(9.0))
-                                            .flex_none()
-                                            .text_color(chevron_color)
-                                            .path(Icon::ChevronRightThin.path())
-                                            .with_transformation(gpui::Transformation::rotate(
-                                                gpui::percentage(0.25 * chevron_open),
-                                            )),
-                                    )
-                                }),
-                        )
-                        .child(
-                            svg()
-                                .size(if is_directory { px(14.0) } else { px(18.0) })
-                                .text_color(if is_selected {
-                                    theme.accent_foreground
-                                } else if is_directory {
-                                    git_status
-                                        .map(|status| git_status_color(status, &theme))
-                                        .unwrap_or(theme.accent)
-                                } else {
-                                    theme.icon_muted
-                                })
-                                .path(icon.path()),
-                        ),
-                )
-                .child(
-                    // File name
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_sm()
-                        .text_color(row_text)
-                        .child(name),
-                )
-                .when(entry.kind == FileEntryKind::Symlink, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.text_subtle)
-                            .child("↗"),
-                    )
-                })
-                .when(
-                    is_directory && is_expanded && self.loader.is_loading(&path),
-                    |row| {
-                        row.child(
-                            crate::components::spinner::Spinner::new()
-                                .size_px(px(12.0))
-                                .color(theme.text_subtle),
-                        )
-                    },
-                ),
+                .child(row_content),
         );
         // git 徽标钉在**视口右缘**，不跟名称一起横向滚动。
         //
@@ -3133,20 +3168,21 @@ impl SidebarFileTree {
         // 这里按「视口宽 - 横向滚动偏移」算出它在内容坐标系里的 x，锚定在
         // 视口可见区域的最右边。
         let badge_overlay = git_badge.map(|badge| {
-            let viewport = self.horizontal_scroll_handle.bounds().size.width;
-            let shift = self.horizontal_scroll_handle.offset().x;
-            // 右缘要给纵向滚动条让位，并且和它**留出可见间隙**：滚动条是一条
-            // 贴行右边缘的覆盖层，徽标若紧挨着它摆（甚至压上去），视觉上会糊
-            // 成一片。这里用 `BAR_THICKNESS + GIT_BADGE_BAR_GAP` 把徽标整体
-            // 推到滚动条左侧，再留一段缝。
-            let bar = crate::editor::markdown_live::scrollbar::BAR_THICKNESS;
-            let width = viewport - shift - bar - GIT_BADGE_BAR_GAP - GIT_BADGE_WIDTH;
+            // 未触发横向滚动时直接按 `.right(GIT_BADGE_RIGHT_INSET)` 贴齐行右缘，
+            // 拖拽侧栏宽度时零帧延迟、绝不会被列表边界半裁；内容宽于视口时改用
+            // `left(badge_left)` 钉在视口右缘，并由外层视口宽度监听在缩放后补绘。
             div()
                 .debug_selector(|| "file-tree-git-badge".to_string())
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(width.max(px(0.)))
+                .map(|el| {
+                    if needs_hscroll {
+                        el.left(badge_left)
+                    } else {
+                        el.right(GIT_BADGE_RIGHT_INSET)
+                    }
+                })
                 .w(GIT_BADGE_WIDTH)
                 .flex()
                 .items_center()
@@ -3578,7 +3614,35 @@ impl Render for SidebarFileTree {
             let horizontal_scroll = self.horizontal_scroll_handle.clone();
             // 横向范围取决于当前字体，每帧按度量刷新（候选行数受虚拟列表限制）。
             self.tree_content_width = self.measure_content_width(window);
-            let content_width = self.tree_content_width;
+            let rendered_viewport = if self.viewport_width > px(0.) {
+                self.viewport_width
+            } else {
+                horizontal_scroll.bounds().size.width
+            };
+            let content_width = self.tree_content_width.max(rendered_viewport);
+            let tree_weak = cx.entity().downgrade();
+            let viewport_observer = gpui::canvas(
+                move |bounds: gpui::Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
+                    let measured = bounds.size.width;
+                    if measured > px(0.)
+                        && (measured - rendered_viewport).abs() > px(0.5)
+                        && let Some(tree) = tree_weak.upgrade()
+                    {
+                        tree.update(cx, |this, cx| {
+                            if (this.viewport_width - measured).abs() > px(0.5) {
+                                this.viewport_width = measured;
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(0.));
             div()
                 .id("sidebar-file-tree")
                 .w_full()
@@ -3594,24 +3658,32 @@ impl Render for SidebarFileTree {
                     // 滚动条必须挂在**视口坐标系**里：挂进滚动内容会跟着内容一起
                     // 滚走，拖到末端就摸不到了。纵向条贴右缘、横向条贴底缘，
                     // 都是覆盖层，不占行宽/行高。
-                    div().relative().flex().flex_col().flex_1().min_h_0().child(
-                        div()
-                            .id("file-tree-horizontal-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_x_scroll()
-                            // 仅横向容器捕获 x 轴；纵向滚轮必须留给内部 uniform_list。
-                            .restrict_scroll_to_axis()
-                            .track_scroll(&horizontal_scroll)
-                            .child(
-                                div()
-                                    .w(content_width)
-                                    .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .child(list),
-                            ),
-                    ),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(viewport_observer)
+                        .child(
+                            div()
+                                .id("file-tree-horizontal-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_x_scroll()
+                                // 仅横向容器捕获 x 轴；纵向滚轮必须留给内部 uniform_list。
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&horizontal_scroll)
+                                .child(
+                                    div()
+                                        .min_w_full()
+                                        .w(content_width)
+                                        .h_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(list),
+                                ),
+                        ),
                 )
                 .into_any_element()
         };
@@ -4478,27 +4550,105 @@ mod tree_state_tests {
             badge.right()
         );
 
-        // 纵向滚动条占内容区最右侧 `BAR_THICKNESS`。徽标不仅要落在它左边，
-        // 还要留出 `GIT_BADGE_BAR_GAP` 那段可见间隙——贴在一起视觉上会糊成
-        // 一团（用户反馈的就是这个）。
-        // 视口宽度取横向滚动容器上一帧回填的真实宽度；滚动条容器本身没有可
-        // 查询的布局边界，按它的固定宽度推算。
-        let bar_thickness = crate::editor::markdown_live::scrollbar::BAR_THICKNESS;
+        // 纵向滚动条挂载在外层侧边栏面板的 12px 右侧 inset 内，不占文件树
+        // 视口宽度；徽标右缘应贴齐内容视口右缘，与顶部侧边栏开关按钮及根目
+        // 录操作按钮保持同一垂直对齐线。
         let viewport = tree.read_with(cx, |tree, _| {
             tree.horizontal_scroll_handle.bounds().size.width
         });
         assert!(viewport > px(0.), "视口宽度必须已回填");
-        let bar_left = viewport - bar_thickness;
-        // 用**绝对像素下限**而不是拿 `GIT_BADGE_BAR_GAP` 自证：若断言写成
-        // `badge.right() <= bar_left - GIT_BADGE_BAR_GAP`，把常量调成 0 时
-        // 布局和断言会同步变化，测试永远通过（这条自证陷阱踩过一次）。
-        // 这里固定要求至少 4px 可见缝隙。
-        const MIN_VISIBLE_GAP: Pixels = px(4.0);
         assert!(
-            badge.right() <= bar_left - MIN_VISIBLE_GAP,
-            "徽标与纵向滚动条之间必须留出至少 {MIN_VISIBLE_GAP:?} 间隙（badge.right={:?} bar.left={:?}）",
+            (viewport - GIT_BADGE_RIGHT_INSET - badge.right()).abs() <= px(0.5),
+            "徽标右缘应落在内容视口右缘内侧 GIT_BADGE_RIGHT_INSET 处（badge.right={:?} viewport={:?}）",
             badge.right(),
-            bar_left
+            viewport
+        );
+
+        // 长文件名必须截断在 git 徽标左侧并留出可见间隙，不能延伸覆盖 `U`/`M`/圆点。
+        let name_bounds = cx
+            .debug_bounds("file-tree-entry-name")
+            .expect("文件名节点必须被渲染出来");
+        const MIN_NAME_BADGE_GAP: Pixels = px(4.0);
+        assert!(
+            name_bounds.right() <= badge.left() - MIN_NAME_BADGE_GAP,
+            "文件名右缘不得超过 git 徽标位置（name.right={:?} badge.left={:?}）",
+            name_bounds.right(),
+            badge.left()
+        );
+
+        tree.update(cx, |tree, cx| tree.cleanup(cx));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 侧边栏拉宽超过最短内容宽度（如 400px > 240px）时，目录后的 git 圆点
+    /// 仍必须完整可见并贴齐视口右缘，不能被窄于视口的 `uniform_list` 截断成半圆或裁没。
+    #[gpui::test]
+    fn git_badge_stays_unclipped_when_sidebar_widens_past_content(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::components::init(cx);
+            crate::file_manager::watcher::init(cx);
+        });
+        let root = std::env::temp_dir().join(format!(
+            "deepterm-wide-badge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create wide badge root");
+        let dir = root.join("src");
+        let tree = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut tree =
+                    SidebarFileTree::new_without_io(cx, Arc::new(LocalFileSystem), root.clone());
+                tree.compact_folders = false;
+                tree.loader.begin_load(&root);
+                tree.loader
+                    .finish_load(&root, vec![dir_entry("src", dir.clone())]);
+                tree.invalidate_flat_cache();
+                tree.set_git_status(
+                    Some((
+                        root.to_string_lossy().into_owned(),
+                        Arc::new(
+                            [("src/main.rs".to_string(), FileStatus::Untracked)]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    )),
+                    Arc::new(HashSet::new()),
+                    cx,
+                );
+                tree
+            })
+        });
+        let window = cx.open_window(gpui::size(px(400.), px(300.)), {
+            let tree = tree.clone();
+            move |_, _| ScrollHost { tree }
+        });
+        let handle: gpui::AnyWindowHandle = window.into();
+        let cx = &mut gpui::VisualTestContext::from_window(handle, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let viewport = tree.read_with(cx, |tree, _| {
+            tree.horizontal_scroll_handle.bounds().size.width
+        });
+        assert!(viewport >= px(399.), "宽侧栏视口应为 400px（实际 {:?}）", viewport);
+        let badge = cx
+            .debug_bounds("file-tree-git-badge")
+            .expect("宽侧栏下 git 圆点必须被渲染出来");
+        assert!(
+            (viewport - GIT_BADGE_RIGHT_INSET - badge.right()).abs() <= px(0.5),
+            "宽侧栏下圆点右缘应落在视口右缘内侧 GIT_BADGE_RIGHT_INSET（badge={:?} viewport={:?}）",
+            badge,
+            viewport
+        );
+        assert!(
+            (badge.size.width - GIT_BADGE_WIDTH).abs() <= px(0.5),
+            "圆点宽度不得被截断（actual={:?} expected={:?}）",
+            badge.size.width,
+            GIT_BADGE_WIDTH
         );
 
         tree.update(cx, |tree, cx| tree.cleanup(cx));

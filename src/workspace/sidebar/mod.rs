@@ -49,6 +49,11 @@ use crate::theme::ActiveTheme;
 
 /// 侧栏内容区的右侧留白（`inner` 的 `pr`）。内容不该顶到圆角边框上。
 pub(crate) const SIDEBAR_CONTENT_INSET: f32 = 12.0;
+/// 文件树（Files 面板）右侧留白：
+/// 根目录操作按钮使用的 24×24 SVG 自身带有约 5.4px 右侧透明留白，加上 24px 按钮
+/// 容器的 1px 内边距与面板 0.5~0.75px 描边，外层取 5px 后最右侧图标的可见右边缘
+/// 刚好落在距侧栏右边界 ~12.2px，与顶部侧边栏开关按钮（~12.3px）完全垂直对齐。
+pub(crate) const SIDEBAR_FILE_TREE_RIGHT_INSET: f32 = 5.0;
 /// 侧栏内容区的底部留白（`inner` 的 `pb`）。
 pub(crate) const SIDEBAR_BOTTOM_INSET: f32 = 16.0;
 /// 滚动条与侧栏面板边界之间保留的间距（逻辑像素）。
@@ -689,7 +694,11 @@ impl Render for MacosSidebar {
             .pt(px(48.0))
             .pb(px(SIDEBAR_BOTTOM_INSET))
             .pl(px(12.0))
-            .pr(px(SIDEBAR_CONTENT_INSET))
+            // 文件树视图自行按子面板控制右侧留白（Files 面板收紧以补偿图标内留白，
+            // 其余头部与面板保持 SIDEBAR_CONTENT_INSET）。
+            .when(self.current_view != SidebarView::FileTree, |el| {
+                el.pr(px(SIDEBAR_CONTENT_INSET))
+            })
             .child(glass_shade)
             .child(glass_highlight)
             .child(drag_region)

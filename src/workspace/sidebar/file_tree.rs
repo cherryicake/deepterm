@@ -489,7 +489,8 @@ impl MacosSidebar {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .px(px(4.0))
+            .pl(px(4.0))
+            .pr(px(SIDEBAR_CONTENT_INSET + 4.0))
             .mb(px(8.0))
             .child(
                 round_icon_button(theme, Icon::ChevronLeft, 8.0).on_mouse_down(
@@ -507,7 +508,13 @@ impl MacosSidebar {
                 let file_tree_content = self
                     .file_tree_view
                     .clone()
-                    .map(|view| div().w_full().h_full().child(view))
+                    .map(|view| {
+                        div()
+                            .w_full()
+                            .h_full()
+                            .pr(px(SIDEBAR_FILE_TREE_RIGHT_INSET))
+                            .child(view)
+                    })
                     .unwrap_or_else(|| div().w_full().h_full());
                 file_tree_content.into_any_element()
             }
@@ -516,12 +523,14 @@ impl MacosSidebar {
                     div()
                         .w_full()
                         .h_full()
+                        .pr(px(SIDEBAR_CONTENT_INSET))
                         .child(search_panel.clone())
                         .into_any_element()
                 } else {
                     div()
                         .w_full()
                         .h_full()
+                        .pr(px(SIDEBAR_CONTENT_INSET))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -536,12 +545,14 @@ impl MacosSidebar {
                     div()
                         .w_full()
                         .h_full()
+                        .pr(px(SIDEBAR_CONTENT_INSET))
                         .child(git_panel.clone())
                         .into_any_element()
                 } else {
                     div()
                         .w_full()
                         .h_full()
+                        .pr(px(SIDEBAR_CONTENT_INSET))
                         .flex()
                         .items_center()
                         .justify_center()
