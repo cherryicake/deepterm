@@ -32,7 +32,7 @@ impl MacosSidebar {
         let container = div()
             .id((id, self.epoch))
             .absolute()
-            .top(px(if self.visible { BUTTON_TOP } else { 8.0 }))
+            .top(px(if self.visible { BUTTON_TOP } else { 9.0 }))
             .flex()
             .items_center()
             .justify_center()
@@ -149,8 +149,9 @@ impl MacosSidebar {
         // 作为宽度上限，避免随侧边栏宽度整体拉伸。
         let wrapper = div()
             .w(px(select_width))
-            .h(px(24.))
+            .h(px(22.))
             .flex()
+            .items_center()
             .justify_end()
             .child(select_element);
         self.render_top_element(

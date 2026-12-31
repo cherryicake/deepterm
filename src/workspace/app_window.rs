@@ -440,6 +440,7 @@ impl AppWindow {
         let tab_group_select = MacosSelect::new(window, cx, vec!["0个标签页".into()], "0个标签页");
         tab_group_select.update(cx, |select, cx| {
             select.set_popup_position(SelectPopupPosition::BelowTrigger, cx);
+            select.set_tab_group_style(true, cx);
             select.on_select(move |_label, index, window, cx| {
                 let app_window = app_window_for_select.clone();
                 // 延后到 MacosSelect 释放写租约后再切组，避免与下拉框或侧边栏重入。

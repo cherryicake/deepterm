@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, App, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, SharedString, Task,
-    Window, anchored, canvas, deferred, div, linear, point, px, svg,
+    Animation, AnimationExt as _, App, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle,
+    SharedString, Task, Window, anchored, canvas, deferred, div, linear, point, px, svg,
 };
 
 use crate::assets::Icon;
@@ -110,6 +110,8 @@ pub struct MacosSelect {
     popup_position: SelectPopupPosition,
     /// 在该索引之后绘制分割线（用于将标签页组与一级菜单隔开）
     separator_after: Option<usize>,
+    /// 启用标签页组触发器样式（无默认背景、向下箭头，不影响弹窗与设置/Git 等其他下拉框）。
+    tab_group_style: bool,
 }
 
 impl MacosSelect {
@@ -138,6 +140,7 @@ impl MacosSelect {
                 _close_task: None,
                 popup_position: SelectPopupPosition::default(),
                 separator_after: None,
+                tab_group_style: false,
             }
         })
     }
@@ -182,6 +185,12 @@ impl MacosSelect {
 
     pub fn set_popup_position(&mut self, position: SelectPopupPosition, cx: &mut Context<Self>) {
         self.popup_position = position;
+        cx.notify();
+    }
+
+    /// 启用/关闭标签页组触发器样式（不影响下拉弹窗）。
+    pub fn set_tab_group_style(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.tab_group_style = enabled;
         cx.notify();
     }
 
@@ -428,6 +437,8 @@ impl Render for MacosSelect {
             }
         }
 
+        let tab_group_style = self.tab_group_style;
+
         div()
             .relative()
             .flex_shrink(1.0)
@@ -435,7 +446,63 @@ impl Render for MacosSelect {
             .max_w_full()
             .items_start()
             .track_focus(&focus_handle)
-            .child(
+            .child(if tab_group_style {
+                div()
+                    .id("macos-select-trigger")
+                    .relative()
+                    .h(px(SELECT_TRIGGER_H))
+                    .max_w_full()
+                    .px(px(8.0))
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .hover(move |s| s.bg(theme.title_bar_hover))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.toggle(window, cx)),
+                    )
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if !this.is_open {
+                            match event.keystroke.key.as_str() {
+                                "enter" | "return" | "space" => this.toggle(window, cx),
+                                _ => {}
+                            }
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("title")
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(selected.to_string()),
+                    )
+                    .child(
+                        svg()
+                            .flex_none()
+                            .size(px(10.0))
+                            .path(Icon::ChevronDown.path())
+                            .text_color(theme.text.opacity(0.85)),
+                    )
+                    .child({
+                        let trigger_bounds = trigger_bounds.clone();
+                        canvas(
+                            move |bounds, _, _| {
+                                trigger_bounds.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full()
+                    })
+            } else {
                 div()
                     .id("macos-select-trigger")
                     .relative()
@@ -501,8 +568,8 @@ impl Render for MacosSelect {
                         )
                         .absolute()
                         .size_full()
-                    }),
-            )
+                    })
+            })
             .when(is_rendered, move |this| {
                 let duration_ms = if is_exit {
                     SELECT_EXIT_MS

@@ -136,6 +136,7 @@ impl Render for Editor {
                 }));
             let base = div()
                 .h(px(30.0))
+                .mt(px(0.5))
                 .w_full()
                 .relative()
                 .px(px(2.0))

@@ -145,7 +145,7 @@ impl TitleBar {
         TitlebarOptions {
             title: None,
             appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(15.0), px(16.0))),
+            traffic_light_position: Some(gpui::point(px(16.0), px(17.0))),
         }
     }
 
@@ -224,6 +224,7 @@ impl Render for TitleBar {
             .flex_row()
             .items_center()
             .h(TITLE_BAR_HEIGHT)
+            .pt(px(4.0))
             // island：标题栏与窗口 frame 同色，不是卡片的一部分。
             .bg(cx.theme().island_frame_background())
             // 左侧内边距用固定占位块而不是 `.pl()`：后面的 relative 容器

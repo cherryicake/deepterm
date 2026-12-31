@@ -233,13 +233,10 @@ const TAB_TITLE_MAX_PX: f32 = 150.0;
 // ── 顶部「空间胶囊」（标签页组入口）尺寸 ─────────────────────────────────
 /// 胶囊高度（保持原来的 30px，不随托盘一起加高）。
 const WORKSPACE_CHIP_HEIGHT_PX: f32 = 30.0;
-const WORKSPACE_CHIP_PADDING_LEFT_PX: f32 = 12.0;
-const WORKSPACE_CHIP_PADDING_RIGHT_PX: f32 = 13.0;
-const WORKSPACE_CHIP_ICON_SIZE_PX: f32 = 15.0;
-const WORKSPACE_CHIP_GAP_PX: f32 = 8.0;
-/// 胶囊文字相对胶囊左缘的缩进：左内边距 + 图标 + 间距。
-const WORKSPACE_CHIP_TEXT_INSET_PX: f32 =
-    WORKSPACE_CHIP_PADDING_LEFT_PX + WORKSPACE_CHIP_ICON_SIZE_PX + WORKSPACE_CHIP_GAP_PX;
+const WORKSPACE_CHIP_PADDING_LEFT_PX: f32 = 13.0;
+const WORKSPACE_CHIP_PADDING_RIGHT_PX: f32 = 11.0;
+const WORKSPACE_CHIP_ICON_SIZE_PX: f32 = 10.0;
+const WORKSPACE_CHIP_GAP_PX: f32 = 6.0;
 /// 胶囊底边到下拉菜单顶边的间距。
 const WORKSPACE_CHIP_MENU_GAP_Y_PX: f32 = 6.0;
 /// 下拉菜单顶边相对标题栏顶边的位置：胶囊在标题栏里垂直居中，菜单顶边
@@ -250,11 +247,6 @@ const WORKSPACE_CHIP_MENU_TOP_PX: f32 =
         + WORKSPACE_CHIP_MENU_GAP_Y_PX;
 /// 菜单右缘与终端主区右缘的最小间距。
 const WORKSPACE_CHIP_MENU_EDGE_MARGIN_PX: f32 = 8.0;
-/// PopupMenu 在带勾选/图标槽位时，文字相对弹窗左缘的缩进：
-/// 容器 p(6) + 菜单项 pl(8) + 勾选槽 18 + 槽与文字间距 6。
-const POPUP_MENU_TEXT_INSET_WITH_SLOT_PX: f32 = 38.0;
-/// PopupMenu 没有勾选/图标槽位时的文字缩进：容器 p(6) + 菜单项 pl(8)。
-const POPUP_MENU_TEXT_INSET_PLAIN_PX: f32 = 14.0;
 /// 悬停标签后多久在标签下方弹出完整文本气泡。
 ///
 /// 与 gpui 原生 tooltip 的延迟接近：既避免鼠标划过整排标签时气泡乱闪，
@@ -1349,31 +1341,14 @@ impl TabBar {
     /// 收缩，不跨进编辑器分栏。
     pub(crate) fn render_workspace_chip_menu(&self) -> Option<AnyElement> {
         let menu = self.workspace_chip_menu.clone()?;
-        // 让菜单首项的文字（「x个标签页」）与胶囊文字左对齐：
-        // 菜单左缘 = 胶囊左缘 + 胶囊文字缩进 - 菜单文字缩进。
-        let has_check_slot = self
-            .workspace_chip_selected_id
-            .as_ref()
-            .is_some_and(|selected| {
-                self.workspace_chip_items
-                    .iter()
-                    .any(|(id, _)| id == selected)
-            });
-        let menu_text_inset = if has_check_slot {
-            POPUP_MENU_TEXT_INSET_WITH_SLOT_PX
-        } else {
-            POPUP_MENU_TEXT_INSET_PLAIN_PX
-        };
-        let offset_x = WORKSPACE_CHIP_TEXT_INSET_PX - menu_text_inset;
         // absolute 以标题栏内 relative 容器为包含块（其左缘与胶囊左缘重合）：
-        // 坐标不是构造菜单时冻结的窗口坐标，而是每次布局相对容器原点计算，
-        // 编辑器开合时胶囊被推着走，菜单逐帧跟随；右侧用 right 约束到主区
-        // 右缘，菜单比主区宽时按可用宽度收缩（标签 truncate），不跨进编辑器。
+        // 菜单左缘直接与胶囊左缘对齐（macOS Tahoe Safari 样式），编辑器开合时
+        // 随布局逐帧跟随；右侧用 right 约束到主区右缘，不跨进编辑器。
         Some(
             gpui::deferred(
                 div()
                     .absolute()
-                    .left(px(offset_x))
+                    .left(px(0.0))
                     .top(px(WORKSPACE_CHIP_MENU_TOP_PX))
                     .right(px(WORKSPACE_CHIP_MENU_EDGE_MARGIN_PX))
                     .flex()
@@ -2948,18 +2923,20 @@ impl TabBar {
                                     .flex()
                                     .items_center()
                                     .child(
-                                        svg()
-                                            .size(px(WORKSPACE_CHIP_ICON_SIZE_PX))
-                                            .text_color(tray.muted)
-                                            .path(Icon::Stack.path()),
-                                    )
-                                    .child(
                                         div()
                                             .max_w(px(160.0))
                                             .truncate()
                                             .text_size(px(13.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(tray.text)
                                             .child(label),
+                                    )
+                                    .child(
+                                        svg()
+                                            .flex_none()
+                                            .size(px(WORKSPACE_CHIP_ICON_SIZE_PX))
+                                            .text_color(tray.text.opacity(0.85))
+                                            .path(Icon::ChevronDown.path()),
                                     ),
                             )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -4976,7 +4953,7 @@ mod tests {
             "菜单应弹在胶囊下方：chip={chip:?}, menu={menu_bounds:?}"
         );
         let expected_left =
-            chip.left() + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+            chip.left();
         assert!(
             (menu_bounds.left() - expected_left).abs() <= px(1.0),
             "菜单首项文字应与胶囊文字左对齐：chip={chip:?}, menu={menu_bounds:?}"
@@ -5054,7 +5031,7 @@ mod tests {
             .debug_bounds("workspace-chip-menu")
             .expect("点击胶囊应弹出菜单");
         let expected_left =
-            chip.left() + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+            chip.left();
         assert!(
             (menu_before.left() - expected_left).abs() <= px(1.0),
             "初始菜单应与胶囊文字左对齐：chip={chip:?}, menu={menu_before:?}"
@@ -5092,8 +5069,7 @@ mod tests {
         );
         assert!(
             (menu_open.left()
-                - (chip_open.left()
-                    + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX)))
+                - (chip_open.left()))
             .abs()
                 <= px(1.0),
             "编辑器打开后菜单仍应与胶囊文字左对齐：chip={chip_open:?}, menu={menu_open:?}"
@@ -5184,7 +5160,7 @@ mod tests {
         let main_left = px(editor_width);
         let main_right = px(window_width);
         let expected_left =
-            chip.left() + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+            chip.left();
         assert!(
             (menu.left() - expected_left).abs() <= px(1.0),
             "窄主区下菜单首项仍应与胶囊文字左对齐：chip={chip:?}, menu={menu:?}"
@@ -5216,8 +5192,7 @@ mod tests {
             menu_wide.size.width > menu.size.width,
             "主区变宽后菜单应重新展开：before={menu:?}, after={menu_wide:?}"
         );
-        let expected_left = chip_wide.left()
-            + px(WORKSPACE_CHIP_TEXT_INSET_PX - POPUP_MENU_TEXT_INSET_WITH_SLOT_PX);
+        let expected_left = chip_wide.left();
         assert!(
             (menu_wide.left() - expected_left).abs() <= px(1.0),
             "主区变宽后菜单仍应与胶囊文字左对齐：chip={chip_wide:?}, menu={menu_wide:?}"
